@@ -50,7 +50,8 @@ class OwnedBackgroundStepTest(unittest.TestCase):
             self.assertIn(outside, text)
         # the external wait is wrapped in a local background command ending on the terminal state
         self.assertIn("local background command that polls it and exits on the terminal state", text)
-        self.assertIn("gh run watch <id> --exit-status", text)
+        # at an interval the shared GitHub token can carry (bash-shape-guard.py, rule 4)
+        self.assertIn("gh run watch <id> --exit-status --interval 60", text)
         # ending the turn on it is a defect unless handed back explicitly
         self.assertIn("is a defect", text)
         self.assertIn("hand the step back explicitly", text)

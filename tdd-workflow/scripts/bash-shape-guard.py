@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""PreToolUse(Bash) guard: three command shapes that cost hours and read as success.
+"""PreToolUse(Bash) guard: command shapes that cost hours, read as success, or spend
+the shared GitHub API budget.
 
 ADVISORY, NOT A BOUNDARY. This hook reads command TEXT, and shell is Turing-complete:
 no reading of text can be complete, so judge it as a habit guard that catches the
@@ -77,6 +78,16 @@ alike):
   file runs nothing and passes. What this reading cannot see (a path held in a
   variable, `python -m`, a name assembled when the command runs) is the hard
   contract's to hold, above.
+
+Rule 4, a watch that spends the shared API budget. Refused in either mode (a
+watch belongs in the background, so that is where this rule matters):
+
+  * `gh run watch` or `gh pr checks --watch` with no `--interval`/`-i`, or one
+    below MIN_WATCH_INTERVAL_S. Each refresh is a GitHub API call against the one
+    OAuth token every agent on both machines shares (5,000 calls an hour), and the
+    default refresh is 3 s (`gh run watch`) or 10 s (`gh pr checks --watch`).
+    The fix is `--interval 60`. An interval computed at runtime (`-i "$N"`) cannot
+    be read and passes; `--help` watches nothing and passes.
 
 A crash in this script allows the command: it guards habits, not security, and
 must never be the reason work stops. The release gate is the security guard.
@@ -215,6 +226,67 @@ def foreground_wait(cmd: str) -> str | None:
     for m in re.finditer(r"\bgh[ \t]+pr[ \t]+checks\b[^;&|\n]*", text):
         if re.search(r"(?:^|\s)--watch\b", m.group(0)):
             return "it runs `gh pr checks --watch` in the foreground"
+    return None
+
+
+# The shortest refresh a `gh run watch` / `gh pr checks --watch` may use.
+#
+# Derived from the shared budget: every agent on both machines spends one OAuth
+# token's 5,000 GitHub API calls an hour, and each refresh costs at least one call.
+# At gh's default of 3 s one watch spends at least 1,200 calls an hour, a quarter
+# of the budget; 2026-11-14..12-05 agents ran 133 such watches and 68 sessions hit
+# "API rate limit exceeded". At 30 s a watch spends at most a tenth of that, and a
+# CI run or a PR's checks take minutes, so a verdict is read at most 30 s late. The
+# fix the refusal names is 60 s, the interval the owner's sessions already used 227
+# times. Re-derive when the token's budget or the number of machines sharing it changes.
+MIN_WATCH_INTERVAL_S = 30
+
+_GH_WATCH = re.compile(r"\bgh[ \t]+(?:run[ \t]+watch\b|pr[ \t]+checks\b)")
+# gh's default refresh per watch (`gh run watch --help`, `gh pr checks --help`).
+_GH_DEFAULT_INTERVAL_S = {"run": 3, "pr": 10}
+
+
+def _watch_interval(words: list[str]) -> float | None:
+    """The `--interval`/`-i` value among a gh command's words: a number, math.nan
+    when it is computed at runtime, or None when there is none. The last one wins,
+    as in gh's flag parser."""
+    found: float | None = None
+    for k, word in enumerate(words):
+        value = None
+        if word in ("--interval", "-i"):
+            value = words[k + 1] if k + 1 < len(words) else ""
+        elif word.startswith("--interval="):
+            value = word.split("=", 1)[1]
+        elif word.startswith("-i") and not word.startswith("--") and len(word) > 2:
+            value = word[2:].lstrip("=")
+        if value is not None:
+            found = float(value) if re.fullmatch(r"\d+", value) else math.nan
+    return found
+
+
+def watch_interval(cmd: str) -> str | None:
+    """Rule 4. The reason a gh watch refreshes too often, or None. Read on the text a
+    shell runs: a quoted mention, a commit message or a comment is not a watch."""
+    text = visible_text(cmd)
+    for start, end, _sep in simple_commands(text):
+        segment = text[start:end]
+        m = _GH_WATCH.search(segment)
+        if not m:
+            continue
+        words = [re.sub(r"[\"'`]", "", w) for w in segment[m.end():].split()]
+        if "--help" in words or "-h" in words:
+            continue
+        kind = "run" if "run" in m.group(0) else "pr"
+        if kind == "pr" and not any(w == "--watch" or w == "--watch=true" for w in words):
+            continue
+        shown = "gh run watch" if kind == "run" else "gh pr checks --watch"
+        interval = _watch_interval(words)
+        if interval is None:
+            return (f"`{shown}` has no `--interval`, so it refreshes every "
+                    f"{_GH_DEFAULT_INTERVAL_S[kind]} s")
+        if not math.isnan(interval) and interval < MIN_WATCH_INTERVAL_S:
+            return (f"`{shown}` refreshes every {interval:g} s, below the "
+                    f"{MIN_WATCH_INTERVAL_S} s floor")
     return None
 
 
@@ -568,6 +640,11 @@ def decide(payload: dict) -> str | None:
                 f"on, so run the same command again until it prints the verdict. Nothing ran.")
     if not cmd or not any(w in cmd for w in ("sleep", "watch", "|")):
         return None
+    why = watch_interval(cmd)
+    if why:
+        return (f"Refused before running: {why}. Add `--interval 60` (and start it with "
+                f"`run_in_background: true`): every refresh spends a GitHub API call from the one "
+                f"token all agents share, 5,000 calls an hour. Nothing ran.")
     if not tool_input.get("run_in_background"):
         why = foreground_wait(cmd)
         if why:
