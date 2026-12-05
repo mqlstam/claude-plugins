@@ -73,11 +73,53 @@ class ForegroundWaitTest(unittest.TestCase):
         self.assertIsNone(decide("pnpm exec vitest --watch=false run"))
 
     def test_background_is_the_sanctioned_shape(self):
-        for cmd in ("sleep 190; cat /tmp/x", "until test -f /tmp/done; do sleep 5; done", "gh run watch 1"):
+        for cmd in ("sleep 190; cat /tmp/x", "until test -f /tmp/done; do sleep 5; done",
+                    "gh run watch 1 --exit-status --interval 60"):
             self.assertIsNone(decide(cmd, background=True), cmd)
 
     def test_applies_inside_subagents_too(self):
         self.assertIsNotNone(decide("sleep 240; echo woke", agent_id="agent-1"))
+
+
+class WatchIntervalTest(unittest.TestCase):
+    # 2026-11-14..12-05: 133 `gh run watch` at gh's 3 s default and 68 sessions that hit
+    # "API rate limit exceeded" on the one token every agent shares.
+    def test_a_watch_at_the_default_interval_is_refused_in_the_background(self):
+        # Mutation: without rule 4, the background watch at 3 s runs.
+        reason = decide("gh run watch 39507708450 --exit-status", background=True)
+        self.assertIn("no `--interval`", reason)
+        self.assertIn("every 3 s", reason)
+        self.assertIn("add `--interval 60`".lower(), reason.lower())
+        self.assertIn("5,000", reason)
+        self.assertIn("every 10 s", decide("gh pr checks 171 --watch", background=True) or "")
+
+    def test_a_short_interval_is_refused(self):
+        for cmd in ("gh run watch 1 --exit-status --interval 5", "gh run watch 1 -i 5", "gh run watch 1 --interval=5",
+                    "gh pr checks 171 --watch --interval 15", "gh pr checks 171 --watch -i5"):
+            self.assertIn("below the 30 s floor", decide(cmd, background=True) or "", cmd)
+
+    def test_a_watch_of_at_least_the_floor_passes_in_the_background(self):
+        for cmd in ("gh run watch 1 --exit-status --interval 60", "gh run watch 1 --interval=60",
+                    "gh run watch 1 -i 60 --exit-status", "gh pr checks 171 --watch --interval 60",
+                    "gh pr checks 171 --watch -i 30", "gh run watch 1 --interval \"$N\"",
+                    "gh run watch 1 --exit-status --interval 60 > /tmp/w.log 2>&1; echo exit=$?"):
+            self.assertIsNone(decide(cmd, background=True), cmd)
+
+    def test_the_foreground_refusal_still_holds_with_an_interval(self):
+        self.assertIn("in the foreground", decide("gh run watch 1 --interval 60") or "")
+
+    def test_a_watch_handed_to_a_shell_is_read(self):
+        self.assertIsNotNone(decide("ssh host 'gh run watch 1 --exit-status'", background=True))
+        self.assertIsNotNone(decide("bash -c 'gh run watch 1 -i 3'", background=True))
+
+    def test_a_mention_is_no_watch(self):
+        for cmd in ('git commit -m "docs: use gh run watch 1 --exit-status"',
+                    "echo 'gh pr checks 1 --watch' > /tmp/n.md",
+                    "ls # gh run watch 1",
+                    "grep -rn 'gh run watch' skills/",
+                    "gh pr checks 171", "gh run view 1 --json status",
+                    "gh run watch --help"):
+            self.assertIsNone(decide(cmd, background=True), cmd)
 
 
 class MaskedStatusTest(unittest.TestCase):
