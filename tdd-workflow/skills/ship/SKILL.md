@@ -66,7 +66,8 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
    - **No open PR**, or uncommitted reviewed work, or `git rev-parse HEAD` is not
      `<SHA>`: the owner has not seen this. Open for review now
      (`${CLAUDE_SKILL_DIR}/open-for-review.md`). A change with nothing to observe
-     then continues here. An observable one STOPS after the report. Their explicit go in
+     then continues here, and so does every change while the owner's standing
+     approval names `ship`. Otherwise an observable one STOPS after the report. Their explicit go in
      this chat (`/ship` again, or plainly saying to land it), or their approving
      review, lands it under this same approval, which is still unspent. A question
      or a change request is not a go: work it, and report again.
@@ -134,7 +135,10 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
    "Automatically delete head branches" setting already removed it: done.
 
 7. **Report, and end.** One short message: the PR and `<M>`, or that the PR is
-   queued. Deploy nothing, push no tag and watch no release run: staging follows
+   queued. A landing under the standing approval that is large, that the owner
+   did not approve in words, or that is high-risk tells the owner once after the
+   merge, through the project's own owner-notification command where its rules
+   name one: what landed, what a user notices, how to undo it. Deploy nothing, push no tag and watch no release run: staging follows
    main within the hour, and the repository's own workflow does it (it rolls
    main when main moved, and before every promote, watched by one session).
    **Never create or push a `deploy-*` tag:** the staging release writes it
