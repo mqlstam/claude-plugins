@@ -235,6 +235,28 @@ class DequeueTest(unittest.TestCase):
         self.assertEqual(self.dequeue(FakeGh([pr()], mutation_ok=False))[0], 2)
 
 
+class QueuedTest(unittest.TestCase):
+    def queued(self, gh):
+        with unittest.mock.patch.object(mq, "gh_json", gh):
+            return mq.queued("12", None)
+
+    def test_in_the_queue_or_waiting_to_enter_it(self):
+        self.assertEqual(self.queued(FakeGh([pr()])), (0, "queued=yes pr=12"))
+        self.assertEqual(self.queued(FakeGh([pr(queued=False, auto=True)])), (0, "queued=yes pr=12"))
+
+    def test_not_queued(self):
+        self.assertEqual(self.queued(FakeGh([pr(queued=False)])), (1, "queued=no pr=12"))
+
+    def test_an_unread_pr_is_no_answer(self):
+        self.assertEqual(self.queued(FakeGh([None]))[0], 2)
+        self.assertEqual(self.queued(FakeGh([pr()], repo=None))[0], 2)
+
+    def test_it_never_mutates(self):
+        gh = FakeGh([pr(auto=True)])
+        self.queued(gh)
+        self.assertFalse([c for c in gh.calls if c[:2] == ["api", "graphql"] and "mutation" in c[3]])
+
+
 class WaitMergeableQueueTest(unittest.TestCase):
     def run_wait(self, seq, deadline=180, queue=True):
         clock = Clock()
@@ -295,6 +317,29 @@ class SkillContractTest(unittest.TestCase):
         ship = self.skill("ship")
         self.assertIn("never a reason to integrate", ship)
         self.assertIn("under the same approval, which the removal did not spend", ship)
+
+    def test_ship_checks_the_pr_on_current_main_once_before_the_queue(self):
+        # Endoxia 2026-11-28..12-06: 58 of 83 red merge groups were the PR's own fault
+        # or a clash with what main gained since its base, and each red group discards
+        # every group behind it. VERIFY's check ran on the PR's own base.
+        ship = self.skill("ship")
+        queue = ship[ship.index("## Land through the merge queue"):ship.index("## Integrate main")]
+        before = queue[queue.index("**Before (a), once per landing"):queue.index("a. **Settle**")]
+        self.assertIn("git merge-base --is-ancestor origin/main <SHA>", before)
+        self.assertIn("pre-queue-check.md` section 1", before)
+        self.assertIn("only a head that passed it is queued", before)
+        self.assertIn("unless it already passed on exactly that commit", before)
+        # A /ship run again on a queued PR never pushes: a push evicts it.
+        self.assertLess(before.index("merge-queue.py queued <PR>"), before.index("Integrate main"))
+        self.assertIn("owner's GitHub review of `<SHA>`: go to (a)", before)
+        self.assertIn("no reason to integrate a second time", before)
+        # A fix or a removal lands again from step 3, which reads the new head as <SHA>.
+        self.assertEqual(queue.count("land again from step 3"), 3)
+        self.assertIn("An integration commit is never `<SHA>`, so it always runs the check", before)
+        self.assertIn("Set `<SHA>` to `git rev-parse HEAD`", before)
+        with open(os.path.join(os.path.dirname(SCRIPTS), "skills", "ship", "pre-queue-check.md")) as fh:
+            check = " ".join(fh.read().split())
+        self.assertIn("landing runs that same check once more, on the PR merged with current main", check)
 
     def test_quickship_lands_through_its_own_branch_and_pr(self):
         text = self.skill("quickship")

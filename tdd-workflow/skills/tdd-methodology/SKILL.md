@@ -126,7 +126,9 @@ commits and pushes, records nothing for the PR, and merges origin/main in only w
 GitHub reports a conflict; through the merge queue a clean or conflict-only
 integration runs no new check, because the queue's required check proves the merge
 result. /ship
-then lands exactly the PR head its verdict covers. Integration alone does not re-arm VERIFY.
+then lands exactly the PR head its verdict covers, after one run of the pre-queue
+check on the PR merged with current main, so a clash with main is fixed before it
+turns a queue group red. Integration alone does not re-arm VERIFY.
 
 Each worktree runs independently. Push, open the PR and squash-merge directly,
 matching its exact head; where main requires GitHub's merge queue

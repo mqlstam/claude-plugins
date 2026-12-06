@@ -155,9 +155,43 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
 Where main requires GitHub's merge queue (step 4 read `merge_queue=required`), the
 queue builds each PR on top of main and the PRs ahead of it, runs the required
 checks on that merge result, and moves main only when they pass. A PR whose base
-moved is not behind any more, so main moving is never a reason to integrate: that
-loop is what the queue retires. Same approval, same `<PR>` and `<SHA>`, same step 2
-and 3 checks, which already passed.
+moved is not behind any more, so main moving is never a reason to integrate again
+and again: that loop is what the queue retires. Landing brings main in once, before
+the queue, so the pre-queue check judges the PR as it will merge. Same approval,
+same `<PR>` and `<SHA>`, same step 2 and 3 checks, which already passed.
+
+**Before (a), once per landing: the check on current main.** A red group costs
+more than its own run: GitHub discards every group behind it, and the PR queues
+again after its fix. VERIFY's check ran on the PR's own base, so it cannot see a
+clash with what main gained since (Endoxia, 2026-11-28..12-06: 58 of 83 red groups
+were the PR's own fault or such a clash).
+- `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py queued <PR>`. `0` → the PR
+  is already queued (a /ship run again after (c) stopped): never push to it; go to
+  (c). `2` → run it again once; a second `2`, report it and STOP. `1` → go on.
+- The approval is the owner's GitHub review of `<SHA>`: go to (a). A new head would
+  spend that approval (step 4), and the queue still proves the merge result.
+- `git fetch origin main`, then `git merge-base --is-ancestor origin/main <SHA>`.
+  Exit `1`: "Integrate main" below. When its `integrate` exits `1`, that section's
+  new verdict and STOP apply; the next landing starts here again.
+- Then run the pre-queue check on `HEAD` as it now is, unless it already passed on
+  exactly that commit (this landing ran it on `git rev-parse HEAD`, or `HEAD` is
+  `<SHA>` and the PR's validation evidence names `<SHA>` with a pass): the command
+  of `${CLAUDE_SKILL_DIR}/pre-queue-check.md` section 1, run as the project's
+  verify-phase rule says for this change. An integration commit is never `<SHA>`,
+  so it always runs the check.
+  - `0` (or skipped on a pass) → when `HEAD` is a commit the PR does not have yet,
+    push it as open-for-review step 4 does. Set `<SHA>` to `git rev-parse HEAD` and
+    run `review-covers <PR>` again. Go to (a).
+  - `1` → read what failed. A failure in this PR's change: fix it on the branch,
+    VERIFY the fix as VERIFY step 4 says, open for review again, and land again
+    from step 3 (it reads the new `<SHA>`) under the same approval. The fixed head is a new commit, so it runs
+    the check again, and only a head that passed it is queued. A failure main has
+    on its own (main's CI for `origin/main` is red on the same step and path; the
+    health status below names it) is not this PR's: say so, push as on `0`, and go
+    to (a), since a red main never blocks a ship.
+  - `2` → fix the named environment cause and run it again.
+- Main moving again while the check runs is no reason to integrate a second time:
+  the queue proves what it gained.
 
 a. **Settle**, in the background (`run_in_background: true`), acting on its
    completion notification (its completion wakes you; carry on from it in that turn):
@@ -193,7 +227,7 @@ c. **The turn may end once the PR is queued.** Report it queued (7). The queue's
    - `3` `removed` → the PR left the queue without merging. It names the failing
      merge-group run (`merge_group_run=<url>`): read it (`release-run.py reason
      <run-id>`). When the failure is this PR's, fix it on the branch, VERIFY the
-     fix as VERIFY step 4 says, open for review again, and land again from (a)
+     fix as VERIFY step 4 says, open for review again, and land again from step 3
      under the same approval, which the removal did not spend. When it is not
      this PR's (a flaky check, an infrastructure failure), report it and STOP. A
      group that failed for ANOTHER queued PR is rebuilt by GitHub with this one
@@ -214,12 +248,13 @@ c. **The turn may end once the PR is queued.** Report it queued (7). The queue's
 **Never push to a branch while its PR is queued**: a push evicts it from the queue
 (and a later merge would carry an unreviewed head). First
 `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py dequeue <PR>`, which takes it
-out and turns its auto-merge off; then push, and land again from (a).
+out and turns its auto-merge off; then push, and land again from step 3.
 
 ## Integrate main
 
 Used by open for review (only when GitHub reports a conflict) and by landing (directly: when GitHub reports
-`DIRTY` or `BEHIND`; through the merge queue: `DIRTY` only). `git fetch origin main`, then
+`DIRTY` or `BEHIND`; through the merge queue: once before the queue when the head
+lacks current main, and on `DIRTY`). `git fetch origin main`, then
 `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py adopt-squash`, then
 `git merge --no-edit -m "chore: integrate origin/main before shipping" origin/main`.
 `adopt-squash` records this branch's own squash-merged PRs as merged, but only
@@ -243,9 +278,10 @@ Substantive new feature work re-arms VERIFY fully.
 
 **Local validation.** The pre-queue check decides it
 (`${CLAUDE_PLUGIN_ROOT}/skills/ship/pre-queue-check.md` section 3). **Through the merge
-queue** (`merge-queue.py mode` exit `0`), a clean or conflict-only integration
-runs no new check: VERIFY's check of the reviewed work stands, and the queue's
-required check proves the merge result before main moves. A resolution that wrote
+queue** (`merge-queue.py mode` exit `0`), the landing's integration runs the check
+once on the merged tree ("Before (a)"); any other clean or conflict-only
+integration runs no new check: VERIFY's check of the reviewed work stands, and the
+queue's required check proves the merge result before main moves. A resolution that wrote
 new code is a fix: VERIFY step 4. **Directly** (`merge_queue=none`), nothing else
 proves the merge result, so read the checkout's own `package.json` after the merge
 and run its check once on the merged tree. When it declares `precheck`, run
