@@ -2,7 +2,8 @@
 
 A PR head reaches main through **one local check, run before the PR is opened**, and,
 where main requires the merge queue, **the queue's required check, which is the
-proof**. Nothing is dispatched for a PR head, and nothing re-proves it.
+proof**. Through the queue, landing runs that same check once more, on the PR merged
+with current main. Nothing is dispatched for a PR head.
 
 ## 1. Which command
 
@@ -28,14 +29,20 @@ body's validation evidence names the command, the commit it ran on and its resul
 - In VERIFY, beside the reviewers, on the tree under review (VERIFY step 2c).
 - After a fix (VERIFY step 4) it does not run again: the touched files' tests run,
   with the project's per-file test command, and the merge queue proves the head.
-  Landing directly, with no queue, the merged tree is checked once (section 3).
+- At landing, once, on the PR merged with current main (section 3).
 
 ## 3. Integrating main
 
 Read `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode` once for the landing.
 
-- **Through the merge queue** (`0` `merge_queue=required`): an integration of main
-  runs **no new check** when it is
+- **Through the merge queue** (`0` `merge_queue=required`): landing integrates main
+  once, when the head lacks current main, and runs the check of section 1 on that
+  merged tree before the PR enters the queue (ship, "Before (a)"). VERIFY's run saw
+  the PR on its own base; this one sees what main gained since, which is where a red
+  group that discards every group behind it comes from. A head that fails it is
+  fixed, never queued. Skipped when the approval is the owner's GitHub review,
+  which a new head would spend. Any other integration of main runs **no new check**
+  when it is
   - a clean merge (`verify-state.py integrate` exits `0`), or
   - conflict-only: its only change beyond git's merge is a resolution that keeps both
     sides (an index line, a generated file, adjacent edits). It still gets the

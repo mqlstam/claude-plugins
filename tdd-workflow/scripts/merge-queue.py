@@ -31,6 +31,11 @@
         A PR not in the queue yet but with auto-merge enabled (it waits for its own
         required check before GitHub adds it) is waited for too.
 
+    python3 merge-queue.py queued <PR> [--repo owner/name]
+        Whether the PR is in the queue or waiting to enter it (auto-merge on). Exit 0
+        `queued=yes pr=<PR>`, 1 `queued=no pr=<PR>`, 2 `gh` failed. /ship reads it
+        before it pushes the landing's integration of main: a push evicts a queued PR.
+
     python3 merge-queue.py dequeue <PR> [--repo owner/name]
         Takes the PR out of the queue (GraphQL `dequeuePullRequest`) and turns off a
         pending auto-merge (`disablePullRequestAutoMerge`), so a push to its branch
@@ -306,6 +311,20 @@ def await_merge(pr: str, head: str, repo: str | None, slice_s: float, until: flo
         sleep(max(pause, 0.0))
 
 
+# --- queued -----------------------------------------------------------------------
+
+def queued(pr: str, repo: str | None) -> tuple[int, str]:
+    info = repo_info(repo)
+    if info is None:
+        return 2, "queued unread: `gh repo view` failed"
+    view = read_pr(info[0], pr, GH_CALL_TIMEOUT_S)
+    if view is None or not view.get("id"):
+        return 2, f"queued unread: PR {pr} of {info[0]} could not be read"
+    if view.get("isInMergeQueue") or view.get("autoMergeRequest") is not None:
+        return 0, f"queued=yes pr={pr}"
+    return 1, f"queued=no pr={pr}"
+
+
 # --- dequeue ----------------------------------------------------------------------
 
 def dequeue(pr: str, repo: str | None) -> tuple[int, str]:
@@ -360,6 +379,9 @@ def main(argv: list[str]) -> int:
     a.add_argument("--until", type=_bound, help="the absolute bound (epoch s) the first call printed")
     a.add_argument("--deadline-s", type=_bound, help="override the derived bound (tests)")
     a.add_argument("--poll-s", type=_bound, default=POLL_S)
+    q = sub.add_parser("queued")
+    q.add_argument("pr", type=_pr)
+    q.add_argument("--repo")
     d = sub.add_parser("dequeue")
     d.add_argument("pr", type=_pr)
     d.add_argument("--repo")
@@ -375,6 +397,8 @@ def main(argv: list[str]) -> int:
     elif args.cmd == "await":
         code, line = await_merge(args.pr, args.head, args.repo, args.slice_min * 60, args.until,
                                  args.poll_s, args.deadline_s)
+    elif args.cmd == "queued":
+        code, line = queued(args.pr, args.repo)
     else:
         code, line = dequeue(args.pr, args.repo)
     print(line, flush=True)
