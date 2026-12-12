@@ -74,119 +74,95 @@ class Checkouts(unittest.TestCase):
         self.assertIsNone(self.refusal(command, cwd), command)
 
 
-class SharedTreeTest(Checkouts):
+class PrimaryCheckoutTest(Checkouts):
+    """The owner's decision of 2026-12-12: git's own refusals protect the lanes; only
+    the primary checkout's HEAD and files, and a forced worktree removal, are refused."""
+
     def test_the_checkouts_are_read_from_git_files(self):
         r = sr.Resolver(GUARDED)
         lane, own, clone, primary = (r.checkout(p) for p in (self.lane, self.own, self.clone, self.primary))
         self.assertEqual((lane.root, lane.primary, lane.guarded), (self.lane, self.primary, True))
-        self.assertTrue(lane.shared_tree and primary.shared_tree)
-        self.assertFalse(own.shared_tree)
-        self.assertTrue(own.shared_refs, "a scratch worktree of the primary shares its branches")
-        self.assertFalse(clone.shared_tree or clone.shared_refs)
+        self.assertTrue(primary.is_primary)
+        self.assertFalse(lane.is_primary or own.is_primary)
+        self.assertFalse(clone.is_primary, "a separate clone under a scratch root is no one else's primary")
         self.assertTrue(clone.guarded, "an scp-style remote names the repository too")
         self.assertFalse(r.checkout(self.other).guarded)
-        os.makedirs(os.path.join(self.lane, "packages", "core"), exist_ok=True)
-        self.assertEqual(r.checkout(os.path.join(self.lane, "packages", "core")).root, self.lane)
+        os.makedirs(os.path.join(self.primary, "packages", "core"), exist_ok=True)
+        self.assertEqual(r.checkout(os.path.join(self.primary, "packages", "core")).root, self.primary)
 
-    def test_shared_tree_commands_are_refused_in_the_session_checkout(self):
-        # Shapes from the 2026-12-12 replay of past sessions.
-        self.refused("git switch t3/other-lane", word="git switch")
-        self.refused("git checkout -B devspeed/x origin/main 2>&1 | tail -2", word="git checkout")
-        self.refused("git checkout --theirs docs/slices/1483-x.md && git add docs/slices/1483-x.md")
-        self.refused("git checkout origin/main -- scripts/check.mjs")
-        self.refused("git reset -q --hard origin/main; git log --oneline -1", word="reset --hard")
-        self.refused('git stash push -u -m "fix" -- packages/core', word="git stash")
-        self.refused("git stash")
-        self.refused("git clean -fd", word="git clean")
-        self.refused("git switch -c hotfix/x abc123", cwd=self.primary)
+    def test_moving_or_discarding_in_the_primary_checkout_is_refused(self):
+        for command in ("git switch -c hotfix/x abc123", "git switch main", "git checkout -b x",
+                        "git checkout --theirs docs/x.md", "git checkout origin/main -- scripts/check.mjs",
+                        "git checkout --detach abc", "git reset -q --hard origin/main", "git reset --keep HEAD~1",
+                        "git reset --soft HEAD~1", "git reset HEAD~2", "git reset origin/main",
+                        'git stash push -u -m "fix"', "git stash", "git stash pop", "git clean -fd",
+                        "git restore packages/core/x.ts", "git restore --staged --worktree x.ts"):
+            self.refused(command, cwd=self.primary, word="primary checkout")
+        self.refused("git switch main", cwd=os.path.join(self.primary, "packages", "core"))
 
-    def test_a_shared_checkout_named_by_cd_or_dash_c_is_refused_from_anywhere(self):
-        self.refused(f"cd {self.primary} && git checkout main", cwd=self.own)
-        self.refused(f"git -C {self.lane} checkout --detach abc", cwd=self.own)
-        self.refused(f"cd {self.own}; cd ../../../.t3/worktrees/Endoxia/lane && git reset --hard", cwd=self.own)
-        self.refused(f"env -i git -C {self.primary} stash pop", cwd=self.other)
+    def test_what_only_adds_or_reads_passes_in_the_primary_checkout(self):
+        for command in ("git status --short", "git stash list", "git stash show -p", "git log --oneline -3",
+                        "git show origin/main:README.md", "git checkout --help", "git clean -n", "git clean -nfd",
+                        "git reset", "git reset -- x.ts", "git reset x.ts", "git restore --staged x.ts",
+                        "git fetch origin main", "git merge --no-edit origin/main", "git pull --ff-only",
+                        'git commit -m "never git checkout or git stash"', "git push origin HEAD:refs/heads/x",
+                        "git branch -D old", "echo git checkout main", "grep -rn 'git switch' docs"):
+            self.allowed(command, cwd=self.primary)
 
-    def test_reads_and_harmless_forms_pass(self):
-        for command in ("git status --short", "git stash list", "git stash show -p", "git stash create",
-                        "git log --oneline -3", "git show origin/main:README.md", "git checkout --help",
-                        "git clean -n", "git clean -nfd", "git reset --soft HEAD~1", "git branch --show-current",
-                        "git branch -vv", "git diff HEAD", 'git commit -m "never git checkout or git stash"',
-                        "echo git checkout main", "grep -rn 'git switch' docs"):
+    def test_a_worktree_of_its_own_is_free_again(self):
+        # Shapes from the 2026-12-12 replay of past sessions, refused by 1.17.0 and 1.17.1.
+        for command in ("git switch t3/other-lane", "git checkout -B devspeed/x origin/main 2>&1 | tail -2",
+                        "git checkout --theirs docs/slices/1483-x.md && git add docs/slices/1483-x.md",
+                        "git checkout origin/main -- scripts/check.mjs", "git checkout --conflict=diff3 x.ts",
+                        "git reset -q --hard origin/main; git log --oneline -1", 'git stash push -u -m "fix"',
+                        "git stash pop", "git clean -fd", "git switch -c l7/x origin/main", "git switch --detach abc",
+                        "git branch -D t3/old-branch", "git branch -f backup/x HEAD",
+                        "git push -q -f origin 700cdeee2:refs/heads/ds7-key", "git push origin +HEAD:refs/heads/x",
+                        f"git worktree remove {self.own}", f"git -C {self.own} reset --hard HEAD"):
             self.allowed(command)
+            self.allowed(command, cwd=self.own)
 
-    def test_an_agents_own_checkout_is_its_own(self):
-        self.allowed(f"git -C {self.own} checkout --detach abc && git -C {self.own} reset --hard HEAD")
-        self.allowed(f"cd {self.clone} && git checkout -b corpus/x origin/main && git stash")
-        self.allowed("git checkout -b feature", cwd=self.other)
+    def test_the_primary_checkout_named_by_cd_or_dash_c_is_refused_from_anywhere(self):
+        self.refused(f"cd {self.primary} && git checkout main", cwd=self.own)
+        self.refused(f"git -C {self.primary} reset --hard", cwd=self.lane)
+        self.refused(f"cd {self.lane}; cd ../../../../Endoxia && git stash", cwd=self.lane)
+        self.refused(f"env -i git -C {self.primary} stash pop", cwd=self.other)
+        self.allowed(f"cd {self.lane} && git checkout main", cwd=self.primary)
 
     def test_a_directory_computed_at_runtime_passes(self):
-        self.allowed('cd "$WT" && git checkout main')
-        self.allowed('git -C "$WT" reset --hard')
+        self.allowed('cd "$WT" && git checkout main', cwd=self.primary)
+        self.allowed('git -C "$WT" reset --hard', cwd=self.primary)
 
     def test_text_handed_to_a_shell_is_read_and_a_remote_host_is_not(self):
-        self.refused("bash -c 'git stash && git pull'")
-        self.refused("timeout 60 sh -c \"git checkout main\"")
-        self.allowed("ssh prod 'git -C /opt/endoxia checkout --detach FETCH_HEAD'")
+        self.refused("bash -c 'git stash && git pull'", cwd=self.primary)
+        self.refused("timeout 60 sh -c \"git checkout main\"", cwd=self.primary)
+        self.allowed("ssh prod 'git -C /opt/endoxia checkout --detach FETCH_HEAD'", cwd=self.primary)
 
 
-class LaneNamesItsBranchTest(Checkouts):
-    """LANE_MAY_NAME_ITS_BRANCH: a session creates a new branch in its own worktree."""
+class ForcedWorktreeRemovalTest(Checkouts):
+    def test_a_forced_removal_is_refused_anywhere(self):
+        for command in (f"git worktree remove --force {self.lane}", f"git worktree remove -f {self.own}",
+                        f"git worktree remove -ff {self.own}", f"git -C {self.primary} worktree remove --force x",
+                        "git worktree rm --force ../x"):
+            for cwd in (self.lane, self.own, self.primary):
+                self.refused(command, cwd=cwd, word="past git's own refusal")
 
-    def test_a_new_branch_in_the_sessions_own_worktree_passes(self):
-        # Shapes from the 2026-12-12 replay of past sessions.
-        for command in ("git switch -c l7/em4-parse-replicas origin/main",
-                        "git switch -c t3/typecheck-unowned-inputs c727cc0f41f53629dc66ec44bfd46353b973a78c",
-                        "git switch -c t3/1281-s5-plans-lines", "git switch -q -c t3/m365-a2-calls",
-                        "git switch --create=corpus/x origin/main", "git switch -c x --no-track origin/main",
-                        "git checkout -b devspeed/x origin/main 2>&1 | tail -2", "git checkout -b t3/1434-c2-guards",
-                        "git checkout -q -b x origin/main", "git fetch -q origin main && git switch -c x origin/main",
-                        f"git -C {self.lane} switch -c corpus/pull-sample-key-probes"):
-            self.allowed(command)
-        self.allowed("git switch -c x", cwd=os.path.join(self.lane, "packages"))
-        # Found in review: the name attached to its option.
-        self.allowed("git switch -cnew")
-        self.allowed("git checkout -bnew HEAD")
+    def test_rm_r_of_a_worktree_directory_is_a_forced_removal(self):
+        self.refused(f"rm -rf {self.own}", cwd=self.primary, word="past git's own refusal")
+        self.refused(f"rm -r {self.lane}/", cwd=self.own)
+        self.refused(f"cd {self.lane}/.. && rm -rf lane", cwd=self.own)
+        self.allowed(f"rm -rf {self.lane}/packages", cwd=self.own)
+        self.allowed(f"rm -f {self.lane}/x.log", cwd=self.own)
+        self.allowed(f"rm -rf {self.other}", cwd=self.own)
 
-    def test_what_the_text_does_not_show_stays_refused(self):
-        # Found in review: each passed while git received more than the guard read.
-        for command in ("git switch -c fix#42 --discard-changes",
-                        'git switch -c new "$(printf %s --discard-changes)"', "git switch -c new $START",
-                        "git switch -cnew {HEAD,--discard-changes}", "git switch -c x origin/ma*",
-                        "printf '%s' --force | xargs git switch -c new",
-                        f"env GIT_DIR={self.primary}/.git GIT_WORK_TREE={self.primary} git switch -c new",
-                        f"GIT_WORK_TREE={self.primary} git switch -c new",
-                        f"cd {self.primary} && (cd {self.lane} && git status) && git switch -c new"):
-            self.refused(command)
-        self.refused(f"cd {self.lane} && git switch -c new", cwd=self.primary)
-        self.allowed(f"cd {self.lane}; git fetch -q origin && git switch -c new origin/main")
+    def test_an_unforced_removal_and_its_neighbours_pass(self):
+        for command in (f"git worktree remove {self.lane}", f"git worktree remove {self.own}",
+                        "git worktree list", "git worktree prune", 'git worktree remove "$S/final-tree"',
+                        "git worktree add --detach ../x HEAD"):
+            self.allowed(command, cwd=self.primary)
 
-    def test_moving_discarding_or_detaching_stays_refused_there(self):
-        for command in ("git switch t3/other-lane", "git switch -C t3/x origin/main",
-                        "git checkout -B t3/x origin/main", "git switch -c x --discard-changes origin/main",
-                        "git switch -f -c x origin/main", "git checkout -f -b x origin/main",
-                        "git switch -m -c x origin/main", "git switch --orphan x", "git switch --detach origin/main",
-                        "git checkout -b x origin/main -- README.md", "git checkout -b x a b",
-                        "git switch -c", "git checkout -- README.md", "git checkout --theirs README.md"):
-            self.refused(command)
-
-    def test_the_primary_checkout_and_another_sessions_worktree_stay_refused(self):
-        why = self.refused("git switch -c hotfix/x abc123", cwd=self.primary)
-        self.assertNotIn("git switch -c <new-branch>", why, "the primary checkout gets no lane hint")
-        self.refused("git checkout -b x", cwd=self.primary)
-        self.refused(f"git -C {self.lane} switch -c x origin/main", cwd=self.own)
-        self.refused(f"cd {self.lane} && git switch -c x", cwd=self.primary)
-
-    def test_a_refusal_in_a_lane_names_the_form_that_passes(self):
-        self.assertIn("git switch -c <new-branch>", self.refused("git switch main"))
-
-    def test_the_switch_restores_the_refusal(self):
-        saved = sr.LANE_MAY_NAME_ITS_BRANCH
-        sr.LANE_MAY_NAME_ITS_BRANCH = False
-        try:
-            why = self.refused("git switch -c x origin/main")
-            self.assertNotIn("git switch -c <new-branch>", why)
-        finally:
-            sr.LANE_MAY_NAME_ITS_BRANCH = saved
+    def test_another_repository_is_left_alone(self):
+        self.allowed("git worktree remove --force x", cwd=self.other)
 
 
 class TextThatIsNotACommandTest(Checkouts):
@@ -200,18 +176,18 @@ class TextThatIsNotACommandTest(Checkouts):
         self.allowed("python3 - <<'PY'\nprint(\"$(git stash)\")\nos.system('git checkout main')\nPY")
 
     def test_a_substitution_runs_and_is_read(self):
-        self.refused('echo "$(git stash)"')
-        self.refused("x=$(git checkout -q main && git rev-parse HEAD); echo $x")
-        self.refused("echo `git switch main`")
+        self.refused('echo "$(git stash)"', cwd=self.primary)
+        self.refused("x=$(git checkout -q main && git rev-parse HEAD); echo $x", cwd=self.primary)
+        self.refused("echo `git switch main`", cwd=self.primary)
         self.allowed('git log -1 --format=%H "$(git rev-parse HEAD)"')
         # Found in review: a substitution runs where its command runs, after a `cd`.
         self.allowed(f'cd {self.own} && echo "$(git checkout -q main)"', cwd=self.primary)
-        self.refused(f'cd {self.own} && cd {self.lane} && out=$(git checkout -b x 2>&1)', cwd=self.own)
+        self.refused(f'cd {self.own} && cd {self.primary} && out=$(git checkout -b x 2>&1)', cwd=self.own)
         # A text handed on to a shell carries the parent's substitutions, already read there
         # (the replay found this crash in a first version of the fix).
         self.allowed('bash -c "git status $(pwd) $(date)"')
         self.allowed('ssh host "cd /x && echo $(date) $(hostname)"')
-        self.refused('bash -c "echo $(git stash)"')
+        self.refused('bash -c "echo $(git stash)"', cwd=self.primary)
 
     def test_option_values_are_not_options(self):
         self.allowed("git commit -uno -m wip")
@@ -229,24 +205,6 @@ class TextThatIsNotACommandTest(Checkouts):
         self.refused("aws secretsmanager get-secret-value --secret-id x &> /tmp/all")
 
 
-class BranchAndWorktreeTest(Checkouts):
-    def test_branch_deletion_is_refused_where_the_branches_are_shared(self):
-        self.refused("git branch -D t3/old-branch", word="branch")
-        self.refused(f"git -C {self.primary} branch -d corpus/x", cwd=self.other)
-        self.refused(f"git -C {self.own} branch -D t3/m365-local", cwd=self.own)
-        self.refused("git branch -f backup/x HEAD")
-        self.refused("git branch --delete x")
-        self.allowed(f"git -C {self.clone} branch -D corpus/x")
-        self.allowed("git branch -m new-name")
-
-    def test_worktree_remove_of_a_session_checkout_is_refused(self):
-        self.refused(f"git worktree remove --force {self.lane}", cwd=self.primary, word="worktree remove")
-        self.refused(f"git -C {self.lane} worktree remove {self.primary}", cwd=self.primary)
-        self.allowed(f"git worktree remove --force {self.own}")
-        self.allowed('git worktree remove "$S/final-tree"')
-        self.allowed("git worktree list")
-
-
 class RepositoryWideTest(Checkouts):
     def test_every_hook_bypass_is_refused_scratch_included(self):
         for command in ('git commit -q --no-verify -m "wip"', 'git commit -qam "style" --no-verify',
@@ -259,15 +217,6 @@ class RepositoryWideTest(Checkouts):
                         "git config core.hooksPath", "git -c core.hooksPath=/dev/null status --short",
                         "git merge -n origin/main", 'git commit -m "-n is no-verify"'):
             self.allowed(command)
-
-    def test_force_push_is_refused_and_a_lease_passes(self):
-        self.refused("git push -q -f origin 700cdeee2:refs/heads/ds7-key", word="--force-with-lease")
-        self.refused("git push --force origin abc:refs/heads/x")
-        self.refused("git push origin +HEAD:refs/heads/x")
-        self.refused(f"cd {self.clone} && git push --force origin x")
-        self.refused("python3 /p/agent-github-token.py run git push -f origin x")
-        self.allowed("git push --force-with-lease=t3/x:abc origin t3/x")
-        self.allowed("git push -u origin HEAD")
 
     def test_another_repository_is_left_alone(self):
         self.allowed("git commit --no-verify -m x && git push -f origin x", cwd=self.other)
@@ -378,12 +327,13 @@ class HookTest(Checkouts):
                                   "hook_event_name": "PreToolUse", "session_id": "test"})
 
     def test_a_refusal_reaches_claude_code_and_a_plain_command_passes(self):
-        reasons = self.bash("git switch main", self.lane)
+        reasons = self.bash(f"git worktree remove --force {self.own}", self.lane)
         self.assertEqual(len(reasons), 1, reasons)
-        self.assertTrue(reasons[0].startswith("Refused before running: `git switch`"), reasons[0])
+        self.assertTrue(reasons[0].startswith("Refused before running: `git worktree remove --force"), reasons[0])
         self.assertTrue(reasons[0].endswith("Nothing ran."))
         self.assertEqual(self.bash("git status --short", self.lane), [])
         self.assertEqual(self.bash("git switch -c t3/x origin/main", self.lane), [])
+        self.assertEqual(self.bash("git checkout --theirs x.ts", self.lane), [])
 
     def test_the_volume_wiping_docker_rule_still_holds(self):
         # Moved from block-destructive-docker.sh into bash-shape-guard.py: same pattern, same text.

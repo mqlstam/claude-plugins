@@ -12,7 +12,7 @@ argument-hint: <feature-name> [--layers]
 
 ## Setup
 
-**Workspace:** Stay on the current branch — never `git checkout`, `git switch`, `git checkout -b`, `git stash`, or create branches. The user picks the workspace (worktree, feature branch, or main) at session start; the skill must respect that choice.
+**Workspace:** Work in the workspace the user picked at session start (worktree, feature branch, or main). In a shared primary checkout never move HEAD or discard files; never remove a worktree with `--force`.
 
 1. **Read the slice doc** (`docs/slices/{NN}-{name}.md` or the equivalent) for scope
    and acceptance criteria. The acceptance criteria are the contract; without them
