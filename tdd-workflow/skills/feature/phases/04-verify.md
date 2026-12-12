@@ -161,7 +161,10 @@ there is yours to weigh and buys no round.
 - **Real:** fix it. It gets a regression test, at the boundary that owns the
   behaviour, only where the defect can come back and nothing else would catch it.
 - **Not real:** reject it with a one-line reason (the scenario cannot occur because
-  ...). Keep the reason for the summary and for the next round.
+  ...). Keep the reason for the summary and for the next round. When the review
+  ended NEEDS_FIX and you change nothing, `review-start --delta` starts a re-reading
+  of the same paths: give the reviewer your reason for each rejected finding, and its
+  verdict decides.
 - **Style, naming, structure or speculation:** do not act on it. Hold or block only
   for a failing run at this head or a fault a user would hit.
 

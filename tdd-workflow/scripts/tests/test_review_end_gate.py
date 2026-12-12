@@ -44,6 +44,10 @@ class ReviewEndGateTest(unittest.TestCase):
         reason = hook(f"{VS} review-end 0123456789abcdef READY --reviewer attested:codex:x && echo done")
         self.assertIn("one plain command", reason)
 
+    def test_a_search_for_the_word_is_not_ending_a_review(self):
+        # Codex VERIFY finding 7: the plain-command rule refused a read-only search.
+        self.assertIsNone(hook("rg 'review-end' scripts/verify-state.py | head"))
+
     def test_other_verify_state_calls_pass(self):
         self.assertIsNone(hook(f"{VS} record"))
         self.assertIsNone(hook(f"{VS} review-start --full"))

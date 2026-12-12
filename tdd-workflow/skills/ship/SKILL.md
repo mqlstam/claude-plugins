@@ -274,9 +274,11 @@ Keep commit hooks enabled. Do not rewrite history or force-push.
 Right after the merge commit, run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py integrate`. Exit 0: the
 merge is exactly git's clean merge of the reviewed work and main, and the verdict
 covers it without another review. Exit 1 names the paths a conflict resolution, a hand edit or a hook changed: start an integration review of exactly this merge, `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-start --integration` (it needs the checkout to equal the merge commit), give its output and the contracts those paths touch to a correctness review as VERIFY step 2a does, and once the reviewer has ended it READY run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py record`.
-A new verdict means a new marker: run the runtime criteria the resolved paths touch
-again (or name each flow NOT RUN with its reason) and open for review again;
-`review-covers` refuses the old marker. Under the approval in force (the standing
+The reviewed merge joins the verdict it was made on, so the PR's marker stays valid:
+run the runtime criteria the resolved paths touch again (or name each flow NOT RUN
+with its reason), push the merge as open-for-review step 4 does, and report the
+review in the PR. A correction after that review is a new change: a delta review,
+`record`, and a new marker. Under the approval in force (the standing
 approval naming `ship`, or a typed one) land it in this turn; an approval
 given only as a GitHub review of the old head STOPS for the owner here.
 Substantive new feature work re-arms VERIFY fully.

@@ -3191,7 +3191,7 @@ def review_end_problem(cmd: str, payload: dict) -> str | None:
     The mistake this stops is an author ending its own review: until 1.22.0 an author's
     `record` was the verdict, and 185 of 238 records after a refusal on endoxia-worker-1
     (2026-11-12..12-12) had no reviewer run in between."""
-    if "review-end" not in cmd or "verify-state.py" not in cmd:
+    if not re.search(r"verify-state\.py['\"]?\s+['\"]?review-end\b", cmd):
         return None
     if re.search(r"[;&|`$()<>\n\\]", cmd):
         return ("Refused before running: `verify-state.py review-end` runs as one plain command, "

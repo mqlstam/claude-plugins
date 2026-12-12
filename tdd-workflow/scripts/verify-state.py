@@ -88,6 +88,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 STATE_PATH = ".claude/.verify-state.json"
 # FORMAT 6 names the review that reached the verdict. A FORMAT 5 verdict, written by the
@@ -357,8 +358,10 @@ def receipt_of(root, review_id):
 
 
 def chain_problem(root, review_id):
-    """None when this review's chain of predecessors reaches a full or integration
-    review, every link ended; otherwise why not."""
+    """None when this review's chain of predecessors reaches a full review, every link
+    ended; otherwise why not. An integration review read only the resolution, so it
+    continues the chain of the verdict it was made on, and a FORMAT 5 verdict ends
+    it: no reviewer receipt made that one."""
     seen = set()
     while review_id:
         if review_id in seen:
@@ -367,8 +370,13 @@ def chain_problem(root, review_id):
         request, receipt = request_of(root, review_id), receipt_of(root, review_id)
         if request is None or receipt is None:
             return f"review {review_id} has no request or no receipt"
-        if request["kind"] in ("full", "integration"):
+        if request["kind"] == "full":
             return None
+        if request["kind"] == "integration":
+            review_id = request.get("coveringReview")
+            if not review_id:
+                return "it rests on a verdict from before 1.22.0, which no review receipt made"
+            continue
         review_id = request.get("predecessor")
     return "the chain has no full review at its root"
 
@@ -394,16 +402,28 @@ def tree_paths(root, base, tree):
     return sorted(p.decode() for p in out if p)
 
 
+class Scope(NamedTuple):
+    """One reading of HEAD as a merge of main into covered work. Every later step uses
+    these ids, never HEAD again: a commit another session makes meanwhile is not what
+    was judged."""
+    problem: str | None
+    paths: list  # [(label, path)]; empty when the merge is exactly git's clean merge
+    head: str | None = None
+    tree: str | None = None
+    merged: str | None = None  # git's own merge result, conflict markers included
+    ours: str | None = None
+    theirs: str | None = None
+
+
 def integration_scope(root, state):
-    """For HEAD as a merge of main into covered work: (problem, paths, ours, theirs).
-    `paths` is empty when the merge is exactly git's clean merge."""
-    parents = git(root, "rev-list", "--parents", "-n", "1", "HEAD").decode().split()[1:]
+    head = git(root, "rev-parse", "HEAD").decode().strip()
+    parents = git(root, "rev-list", "--parents", "-n", "1", head).decode().split()[1:]
     if len(parents) != 2:
-        return "HEAD is not a merge of two parents; integrate runs right after merging main in", [], None, None
+        return Scope("HEAD is not a merge of two parents; integrate runs right after merging main in", [])
     ours, theirs = parents
     if not covers_commit(root, state, ours):
-        return (f"the merge's first parent {ours[:12]} is not covered by the verdict; "
-                "review it with `review-start --delta` first"), [], ours, theirs
+        return Scope(f"the merge's first parent {ours[:12]} is not covered by the verdict; "
+                     "review it with `review-start --delta` first", [])
     # Only main's own history is exempt from review; anything else merged in is new
     # code. "Of main" means an ancestor of the fetched tip, not the tip itself: the
     # remote-tracking ref is shared by every worktree, and another session's fetch
@@ -412,9 +432,8 @@ def integration_scope(root, state):
         ["git", "merge-base", "--is-ancestor", theirs, MAIN_REF], cwd=root, capture_output=True
     ).returncode == 0
     if not of_main:
-        return (f"the merged-in parent {theirs[:12]} is not part of {MAIN_REF}; only an integration "
-                "of the fetched main is accepted. Review what it brings in with `review-start --delta`"), \
-            [], ours, theirs
+        return Scope(f"the merged-in parent {theirs[:12]} is not part of {MAIN_REF}; only an integration "
+                     "of the fetched main is accepted. Review what it brings in with `review-start --delta`", [])
     # Exit 1 means conflicts; with --name-only --no-messages the output is the
     # merged tree id followed by one conflicted path per line.
     merge = subprocess.run(
@@ -426,14 +445,20 @@ def integration_scope(root, state):
     lines = merge.stdout.decode().splitlines()
     expected = lines[0].strip()
     conflicted = [line for line in lines[1:] if line] if merge.returncode == 1 else []
-    actual = tree_of(root, "HEAD")
+    actual = tree_of(root, head)
+    scope = dict(head=head, tree=actual, merged=expected, ours=ours, theirs=theirs)
+    if actual == expected and not conflicted:
+        return Scope(None, [], **scope)
     # Every difference from git's own merge result is part of what needs review: a
     # resolution may also change files that did not conflict, and so may a hook.
-    edited = {line.split("\t", 1)[1]
-              for line in git(root, "diff", "--name-status", "--no-renames", expected, actual).decode().splitlines()}
+    # Plumbing with submodules never ignored: a user's diff.ignoreSubmodules must not
+    # hide a changed gitlink.
+    edited = {path for path in git(root, "diff-tree", "-r", "--no-renames", "--ignore-submodules=none",
+                                   "--name-only", "-z", expected, actual).decode().split("\0") if path}
     other = "edited in the resolution" if conflicted else "differs from git's clean merge"
-    return None, [("conflicted" if path in conflicted else other, path)
-                  for path in sorted(set(conflicted) | edited)], ours, theirs
+    paths = [("conflicted" if path in conflicted else other, path) for path in sorted(set(conflicted) | edited)]
+    # The tree ids differ, so something differs even if no path was listed.
+    return Scope(None, paths or [(other, "(the merge commit's tree)")], **scope)
 
 
 def head_is_clean(root):
@@ -454,21 +479,18 @@ def review_start(root, kind, after=None):
             print("refused: an integration review reads the merge commit, so the checkout must equal "
                   "HEAD; commit or remove what differs (`verify-state.py check --commit HEAD`)")
             return 1
-        problem, paths, ours, theirs = integration_scope(root, state)
-        if problem:
-            print(f"refused: {problem}")
+        scope = integration_scope(root, state)
+        if scope.problem:
+            print(f"refused: {scope.problem}")
             return 1
-        if not paths:
+        if not scope.paths:
             print("refused: HEAD is git's clean merge; run `verify-state.py integrate`, no review needed")
             return 1
-        tree = tree_of(root, "HEAD")
-        paths = [path for _label, path in paths]
         # The base is git's own merge result, conflict markers included, so the diff the
         # reviewer reads is the resolution and nothing main brought in cleanly.
-        merged = subprocess.run(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages",
-                                 ours, theirs], cwd=root, capture_output=True).stdout.decode().split("\n")[0]
-        request.update(tree=tree, base=merged.strip(), paths=paths, merge=head, parents=[ours, theirs],
-                       covering=state["treeDigest"])
+        request.update(tree=scope.tree, base=scope.merged, paths=[p for _label, p in scope.paths],
+                       merge=scope.head, parents=[scope.ours, scope.theirs], covering=state["treeDigest"],
+                       coveringReview=(state.get("review") or {}).get("id"))
     else:
         contents = tree_contents(root, write=True)
         tree = snapshot_tree(root, contents)
@@ -489,8 +511,14 @@ def review_start(root, kind, after=None):
             request["predecessor"] = after
         paths = tree_paths(root, base_tree, tree)
         if kind == "delta" and not paths:
-            print(f"refused: nothing changed since review {after}; a delta review needs a change to read")
-            return 1
+            # Nothing changed: only a NEEDS_FIX whose findings the author rejects with
+            # reasons is worth a second reading, of the same paths. A reviewer still
+            # decides it; after a READY there is nothing to read.
+            if receipt_of(root, after)["verdict"] != "NEEDS_FIX":
+                print(f"refused: nothing changed since review {after}, which ended READY; run `record`")
+                return 1
+            paths = request_of(root, after)["paths"]
+            request["reread"] = True
         # The digest lets `record` find the matching receipt without listing every
         # reviewed tree; the match is then confirmed against the tree itself.
         request.update(tree=tree, base=base_tree, paths=paths, digest=digest(contents))
@@ -500,11 +528,15 @@ def review_start(root, kind, after=None):
     print(f"review {review_id} ({kind}): tree {request['tree']}"
           + (f", base {request['base']}" if request["base"] else "")
           + (f", after review {request['predecessor']}" if request["predecessor"] else ""))
+    if request.get("reread"):
+        print(f"Nothing changed since review {request['predecessor']}: this re-reads its findings against "
+              "the author's response to each, which the brief carries.")
     print("The reviewer reads this tree, never the working tree:")
     if request["base"]:
         print(f"  git diff {request['base']} {request['tree']}")
     print(f"  git show {request['tree']}:<path>    git grep <pattern> {request['tree']}")
     print(f"and ends with: python3 {script} review-end {review_id} READY|NEEDS_FIX --reviewer <identity>")
+    paths = request["paths"]
     print(f"Paths to read ({len(paths)}):")
     for path in paths[:200]:
         print(f"  {path}")
@@ -576,9 +608,9 @@ def record_integration(root, state):
         if request.get("merge") != head or request.get("covering") != state["treeDigest"]:
             continue
         if not head_is_clean(root):
-            print("refused: the checkout differs from the reviewed merge commit; "
-                  "`verify-state.py check --commit HEAD` names what differs")
-            return 1
+            # A correction after the merge review: a delta review of the corrected
+            # contents may cover them instead.
+            return None
         state.setdefault("accepted", []).append(
             {"tree": request["tree"], "from": request["parents"][0], "main": request["parents"][1],
              "review": {"id": receipt["id"], "reviewer": receipt["reviewer"]}})
@@ -675,19 +707,19 @@ def integrate(root):
         # `git merge` answered "Already up to date", or the merge itself was reviewed.
         print("nothing to integrate: the verdict already covers HEAD")
         return 0
-    problem, paths, ours, theirs = integration_scope(root, state)
-    if problem:
-        print(problem)
+    scope = integration_scope(root, state)
+    if scope.problem:
+        print(scope.problem)
         return 1
-    if paths:
+    if scope.paths:
         print("the merge differs from git's clean merge of its parents (a conflict resolution, a hand")
         print("edit or a hook). Start a review of exactly this merge: `verify-state.py review-start")
         print("--integration`, give its id and paths to the reviewer, and run `record` once it ended READY:")
-        for label, path in paths:
+        for label, path in scope.paths:
             print(f"  {label}: {path}")
         return 1
-    actual = tree_of(root, "HEAD")
-    state.setdefault("accepted", []).append({"tree": actual, "from": ours, "main": theirs})
+    ours, theirs = scope.ours, scope.theirs
+    state.setdefault("accepted", []).append({"tree": scope.tree, "from": ours, "main": theirs})
     write_state(root, state)
     print(f"accepted the clean integration of {theirs[:12]} into covered {ours[:12]}")
     return 0

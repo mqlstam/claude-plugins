@@ -3,6 +3,7 @@
 Each case is a sequence the worker's transcripts showed (2026-11-12..12-12): a refusal
 of `check` or `integrate`, then a `record` with no reviewer in between. 185 of 238 such
 records had none. These run through the CLI in real git repositories."""
+import hashlib
 import json
 import subprocess
 import sys
@@ -108,11 +109,63 @@ class Binding(unittest.TestCase):
         end(self.run_, delta)
         self.assertEqual(self.code("record"), 0)
 
-    def test_a_delta_with_nothing_changed_is_refused(self):
-        # Otherwise a NEEDS_FIX could be turned READY without a change to read.
-        review_id, _ = start(self.run_)
+    def test_a_rejected_finding_gets_a_reread_of_the_same_paths(self):
+        # VERIFY step 3 rejects a false finding with a reason and changes nothing; a
+        # reviewer reads the same paths again with that reason and decides.
+        review_id, first = start(self.run_)
         end(self.run_, review_id, "NEEDS_FIX")
-        self.refused("review-start", "--delta", says=("nothing changed",))
+        reread, out = start(self.run_, "--delta")
+        self.assertIn("re-reads its findings", out)
+        self.assertEqual(out.split("Paths to read")[1].split()[1:], first.split("Paths to read")[1].split()[1:])
+        end(self.run_, reread)
+        self.assertEqual(self.code("record"), 0)
+
+    def test_a_delta_with_nothing_changed_after_ready_is_refused(self):
+        review_id, _ = start(self.run_)
+        end(self.run_, review_id)
+        self.refused("review-start", "--delta", says=("nothing changed", "run `record`"))
+
+    def test_a_legacy_verdict_cannot_root_a_chain_through_an_integration(self):
+        # Codex VERIFY finding 1: legacy verdict, conflict merge, integration READY, then
+        # a small delta READY made a FORMAT 6 verdict no reviewer had read the feature for.
+        self.legacy_verdict()
+        git(self.root, "commit", "-q", "-am", "feature")
+        self.main_moves("s = 'main'\n")
+        (self.root / "shared.py").write_text("s = 'feature'\n")
+        git(self.root, "commit", "-q", "-am", "feature edits shared")
+        self.legacy_verdict()
+        subprocess.run(["git", "merge", "--no-edit", "origin/main"], cwd=self.root, capture_output=True)
+        (self.root / "shared.py").write_text("s = 'resolved'\n")
+        git(self.root, "add", "shared.py")
+        git(self.root, "commit", "-q", "--no-edit")
+        merge_review, _ = start(self.run_, "--integration")
+        end(self.run_, merge_review)
+        self.assertEqual(self.code("record"), 0)  # grandfathered, as a clean integrate is
+        (self.root / "app.py").write_text("a = 'small change'\n")
+        self.refused("review-start", "--delta", merge_review, says=("before 1.22.0",))
+
+    def test_a_correction_after_an_integration_review_is_covered_by_its_delta(self):
+        # Codex VERIFY finding 4: the integration receipt blocked the delta's.
+        self.conflict_merge()
+        merge_review, _ = start(self.run_, "--integration")
+        end(self.run_, merge_review)
+        (self.root / "shared.py").write_text("s = 'corrected after the merge review'\n")
+        delta, _ = start(self.run_, "--delta", merge_review)
+        end(self.run_, delta)
+        self.assertEqual(self.code("record"), 0, self.run_("record").stdout)
+        self.assertEqual(self.code("check"), 0)
+
+    def test_a_hidden_submodule_change_is_not_a_clean_integration(self):
+        # Codex VERIFY finding 2: with diff.ignoreSubmodules=all a changed gitlink in an
+        # otherwise clean merge passed `integrate`.
+        self.assertEqual(reviewed_record(self.run_).returncode, 0)
+        git(self.root, "commit", "-q", "-am", "feature")
+        self.main_moves("s = 'main'\n")
+        git(self.root, "merge", "-q", "--no-edit", "--no-commit", "origin/main")
+        git(self.root, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},vendor/lib")
+        git(self.root, "commit", "-q", "--no-edit")
+        git(self.root, "config", "diff.ignoreSubmodules", "all")
+        self.refused("integrate", says=("vendor/lib",))
 
     def test_a_delta_needs_an_ended_review_to_extend(self):
         self.refused("review-start", "--delta", says=("review-start --full",))
@@ -120,18 +173,21 @@ class Binding(unittest.TestCase):
         (self.root / "app.py").write_text("a = 4\n")
         self.refused("review-start", "--delta", review_id, says=("no request or no receipt",))
 
-    def test_a_legacy_verdict_still_checks_but_is_never_extended(self):
+    def legacy_verdict(self):
+        """A FORMAT 5 verdict for the current contents, as `record` wrote before 1.22.0."""
         contents = json.loads(subprocess.run(
             [sys.executable, "-c", "import importlib.util,json,sys;"
              f"s=importlib.util.spec_from_file_location('v',{str(SCRIPT)!r});m=importlib.util.module_from_spec(s);"
              "s.loader.exec_module(m);from pathlib import Path;print(json.dumps(m.tree_contents(Path('.'))))"],
             cwd=self.root, capture_output=True, text=True, check=True).stdout)
-        import hashlib
         lines = "".join(f"{entry} {path}\n" for path, entry in sorted(contents.items()))
-        (self.root / ".claude").mkdir()
+        (self.root / ".claude").mkdir(exist_ok=True)
         (self.root / ".claude" / ".verify-state.json").write_text(json.dumps({
             "format": 5, "verdict": "READY", "headSha": git(self.root, "rev-parse", "HEAD"),
             "treeDigest": hashlib.sha256(lines.encode()).hexdigest(), "contents": contents, "accepted": []}))
+
+    def test_a_legacy_verdict_still_checks_but_is_never_extended(self):
+        self.legacy_verdict()
         self.assertEqual(self.code("check"), 0)
         (self.root / "app.py").write_text("a = 5\n")
         self.refused("review-start", "--delta", says=("review-start --full",))
