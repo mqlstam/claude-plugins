@@ -2672,6 +2672,9 @@ class Ledger:
         self.auths: list[Authorization] = []
         self.active: str | None = None  # the release skill this session runs now
         self.last_approve_args: list[str] = []
+        # Set when the transcript could not be opened: the ledger is then empty because
+        # nothing was read, not because the session approved nothing (`--status` says so).
+        self.unread: str | None = None
         self._actions_of = actions_of
         self._follow_on_of = follow_on_of
         self._one_of_of = one_of_of
@@ -2964,7 +2967,8 @@ def build_ledger(transcript_path: str, current_tool_use_id: str | None,
 
     try:
         fh = open(transcript_path, encoding="utf-8", errors="replace")
-    except OSError:
+    except OSError as error:
+        ledger.unread = f"the transcript {transcript_path} cannot be read ({error.strerror or error})"
         return ledger
     with fh:
         for line in fh:
@@ -3365,7 +3369,15 @@ def status(transcript_path: str, cwd: str, scope: RepoScope | None = None,
            world: World | None = None, resolver: SkillResolver | None = None) -> str:
     resolver = resolver or SkillResolver(cwd)
     world = world or World()
-    ledger = build_ledger(transcript_path, None, resolver, scope, world)
+    ledger, unread = None, None
+    if transcript_path:
+        try:
+            ledger = build_ledger(transcript_path, None, resolver, scope, world)
+            unread = ledger.unread
+        except OSError as error:
+            # A read that fails partway left a partial ledger: the hook fails closed on
+            # it (main's handler); status reports it rather than what it half read.
+            unread = f"the transcript {transcript_path} could not be read to its end ({error.strerror or error})"
     lines = []
     if world.standing:
         lines.append(f"Standing approval ON ({standing_path()}): "
@@ -3377,6 +3389,15 @@ def status(transcript_path: str, cwd: str, scope: RepoScope | None = None,
                          + ", ".join(stray))
     elif world.standing_problem:
         lines.append(f"Standing approval file unusable, so it approves nothing: {world.standing_problem}")
+    else:
+        lines.append(f"Standing approval OFF: no file at {standing_path()}; each release needs its own approval.")
+    if ledger is None or unread:
+        # Without the session's transcript only the standing approval is known; claiming
+        # "none open" here would state what was never read.
+        if unread:
+            lines.append(f"Per-session approvals unreadable: {unread}. "
+                         "The standing-approval line holds without them.")
+        return "\n".join(lines)
     if ledger.last_approve_args:
         lines.append("Last /approve named: " + ", ".join(ledger.last_approve_args))
         unknown = [n for n in ledger.last_approve_args if not resolver.actions(n)]
@@ -3414,11 +3435,17 @@ def _find_transcript(session_id: str) -> str | None:
 def main(argv: list[str]) -> None:
     if argv and argv[0] == "--status":
         opts = dict(zip(argv[1::2], argv[2::2]))
-        transcript = opts.get("--transcript") or _find_transcript(opts.get("--session", ""))
+        # Claude Code sets the session id in every Bash environment, a delegated session's
+        # too, so a bare `--status` (as the skill descriptions name it) finds its transcript.
+        session = opts.get("--session") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+        transcript = opts.get("--transcript") or (_find_transcript(session) if session else None)
+        # The standing approval is a file and needs no transcript: it is printed either way.
+        # A transcript that cannot be opened is reported by status() from the read itself.
+        print(status(transcript or "", opts.get("--cwd") or os.getcwd()))
         if not transcript:
-            print("No transcript found for this session.")
-            return
-        print(status(transcript, opts.get("--cwd") or os.getcwd()))
+            print("Per-session approvals unreadable: no transcript found for "
+                  + (f"session {session}" if session else "this session (no --session and no CLAUDE_CODE_SESSION_ID)")
+                  + ". The standing-approval line holds without them.")
         return
 
     try:
