@@ -151,6 +151,7 @@ class LaneNamesItsBranchTest(Checkouts):
         # Found in review: each passed while git received more than the guard read.
         for command in ("git switch -c fix#42 --discard-changes",
                         'git switch -c new "$(printf %s --discard-changes)"', "git switch -c new $START",
+                        "git switch -cnew {HEAD,--discard-changes}", "git switch -c x origin/ma*",
                         "printf '%s' --force | xargs git switch -c new",
                         f"env GIT_DIR={self.primary}/.git GIT_WORK_TREE={self.primary} git switch -c new",
                         f"GIT_WORK_TREE={self.primary} git switch -c new",

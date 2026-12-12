@@ -577,7 +577,7 @@ def _names_new_branch(sub: str, args: list[str]) -> bool:
             rest.append(a)
             i += 1
     return (bool(name) and not name.startswith("-") and len(rest) <= 1
-            and not any(re.search(r"[$`]", w) for w in args))
+            and not any(re.search(r"[$`{}*?\[]", w) for w in args))  # expanded by the shell
 
 
 def _lane_names_its_branch(cmd: Cmd, sub: str, args: list[str], co: Checkout, session: Checkout | None,
