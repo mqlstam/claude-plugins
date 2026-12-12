@@ -2672,6 +2672,9 @@ class Ledger:
         self.auths: list[Authorization] = []
         self.active: str | None = None  # the release skill this session runs now
         self.last_approve_args: list[str] = []
+        # Set when the transcript could not be opened: the ledger is then empty because
+        # nothing was read, not because the session approved nothing (`--status` says so).
+        self.unread: str | None = None
         self._actions_of = actions_of
         self._follow_on_of = follow_on_of
         self._one_of_of = one_of_of
@@ -2964,7 +2967,8 @@ def build_ledger(transcript_path: str, current_tool_use_id: str | None,
 
     try:
         fh = open(transcript_path, encoding="utf-8", errors="replace")
-    except OSError:
+    except OSError as error:
+        ledger.unread = f"the transcript {transcript_path} cannot be read ({error.strerror or error})"
         return ledger
     with fh:
         for line in fh:
@@ -3379,9 +3383,12 @@ def status(transcript_path: str, cwd: str, scope: RepoScope | None = None,
         lines.append(f"Standing approval file unusable, so it approves nothing: {world.standing_problem}")
     else:
         lines.append(f"Standing approval OFF: no file at {standing_path()}; each release needs its own approval.")
-    if not transcript_path:
+    if not transcript_path or ledger.unread:
         # Without the session's transcript only the standing approval is known; claiming
         # "none open" here would state what was never read.
+        if ledger is not None and ledger.unread:
+            lines.append(f"Per-session approvals unreadable: {ledger.unread}. "
+                         "The standing-approval line holds without them.")
         return "\n".join(lines)
     if ledger.last_approve_args:
         lines.append("Last /approve named: " + ", ".join(ledger.last_approve_args))
@@ -3424,18 +3431,13 @@ def main(argv: list[str]) -> None:
         # too, so a bare `--status` (as the skill descriptions name it) finds its transcript.
         session = opts.get("--session") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
         transcript = opts.get("--transcript") or (_find_transcript(session) if session else None)
-        problem = None
-        if not transcript:
-            problem = ("no transcript found for "
-                       + (f"session {session}" if session else "this session (no --session and no CLAUDE_CODE_SESSION_ID)"))
-        elif not (os.path.isfile(transcript) and os.access(transcript, os.R_OK)):
-            # build_ledger reads an unopenable file as an empty session, which would print
-            # "none open" for approvals it never read.
-            problem, transcript = f"the transcript {transcript} cannot be read", None
         # The standing approval is a file and needs no transcript: it is printed either way.
+        # A transcript that cannot be opened is reported by status() from the read itself.
         print(status(transcript or "", opts.get("--cwd") or os.getcwd()))
-        if problem:
-            print(f"Per-session approvals unreadable: {problem}. The standing-approval line holds without them.")
+        if not transcript:
+            print("Per-session approvals unreadable: no transcript found for "
+                  + (f"session {session}" if session else "this session (no --session and no CLAUDE_CODE_SESSION_ID)")
+                  + ". The standing-approval line holds without them.")
         return
 
     try:
