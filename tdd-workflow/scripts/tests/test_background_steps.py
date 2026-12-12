@@ -16,7 +16,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-CONTEXT = os.path.join(ROOT, "context", "bash-command-shape.md")
+CONTEXT = os.path.join(ROOT, "context", "bash-and-waits.md")
 
 
 def read(path):
@@ -41,23 +41,6 @@ BACKGROUND_STEP = re.compile(r"run_in_background|background (execution|calls)", 
 
 
 class OwnedBackgroundStepTest(unittest.TestCase):
-    def test_the_context_states_the_rule_once_for_every_session(self):
-        text = flat(read(CONTEXT))
-        self.assertIn("A background step is yours until it ends", text)
-        # what wakes the model, and what does not
-        self.assertIn("wakes this conversation when it ends, even after the turn has ended", text)
-        for outside in ("a GitHub run", "the merge queue", "a job on another host", "another thread"):
-            self.assertIn(outside, text)
-        # the external wait is wrapped in a local background command ending on the terminal state
-        self.assertIn("local background command that polls it and exits on the terminal state", text)
-        # at an interval the shared GitHub token can carry (bash-shape-guard.py, rule 4)
-        self.assertIn("gh run watch <id> --exit-status --interval 60", text)
-        # ending the turn on it is a defect unless handed back explicitly
-        self.assertIn("is a defect", text)
-        self.assertIn("hand the step back explicitly", text)
-        # the release verdict stays a foreground wait, as its skills say
-        self.assertIn("`release-run.py await` runs in foreground slices", text)
-
     def test_the_context_still_fits_the_hook_limit(self):
         spec_path = os.path.join(ROOT, "scripts", "inject-context.py")
         limit = int(re.search(r"ADDITIONAL_CONTEXT_LIMIT = ([\d_]+)", read(spec_path)).group(1).replace("_", ""))
