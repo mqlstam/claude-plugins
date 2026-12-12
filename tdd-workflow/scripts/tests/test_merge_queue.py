@@ -344,6 +344,28 @@ class Fixes1223Test(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertLessEqual(clock.t, 540 + mq.GH_CALL_TIMEOUT_S)
 
+    def test_any_group_read_without_the_enqueue_time_carries_the_warning(self):
+        ok = self.run_("Merge result proof", "gh-readonly-queue/main/pr-12-aaa", "s1", "completed", "success",
+                       "2026-11-02T10:00:00Z")
+        (code, line), _ = run_await(FakeGh([pr(queued=False)], runs=[ok]))
+        self.assertIn("merge_group_runs=no-failure", line)
+        self.assertIn("merge_group_runs=enqueue-unread", line)
+        going = self.run_("Merge result proof", "gh-readonly-queue/main/pr-12-aaa", "s1", "in_progress", None,
+                          "2026-11-02T10:00:00Z")
+        (code, line), _ = run_await(FakeGh([pr(queued=False)], runs=[going]))
+        self.assertIn("merge_group_runs=running", line)
+        self.assertIn("merge_group_runs=enqueue-unread", line)
+
+    def test_a_failure_does_not_hide_a_run_still_going(self):
+        runs = [self.run_("Optional lint", "gh-readonly-queue/main/pr-12-bbb", "s2", "completed", "failure",
+                          "2026-11-02T11:00:00Z"),
+                self.run_("Merge result proof", "gh-readonly-queue/main/pr-12-bbb", "s2", "in_progress", None,
+                          "2026-11-02T11:00:01Z")]
+        (code, line), _ = run_await(FakeGh([pr(), pr(queued=False)], runs=runs))
+        self.assertIn("merge_group_run=https://x/runs/9 name=Optional lint conclusion=failure", line)
+        self.assertIn("merge_group_runs=running", line)
+        self.assertNotIn("enqueue-unread", line)
+
     def test_an_empty_repo_is_refused(self):
         for argv in (["await", "12", "--head", HEAD, "--slice-min", "9", "--repo", ""], ["dequeue", "12", "--repo", ""]):
             gh = FakeGh([pr(state="MERGED", queued=False, merge=M)])

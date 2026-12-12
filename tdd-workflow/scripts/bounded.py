@@ -9,8 +9,12 @@ like any failure and tells it apart from an exit 124.
 
 A group of its own also leaves the group the caller's shell kills, so the child is
 tied to this process instead: SIGTERM, SIGINT or SIGHUP here kills the child's group
-first (those signals are held from before the fork until the child is known, so one
-that arrives while it starts is acted on, not lost), and on Linux the child is killed
+first and then goes on to the caller's own handling of it (Python's KeyboardInterrupt
+for SIGINT, the default action otherwise). One that arrives before the child is known
+is kept and acted on the moment it is: Python runs signal handlers on the main thread
+between its own steps, so the handler and the code that records the child never
+interleave. Outside the main thread no handler can be installed and the child is tied
+only by the kernel (below). On Linux the child is killed
 by the kernel when this process dies of anything, SIGKILL included
 (PR_SET_PDEATHSIG; a child whose parent died before that was set ends itself before
 exec). macOS has no such signal: there a SIGKILL of this process alone leaves the
@@ -44,11 +48,9 @@ _FORWARDED = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 _PR_SET_PDEATHSIG = 1
 
 
-def _own_session(parent: int, mask: set) -> None:
-    """In the child, before exec: a session of its own, the caller's signal mask back,
-    and on Linux death with its parent."""
+def _own_session(parent: int) -> None:
+    """In the child, before exec: a session of its own, and on Linux death with its parent."""
     os.setsid()
-    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
     if sys.platform.startswith("linux"):
         with contextlib.suppress(OSError, AttributeError):
             ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
@@ -63,40 +65,51 @@ def _kill(child: subprocess.Popen, sig: int) -> None:
 
 @contextlib.contextmanager
 def _tied():
-    """Hold SIGTERM, SIGINT and SIGHUP from before the fork; once `started(child)` is
-    called they are let through, and one that ends this process ends the child's group
-    first. Yields `started` and the caller's signal mask, which the child gets back."""
-    box: dict = {}
+    """While installed, SIGTERM, SIGINT and SIGHUP end the child's group, then reach the
+    handler that was there before. Yields `started(child)`, which records the child and
+    acts on a signal that came before it."""
+    box: dict = {"child": None, "pending": []}
+    previous: dict = {}
 
-    def end(signum, _frame):
-        child = box.get("child")
-        if child is not None:
-            _kill(child, signal.SIGKILL)
-        signal.signal(signum, signal.SIG_DFL)
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signum})
-        os.kill(os.getpid(), signum)
+    def pass_on(signum, frame):
+        before = previous.get(signum, signal.SIG_DFL)
+        if callable(before):
+            before(signum, frame)
+        elif before == signal.SIG_DFL:
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+        # SIG_IGN: the caller ignores it, and so does this process.
 
-    # Handlers can be installed only on the main thread; elsewhere nothing is held.
-    main = threading.current_thread() is threading.main_thread()
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, _FORWARDED if main else ())
-    previous = {sig: signal.signal(sig, end) for sig in _FORWARDED} if main else {}
+    def end(signum, frame):
+        if box["child"] is None:
+            box["pending"].append((signum, frame))
+            return
+        _kill(box["child"], signal.SIGKILL)
+        pass_on(signum, frame)
+
+    if threading.current_thread() is threading.main_thread():
+        for sig in _FORWARDED:
+            previous[sig] = signal.signal(sig, end)
 
     def started(child: subprocess.Popen | None) -> None:
         box["child"] = child
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)  # a held signal is delivered here
+        for signum, frame in box["pending"]:
+            if child is not None:
+                _kill(child, signal.SIGKILL)
+            pass_on(signum, frame)
+        box["pending"].clear()
 
     try:
-        yield started, mask
+        yield started
     finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         for sig, handler in previous.items():
             signal.signal(sig, handler)
 
 
-def _spawn(argv: list[str], started, mask, **kwargs) -> subprocess.Popen:
+def _spawn(argv: list[str], started, **kwargs) -> subprocess.Popen:
     parent = os.getpid()
     try:
-        child = subprocess.Popen(argv, preexec_fn=lambda: _own_session(parent, mask), **kwargs)
+        child = subprocess.Popen(argv, preexec_fn=lambda: _own_session(parent), **kwargs)
     except OSError:
         started(None)
         raise
@@ -132,9 +145,9 @@ def run(argv: list[str], timeout: float, cwd=None, env=None, input: bytes | str 
         if input is not None:
             in_file.write(input.encode() if isinstance(input, str) else input)
             in_file.seek(0)
-        with _tied() as (started, mask):
+        with _tied() as started:
             try:
-                child = _spawn(argv, started, mask, cwd=cwd, env=env,
+                child = _spawn(argv, started, cwd=cwd, env=env,
                                stdin=in_file if input is not None else subprocess.DEVNULL,
                                stdout=out_file, stderr=err_file)
             except OSError as error:
@@ -159,9 +172,9 @@ def run(argv: list[str], timeout: float, cwd=None, env=None, input: bytes | str 
 def run_attached(argv: list[str], timeout: float, env=None, grace: float | None = None) -> int:
     """`argv` with this process's stdin, stdout and stderr, in its own process group,
     ended at `timeout` seconds; its exit status, or 124 with the reason on stderr."""
-    with _tied() as (started, mask):
+    with _tied() as started:
         try:
-            child = _spawn(argv, started, mask, env=env)
+            child = _spawn(argv, started, env=env)
         except OSError as error:
             print(f"{argv[0]} could not start: {error}", file=sys.stderr)
             return 127

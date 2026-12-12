@@ -293,20 +293,22 @@ def failing_group_runs(slug: str, pr: str, base: str, enqueued_at: str | None, s
         return [f"merge_group_runs=unread group={newest.get('head_branch')}: its runs could not be read "
                 f"whole; {read_group}"]
     bad = [r for r in group if r.get("status") == "completed" and r.get("conclusion") in NOT_SUCCEEDED]
-    if bad:
-        lines = [f"merge_group_run={r.get('html_url')} name={r.get('name')} conclusion={r.get('conclusion')}"
-                 for r in sorted(bad, key=lambda r: str(r.get("name")))]
-        if since is None:
-            lines.append(f"merge_group_runs=enqueue-unread group created {newest.get('created_at')}: this "
-                         "entry's enqueue time was not read, so the group may be an earlier enqueue's")
-        return lines
-    states = ", ".join(sorted({f"{r.get('name')}={r.get('conclusion') or r.get('status')}" for r in group}))
     running = [r for r in group if r.get("status") != "completed"]
+    states = ", ".join(sorted({f"{r.get('name')}={r.get('conclusion') or r.get('status')}" for r in group}))
+    lines = [f"merge_group_run={r.get('html_url')} name={r.get('name')} conclusion={r.get('conclusion')}"
+             for r in sorted(bad, key=lambda r: str(r.get("name")))]
     if running:
-        return [f"merge_group_runs=running group={newest.get('head_branch')} ({states}): the group's runs had "
-                f"not finished when the PR left the queue; what removed it is not known yet: {read_group}"]
-    return [f"merge_group_runs=no-failure group={newest.get('head_branch')} ({states}): GitHub removed "
-            "the PR for another reason (a check that never reported, a conflict, a dequeue)"]
+        # Reported beside a failure too: an unfinished required run may be what removed it.
+        lines.append(f"merge_group_runs=running group={newest.get('head_branch')} ({states}): the group's runs "
+                     f"had not finished when the PR left the queue; read them once they end: {read_group}")
+    if not lines:
+        lines.append(f"merge_group_runs=no-failure group={newest.get('head_branch')} ({states}): GitHub "
+                     "removed the PR for another reason (a check that never reported, a conflict, a dequeue)")
+    if since is None:
+        # Whatever the group shows, it may be an earlier enqueue's.
+        lines.append(f"merge_group_runs=enqueue-unread group created {newest.get('created_at')}: this "
+                     "entry's enqueue time was not read, so the group may be an earlier enqueue's")
+    return lines
 
 
 def await_merge(pr: str, head: str, repo: str, slice_s: float, until: float | None,

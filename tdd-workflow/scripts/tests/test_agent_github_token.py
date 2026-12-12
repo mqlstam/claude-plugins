@@ -310,8 +310,11 @@ class Fixes1223Test(Base):
         # platform reads as macOS, which has no death signal: only the held signal ends it.
         pidfile = Path(self.tmp.name) / "child.pid"
         script = (f"import os, signal, subprocess, sys\nsys.path.insert(0, {str(SCRIPT.parent)!r})\n"
-                  "import bounded\nsys.platform = 'darwin'\nreal = subprocess.Popen\n"
-                  "def popen(*a, **k):\n    child = real(*a, **k)\n    os.kill(os.getpid(), signal.SIGTERM)\n"
+                  "import bounded, threading, time\nsys.platform = 'darwin'\nreal = subprocess.Popen\n"
+                  # A second thread that blocks nothing: the kernel may hand the signal to it.
+                  "helper = threading.Thread(target=time.sleep, args=(60,), daemon=True)\nhelper.start()\n"
+                  "def popen(*a, **k):\n    child = real(*a, **k)\n    signal.pthread_kill(helper.ident, signal.SIGTERM)\n"
+                  "    time.sleep(0.2)\n"
                   "    return child\n"
                   "bounded.subprocess.Popen = popen\n"
                   f"bounded.run_attached([sys.executable, '-c', \"import os, time; open({str(pidfile)!r}, 'w')"
@@ -348,6 +351,25 @@ class Fixes1223Test(Base):
         while self.alive(pid) and time.monotonic() < end:
             time.sleep(0.05)
         self.assertFalse(ran.exists(), "the command ran after its wrapper was killed")
+
+    def test_ctrl_c_reaches_the_callers_own_handling(self):
+        root = Path(self.tmp.name)
+        pidfile = root / "child.pid"
+        script = (f"import sys\nsys.path.insert(0, {str(SCRIPT.parent)!r})\nimport bounded\n"
+                  "try:\n"
+                  f"    bounded.run_attached([sys.executable, '-c', \"import os, time; open({str(pidfile)!r}, 'w')"
+                  ".write(str(os.getpid())); time.sleep(30)\"], 60)\n"
+                  "except KeyboardInterrupt:\n    print('caught', flush=True)\n"
+                  "finally:\n    print('finally', flush=True)\n")
+        caller = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+        pid = self.pid_after(pidfile)
+        caller.send_signal(signal.SIGINT)
+        out, _ = caller.communicate(timeout=20)
+        self.assertEqual((caller.returncode, out), (0, "caught\nfinally\n"))
+        end = time.monotonic() + 5
+        while self.alive(pid) and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertFalse(self.alive(pid), "the child outlived the Ctrl-C")
 
     def test_a_hung_openssl_is_stopped_at_its_bound(self):
         env = self.fake_on_path("openssl", "import time\ntime.sleep(20)")
