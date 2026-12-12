@@ -38,6 +38,7 @@ machine are left alone: their sessions keep their own habits.
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -298,14 +299,19 @@ def _heredoc_bodies(text: str, i: int, pending: list[tuple[str, bool]]) -> int:
     return min(i, n)
 
 
-def _placeholder(body: str) -> str:
+def _placeholder(tag: int, index: int, body: str) -> str:
     """One word standing for a substitution's output: computed (it starts with `$`),
     and naming the body's words, so `ssh "$(boxes login production corpus)"` still
-    reads which box it reaches."""
-    return "$SUB:" + re.sub(r"[^\w.:@-]+", "-", body)[:200]
+    reads which box it reaches. `tag` names the reading that made it: a text handed
+    on to a shell carries its parent's placeholders, already read there."""
+    return f"$SUB{tag}x{index}:" + re.sub(r"[^\w.:@-]+", "-", body)[:200]
 
 
-def _scan(text: str, start: int, inner: bool) -> tuple[str, list[str], int]:
+_PLACEHOLDER = re.compile(r"\$SUB(\d+)x(\d+):")
+_TAGS = itertools.count()
+
+
+def _scan(text: str, start: int, inner: bool, tag: int = 0) -> tuple[str, list[str], int]:
     """Read `text` from `start` as the shell does, lifting out every command
     substitution (`$(...)`, backticks; inside double quotes too, never inside single
     quotes or a heredoc body): returns the text with each replaced by a placeholder, their
@@ -331,14 +337,14 @@ def _scan(text: str, start: int, inner: bool) -> tuple[str, list[str], int]:
         elif text.startswith("$(", i) and not text.startswith("$((", i):
             _o, _b, close = _scan(text, i + 2, True)
             bodies.append(text[i + 2:close])
-            out.append(_placeholder(bodies[-1]))
+            out.append(_placeholder(tag, len(bodies) - 1, bodies[-1]))
             i = close + 1
         elif c == "`":
             j = i + 1
             while j < n and text[j] != "`":
                 j += 2 if text[j] == "\\" else 1
             bodies.append(text[i + 1:j])
-            out.append(_placeholder(bodies[-1]))
+            out.append(_placeholder(tag, len(bodies) - 1, bodies[-1]))
             i = j + 1
         elif dq:
             out.append(c)
@@ -373,10 +379,8 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
     """Every simple command `text` runs, in order, with the directory it runs in."""
     if depth > 4:
         return []
-    text, substituted, _end = _scan(text, 0, False)
-    early: list[Cmd] = []
-    for body in substituted:
-        early += commands(body, cwd, remote, depth + 1)
+    tag = next(_TAGS)
+    text, substituted, _end = _scan(text, 0, False, tag)
     masked = mask_inert(text)
     code = mask_inert(text, keep=lambda _c, r: r.kind in ("single", "double"))
     heredocs = [r for r in inert_regions(text) if r.kind == "heredoc"]
@@ -389,6 +393,10 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
     out: list[Cmd] = []
     here = cwd
     for k, (words, redirects, moved, start, end, sep) in enumerate(parsed):
+        # A substitution runs first, in the directory its command runs in.
+        for m in _PLACEHOLDER.finditer(text, start, end):
+            if int(m.group(1)) == tag:
+                out += commands(substituted[int(m.group(2))], None if here == _UNKNOWN else here, remote, depth + 1)
         if not words:
             continue
         pipe_to: list[list[str]] = []
@@ -433,7 +441,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
                 inner.append((shlex.join(words[k2 + 2:]), remote))
         for body, is_remote in inner:
             out += commands(body, None if is_remote else run_dir, is_remote, depth + 1)
-    return early + out
+    return out
 
 
 # ---------------------------------------------------------------------------

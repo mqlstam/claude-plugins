@@ -144,6 +144,14 @@ class TextThatIsNotACommandTest(Checkouts):
         self.refused("x=$(git checkout -q main && git rev-parse HEAD); echo $x")
         self.refused("echo `git switch main`")
         self.allowed('git log -1 --format=%H "$(git rev-parse HEAD)"')
+        # Found in review: a substitution runs where its command runs, after a `cd`.
+        self.allowed(f'cd {self.own} && echo "$(git checkout -q main)"', cwd=self.primary)
+        self.refused(f'cd {self.own} && cd {self.lane} && out=$(git checkout -b x 2>&1)', cwd=self.own)
+        # A text handed on to a shell carries the parent's substitutions, already read there
+        # (the replay found this crash in a first version of the fix).
+        self.allowed('bash -c "git status $(pwd) $(date)"')
+        self.allowed('ssh host "cd /x && echo $(date) $(hostname)"')
+        self.refused('bash -c "echo $(git stash)"')
 
     def test_option_values_are_not_options(self):
         self.allowed("git commit -uno -m wip")
