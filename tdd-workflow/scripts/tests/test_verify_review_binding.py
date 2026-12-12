@@ -131,6 +131,18 @@ class Binding(unittest.TestCase):
         self.assertNotIn("re-reads its findings", out)
         self.assertIn("vendor/lib", out.split("Paths to read")[1])
 
+    def test_the_overflow_listing_shows_a_hidden_gitlink(self):
+        # Codex round-3 finding: past 200 paths the printed listing command hid gitlinks.
+        review_id, _ = start(self.run_)
+        end(self.run_, review_id)
+        for i in range(201):
+            (self.root / f"f{i:03}.py").write_text(f"x = {i}\n")
+        git(self.root, "config", "diff.ignoreSubmodules", "all")
+        git(self.root, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},vendor/lib")
+        _, out = start(self.run_, "--delta")
+        listing = out.split("more: ")[1].strip().split()
+        self.assertIn("vendor/lib", git(self.root, *listing[1:]))
+
     def test_a_reread_keeps_the_base_a_deletion_shows_against(self):
         # Codex re-read finding 2: the re-read lost its base, so a deleted file vanished.
         (self.root / "shared.py").unlink()

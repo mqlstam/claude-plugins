@@ -3196,7 +3196,7 @@ def review_end_problem(cmd: str, payload: dict) -> str | None:
     try:
         # A call, not a mention: some word names the script and the next is the
         # subcommand (`rg 'verify-state.py review-end' scripts` only mentions it).
-        said = shlex.split(cmd, comments=True)
+        said = shlex.split(cmd)
         if not any(w.endswith("verify-state.py") and nxt == "review-end" for w, nxt in zip(said, said[1:])):
             return None
     except ValueError:

@@ -546,7 +546,10 @@ def review_start(root, kind, after=None):
     for path in paths[:200]:
         print(f"  {path}")
     if len(paths) > 200:
-        print(f"  ... and {len(paths) - 200} more (`git diff --name-only` of the two trees)")
+        listing = (f"git diff-tree -r --name-only --no-renames --ignore-submodules=none "
+                   f"{request['base']} {request['tree']}" if request["base"]
+                   else f"git ls-tree -r --name-only {request['tree']}")
+        print(f"  ... and {len(paths) - 200} more: {listing}")
     return 0
 
 

@@ -37,6 +37,12 @@ class ReviewEndGateTest(unittest.TestCase):
         reason = hook(f"{VS} review-end 0123456789abcdef READY --reviewer native")
         self.assertIn("the main conversation does not end a VERIFY review", reason)
 
+    def test_a_hash_in_the_plugin_path_is_no_comment(self):
+        # Codex round-3 finding: shlex's comment mode cut `/opt/plugin#1/...` short.
+        reason = hook("python3 /opt/plugin#1/scripts/verify-state.py review-end 0123456789abcdef READY "
+                      "--reviewer native")
+        self.assertIn("the main conversation does not end a VERIFY review", reason)
+
     def test_a_delegated_reviewer_ends_in_the_attested_form(self):
         self.assertIsNone(hook(f"{VS} review-end 0123456789abcdef READY --reviewer attested:claude:verify-r1"))
 
