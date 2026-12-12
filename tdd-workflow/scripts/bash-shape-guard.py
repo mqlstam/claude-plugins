@@ -89,6 +89,20 @@ watch belongs in the background, so that is where this rule matters):
     The fix is `--interval 60`. An interval computed at runtime (`-i "$N"`) cannot
     be read and passes; `--help` watches nothing and passes.
 
+Rule 5, the owner's standing refusals. Refused in either mode: the commands the
+guarded repository's rules forbid outright (shared-tree git, force push, hook bypass,
+pattern pkill, `docker system prune`, a production secrets prune, an own `ssh -L` to
+the corpus box, removing the corpus cutover lock, writing the owner's approval file,
+a provider key fetched into a file, an env file printed whole). They live in
+standing_refusals.py, which says where each applies and why; this hook runs them so
+they cost no process of their own.
+
+Rule 6, volume-wiping docker. Refused in either mode, on the raw command text, mention
+included: `docker compose ... down -v|--volumes`, `docker volume rm|prune`. The
+audited per-worktree teardown script runs its `docker volume rm` as a subprocess this
+hook never sees, so surgical teardown still works. (It was block-destructive-docker.sh,
+a process of its own on every Bash call.)
+
 A crash in this script allows the command: it guards habits, not security, and
 must never be the reason work stops. The release gate is the security guard.
 """
@@ -105,6 +119,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from shell_text import Region, inert_regions, mask_inert, simple_commands  # noqa: E402
+import standing_refusals  # noqa: E402
 
 # The longest foreground sleep a command may hold, summed over its `sleep`s.
 #
@@ -629,15 +644,27 @@ def release_wait(cmd: str, background: bool) -> str | None:
     return None
 
 
+# Rule 6, as block-destructive-docker.sh read it (grep -E, one line at a time).
+_VOLUME_WIPE = re.compile(r"docker[ \t\r\f\v]+compose[^|;&\n]*down[^|;&\n]*(-v|--volumes)"
+                          r"|docker[ \t\r\f\v]+volume[ \t\r\f\v]+(rm|prune)")
+
+
 def decide(payload: dict) -> str | None:
     tool_input = payload.get("tool_input") or {}
+    raw = str(tool_input.get("command") or "")
+    if _VOLUME_WIPE.search(raw):
+        return ("Volume-wiping docker command blocked. For per-worktree teardown use "
+                f"./scripts/teardown-worktree.sh (surgical, wt-* only). Blocked: {raw}")
     # Bash removes line continuations before it reads words; so does every rule here.
-    cmd = _join_continuations(str(tool_input.get("command") or ""))
+    cmd = _join_continuations(raw)
     why = release_wait(cmd, bool(tool_input.get("run_in_background")))
     if why:
         return (f"Refused before running: {why}. Run it in the foreground, with no `&`, with `--slice-min "
                 f"9` and the Bash tool's `timeout` at 600000; exit 6 means the slice ended and the run goes "
                 f"on, so run the same command again until it prints the verdict. Nothing ran.")
+    why = standing_refusals.refusal(cmd, payload.get("cwd"))
+    if why:
+        return f"Refused before running: {why}. Nothing ran."
     if not cmd or not any(w in cmd for w in ("sleep", "watch", "|")):
         return None
     why = watch_interval(cmd)
