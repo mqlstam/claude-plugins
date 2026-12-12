@@ -22,7 +22,8 @@ argument-hint: <target> [--layers]
    library the version and the guides you read. When the project has its own docs skill
    (Endoxia: `library-docs`), load it: it holds the method and that stack's traps.
    Without one: the version comes from the lockfile or image pins; read that version's
-   guides, not only its types; read pages as raw text, never a WebFetch summary.
+   guides, not only its types; read pages as raw text, never a WebFetch summary; and
+   settle what a provider actually does with a live probe.
 
 ## Build shape — single agent by default
 

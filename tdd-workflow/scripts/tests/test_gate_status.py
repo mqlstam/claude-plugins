@@ -11,6 +11,13 @@ GATE = os.path.join(os.path.dirname(HERE), "release-approval-gate.py")
 SESSION = "11111111-2222-3333-4444-555555555555"
 
 
+def typed_approve(args):
+    """A typed `/approve <args>`, in the shape Claude Code writes it into the transcript."""
+    content = (f"<command-message>approve</command-message>\n<command-name>/approve</command-name>"
+               f"\n<command-args>{args}</command-args>")
+    return {"type": "user", "parentUuid": "u0", "uuid": "u1", "message": {"role": "user", "content": content}}
+
+
 class StatusTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -25,10 +32,11 @@ class StatusTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def write_transcript(self):
+    def write_transcript(self, *entries):
         path = os.path.join(self.config_dir, "projects", "-repo", f"{SESSION}.jsonl")
         with open(path, "w") as fh:
-            fh.write("")
+            for entry in entries:
+                fh.write(json.dumps(entry) + "\n")
         return path
 
     def status(self, *args, session_env=SESSION):
@@ -42,13 +50,13 @@ class StatusTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         return out.stdout
 
-    def test_bare_status_finds_the_session_from_the_environment(self):
+    def test_bare_status_reads_the_sessions_approvals_from_the_environment(self):
         # Before 1.22.2 a bare call printed only "No transcript found for this session."
-        self.write_transcript()
+        self.write_transcript(typed_approve("ship"))
         text = self.status()
         self.assertIn("Standing approval ON", text)
         self.assertIn("merge, ship", text)
-        self.assertIn("Open approvals this session", text)
+        self.assertIn("Last /approve named: ship", text)
         self.assertNotIn("unreadable", text)
 
     def test_without_a_transcript_the_standing_approval_is_still_printed(self):
@@ -63,9 +71,21 @@ class StatusTest(unittest.TestCase):
         self.assertIn(f"no transcript found for session {SESSION}", text)
 
     def test_an_explicit_session_wins_over_the_environment(self):
-        self.write_transcript()
+        self.write_transcript(typed_approve("merge"))
         text = self.status("--session", SESSION, session_env="someone-else")
-        self.assertIn("Open approvals this session", text)
+        self.assertIn("Last /approve named: merge", text)
+
+    def test_an_unreadable_transcript_is_never_an_empty_session(self):
+        missing = os.path.join(self.tmp.name, "nowhere.jsonl")
+        text = self.status("--transcript", missing)
+        self.assertIn(f"the transcript {missing} cannot be read", text)
+        self.assertNotIn("Open approvals this session", text)
+
+    def test_no_standing_file_says_it_is_off(self):
+        os.unlink(self.standing)
+        text = self.status(session_env=None)
+        self.assertIn("Standing approval OFF", text)
+        self.assertIn("Per-session approvals unreadable", text)
 
 
 if __name__ == "__main__":
