@@ -238,10 +238,10 @@ def _to_stdout_file(redirects: list[tuple[str, str]]) -> bool:
     return False
 
 
-def _strip(words: list[str]) -> tuple[list[str], bool]:
-    """The words from the program a simple command runs, and whether an `env -C` /
-    `env --chdir` moved it somewhere this reading does not follow."""
-    moved = False
+def _strip(words: list[str]) -> tuple[list[str], str | None]:
+    """The words from the program a simple command runs, and the directory an
+    `env -C` / `env --chdir` moves it to (None when it does not move it)."""
+    moved = None
     i = 0
     while i < len(words):
         w = words[i]
@@ -252,8 +252,10 @@ def _strip(words: list[str]) -> tuple[list[str], bool]:
             takes = _WRAPPERS[name]
             i += 1
             while i < len(words) and (words[i].startswith("-") or (name == "env" and _ASSIGNMENT.match(words[i]))):
-                if name == "env" and words[i] in ("-C", "--chdir") or words[i].startswith("--chdir="):
-                    moved = True
+                if name == "env" and words[i] in ("-C", "--chdir") and i + 1 < len(words):
+                    moved = words[i + 1]
+                elif name == "env" and words[i].startswith(("--chdir=", "-C")) and len(words[i]) > 2:
+                    moved = words[i].split("=", 1)[1] if words[i].startswith("--") else words[i][2:]
                 i += 2 if words[i] in takes else 1
             if name == "timeout" and i < len(words):
                 i += 1  # the duration
@@ -376,19 +378,24 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
     code = mask_inert(text, keep=lambda _c, r: r.kind in ("single", "double"))
     heredocs = [r for r in inert_regions(text) if r.kind == "heredoc"]
     segs = simple_commands(masked)
-    parsed: list[tuple[list[str], list[tuple[str, str]], bool, int, int, str]] = []
+    parsed: list[tuple[list[str], list[tuple[str, str]], str | None, int, int, str]] = []
     for start, end, sep in segs:
         words, redirects = _words(code[start:end])
         words, moved = _strip(words)
         parsed.append((words, redirects, moved, start, end, sep))
     out: list[Cmd] = []
-    here = cwd
+    here, before = cwd, cwd
+    stack: list[tuple[str | None, str | None]] = []
     for k, (words, redirects, moved, start, end, sep) in enumerate(parsed):
+        if k and parsed[k - 1][5] == "(":
+            stack.append((here, before))
         # A substitution runs first, in the directory its command runs in.
         for m in _PLACEHOLDER.finditer(text, start, end):
             if int(m.group(1)) == tag:
                 out += commands(substituted[int(m.group(2))], None if here == _UNKNOWN else here, remote, depth + 1)
         if not words:
+            if sep == ")" and stack:
+                here, before = stack.pop()
             continue
         pipe_to: list[list[str]] = []
         j = k
@@ -398,10 +405,18 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
                 pipe_to.append(parsed[j][0])
         prog = os.path.basename(words[0])
         if prog in ("cd", "pushd") and not remote:
-            target = next((w for w in words[1:] if not w.startswith("-")), "~")
-            here = _resolve(here, target) or _UNKNOWN
+            if sep not in ("|", "|&", "&") and not (k and parsed[k - 1][5] in ("|", "|&")):
+                target = next((w for w in words[1:] if w == "-" or not w.startswith("-")), "~")
+                here, before = (before if target == "-" else _resolve(here, target) or _UNKNOWN), here
+            if sep == ")" and stack:
+                here, before = stack.pop()
             continue
-        run_dir = None if (moved or here == _UNKNOWN) else here
+        if here == _UNKNOWN:
+            run_dir = None
+        elif moved is not None:
+            run_dir = _resolve(here, moved) if moved else here
+        else:
+            run_dir = here
         out.append(Cmd(words, redirects, run_dir, remote, pipe_to))
         # Texts this command hands to a shell.
         inner: list[tuple[str, bool]] = []
@@ -432,6 +447,8 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
                 inner.append((shlex.join(words[k2 + 2:]), remote))
         for body, is_remote in inner:
             out += commands(body, None if is_remote else run_dir, is_remote, depth + 1)
+        if sep == ")" and stack:
+            here, before = stack.pop()
     return out
 
 
@@ -450,17 +467,18 @@ def _git(cmd: Cmd) -> tuple[str | None, list[str], list[str], str | None]:
     while i < len(args) and args[i].startswith("-"):
         a = args[i]
         if a == "-C" and i + 1 < len(args):
-            here = _resolve(here, args[i + 1])
+            here = _resolve(here, args[i + 1]) if args[i + 1] else here
             i += 2
         elif a == "-c" and i + 1 < len(args):
             cfg.append(args[i + 1])
             i += 2
         elif a in ("--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"):
-            here = None if a in ("--git-dir", "--work-tree") else here
+            if a == "--work-tree" and i + 1 < len(args):
+                here = _resolve(here, args[i + 1])
             i += 2
         else:
-            if a.startswith(("--git-dir=", "--work-tree=")):
-                here = None
+            if a.startswith("--work-tree="):
+                here = _resolve(here, a.split("=", 1)[1])
             i += 1
     if i >= len(args):
         return None, [], cfg, here
@@ -535,10 +553,10 @@ def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | No
     if co is None or not co.guarded:
         return None
     if sub == "worktree" and args[:1] and args[0] in ("remove", "rm") and \
-            ("--force" in args or any(re.fullmatch(r"-f+", a) for a in args)):
+            (_long(args[1:], "--force", 3) or "f" in _short_flags(args[1:])):
         return _FORCED_REMOVAL.format(what=f"`git worktree {' '.join(args)}`")
     if co.is_primary:
-        what = _moves_or_discards(sub, args)
+        what = _moves_or_discards(sub, args, here)
         if what:
             return (f"`git {sub}` {what} of the primary checkout ({co.root}), which every thread without a "
                     f"worktree of its own and every release share; git does not guard it. Do this in a "
@@ -551,29 +569,50 @@ def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | No
 _FORCED_REMOVAL = ("{what} removes a worktree past git's own refusal, and that refusal is what keeps another "
                    "lane's uncommitted work. Remove it without --force; if git refuses, the work in it is "
                    "someone's: commit and push it if it is yours, otherwise leave it")
-_REVISION = re.compile(r"^(?:HEAD|FETCH_HEAD|ORIG_HEAD|MERGE_HEAD|origin/.+|[0-9a-f]{7,40})(?:[~^]\d*)*$|[~^@]")
 
 
-def _moves_or_discards(sub: str, args: list[str]) -> str | None:
+def _long(args: list[str], option: str, shortest: int) -> bool:
+    """Whether `option` is given before any `--`, git taking any unambiguous prefix
+    of a long option (`--for` is `--force`); `shortest` is the shortest it takes."""
+    for a in args:
+        if a == "--":
+            return False
+        name = a.split("=", 1)[0]
+        if a.startswith("--") and len(name) >= shortest and option.startswith(name):
+            return True
+    return False
+
+
+def _moves_or_discards(sub: str, args: list[str], here: str) -> str | None:
     """What `git <sub> <args>` does to a checkout's HEAD or files, when it moves or
     discards them; None for what only adds to them (commit, merge, pull) or reads."""
     if sub in ("checkout", "switch"):
         return "moves the HEAD or replaces files"
     if sub == "reset":
-        if {"--hard", "--keep", "--merge"} & set(args):
+        if _long(args, "--hard", 4) or _long(args, "--keep", 3) or _long(args, "--merge", 4):
             return "discards the uncommitted work"
-        head = [a for a in args[:args.index("--")] if not a.startswith("-")] if "--" in args else \
-            [a for a in args if not a.startswith("-")]
-        if "--soft" in args or "--mixed" in args or (head and _REVISION.search(head[0])):
+        cut = args.index("--") if "--" in args else len(args)
+        named = [a for a in args[:cut] if not a.startswith("-")]
+        # One name and no path: a commit moves the HEAD, a path only unstages (git
+        # itself refuses a name that is both). A commit and paths only unstage.
+        if len(named) == 1 and cut == len(args) and not os.path.lexists(os.path.join(here, named[0])):
             return "moves the HEAD"
         return None
-    if sub == "stash" and not (args[:1] and args[0] in ("list", "show", "create")):
+    if sub == "stash" and not (args[:1] and args[0] in ("list", "show", "create", "export")):
         return "takes away or replaces the uncommitted work"
-    if sub == "clean" and ("f" in _short_flags(args, takes="e") or "--force" in args) \
-            and not ("n" in _short_flags(args, takes="e") or "--dry-run" in args):
-        return "deletes the untracked files"
-    if sub == "restore" and not ({"--staged", "-S"} & set(args) and not {"--worktree", "-W"} & set(args)):
-        return "discards the uncommitted changes"
+    if sub == "clean":
+        flags = _short_flags(args, takes="e", long_takes=frozenset({"--exclude"}))
+        dry = ("n" in flags or _long(args, "--dry-run", 3)) and not _long(args, "--no-dry-run", 6)
+        if not dry:
+            return "deletes the untracked files"
+    if sub == "restore":
+        flags = _short_flags(args, takes="s", long_takes=frozenset({"--source", "--pathspec-from-file"}))
+        staged = "S" in flags or _long(args, "--staged", 4)
+        worktree = "W" in flags or _long(args, "--worktree", 3)
+        if worktree or not staged:
+            return "discards the uncommitted changes"
+    if sub == "rm" and ("f" in _short_flags(args) or _long(args, "--force", 3)) and not _long(args, "--cached", 3):
+        return "deletes modified files"
     return None
 
 
@@ -583,13 +622,20 @@ def worktree_rm_rule(cmd: Cmd, resolver: Resolver) -> str | None:
     if cmd.remote or os.path.basename(cmd.words[0]) != "rm":
         return None
     args = cmd.words[1:]
-    if not any(a in ("-r", "-R", "--recursive") or re.fullmatch(r"-[A-Za-z]*[rR][A-Za-z]*", a) for a in args):
+    flags = args[:args.index("--")] if "--" in args else args
+    if not any(a in ("-r", "-R", "--recursive") or re.fullmatch(r"-[A-Za-z]*[rR][A-Za-z]*", a) for a in flags):
         return None
+    operands = False
     for a in args:
-        if a.startswith("-"):
+        if a == "--" and not operands:
+            operands = True
             continue
-        path = _resolve(cmd.cwd, a.rstrip("/"))
-        co = resolver.checkout(path) if path and os.path.isdir(path) else None
+        if a.startswith("-") and not operands:
+            continue
+        path = _resolve(cmd.cwd, a.rstrip("/") or a)
+        if not path or (os.path.islink(path) and not a.endswith("/")):
+            continue
+        co = resolver.checkout(path) if os.path.isdir(path) else None
         if co and co.guarded and co.root == path:
             return _FORCED_REMOVAL.format(what=f"`rm {' '.join(args)}`")
     return None

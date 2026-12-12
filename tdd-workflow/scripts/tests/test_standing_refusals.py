@@ -101,13 +101,35 @@ class PrimaryCheckoutTest(Checkouts):
         self.refused("git switch main", cwd=os.path.join(self.primary, "packages", "core"))
 
     def test_what_only_adds_or_reads_passes_in_the_primary_checkout(self):
+        open(os.path.join(self.primary, "x.ts"), "w").close()
         for command in ("git status --short", "git stash list", "git stash show -p", "git log --oneline -3",
                         "git show origin/main:README.md", "git checkout --help", "git clean -n", "git clean -nfd",
                         "git reset", "git reset -- x.ts", "git reset x.ts", "git restore --staged x.ts",
+                        "git reset HEAD -- x.ts", "git reset origin/main x.ts", "git restore -qS -- x.ts",
+                        "git stash export --print", "git rm --cached -f x.ts", "git clean -fn",
                         "git fetch origin main", "git merge --no-edit origin/main", "git pull --ff-only",
                         'git commit -m "never git checkout or git stash"', "git push origin HEAD:refs/heads/x",
                         "git branch -D old", "echo git checkout main", "grep -rn 'git switch' docs"):
             self.allowed(command, cwd=self.primary)
+
+    def test_spellings_git_accepts_are_read_as_git_reads_them(self):
+        # The 2026-12-12 review: abbreviations, clusters, a value that looks like a flag.
+        for command in ("git reset previous", "git reset --har", "git reset --ke HEAD~1",
+                        "git restore --staged -qW -- x.ts", "git restore --stag --work x.ts",
+                        "git clean -f --exclude -n", "git clean -fn --no-dry-run",
+                        "git -c clean.requireForce=false clean -d", "git rm -f x.ts", "git rm --forc x.ts"):
+            self.refused(command, cwd=self.primary, word="primary checkout")
+
+    def test_where_the_command_runs_is_followed_as_the_shell_does(self):
+        self.refused(f"(cd {self.lane} && git status); git restore x.ts", cwd=self.primary)
+        self.refused(f"cd {self.lane} && cd - && git restore x.ts", cwd=self.primary)
+        self.refused("env -C . git restore x.ts", cwd=self.primary)
+        self.refused(f"env -C {self.primary} git restore x.ts", cwd=self.lane)
+        self.refused('git -C "" restore x.ts', cwd=self.primary)
+        self.refused("git --work-tree=. restore x.ts", cwd=self.primary)
+        self.refused(f"git --work-tree {self.primary} restore x.ts", cwd=self.lane)
+        self.allowed(f"(cd {self.primary} && git status); git restore x.ts", cwd=self.lane)
+        self.allowed(f"(cd {self.lane} && git restore x.ts)", cwd=self.primary)
 
     def test_a_worktree_of_its_own_is_free_again(self):
         # Shapes from the 2026-12-12 replay of past sessions, refused by 1.17.0 and 1.17.1.
@@ -143,7 +165,8 @@ class ForcedWorktreeRemovalTest(Checkouts):
     def test_a_forced_removal_is_refused_anywhere(self):
         for command in (f"git worktree remove --force {self.lane}", f"git worktree remove -f {self.own}",
                         f"git worktree remove -ff {self.own}", f"git -C {self.primary} worktree remove --force x",
-                        "git worktree rm --force ../x"):
+                        "git worktree rm --force ../x", "git worktree remove --for ../x",
+                        "git worktree remove -qf ../x"):
             for cwd in (self.lane, self.own, self.primary):
                 self.refused(command, cwd=cwd, word="past git's own refusal")
 
@@ -154,6 +177,16 @@ class ForcedWorktreeRemovalTest(Checkouts):
         self.allowed(f"rm -rf {self.lane}/packages", cwd=self.own)
         self.allowed(f"rm -f {self.lane}/x.log", cwd=self.own)
         self.allowed(f"rm -rf {self.other}", cwd=self.own)
+        dash = os.path.join(os.path.dirname(self.own), "-dash")
+        os.rename(self.own, dash)
+        try:
+            self.refused(f"rm -rf -- -dash", cwd=os.path.dirname(dash))
+        finally:
+            os.rename(dash, self.own)
+        link = os.path.join(self.other, "link")
+        os.symlink(self.lane, link)
+        self.allowed(f"rm -rf {link}", cwd=self.own)
+        self.refused(f"rm -rf {link}/", cwd=self.own)
 
     def test_an_unforced_removal_and_its_neighbours_pass(self):
         for command in (f"git worktree remove {self.lane}", f"git worktree remove {self.own}",
