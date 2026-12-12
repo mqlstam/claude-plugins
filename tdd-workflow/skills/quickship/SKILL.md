@@ -44,9 +44,7 @@ production (`/promote`, `/release`, `/hotfix`) need their own approval.
    Resolve conflicts and finish the merge with that same conventional subject.
    Right after the merge commit, run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py integrate`. Exit 0: the
    merge is exactly git's clean merge of the reviewed work and main, and the verdict
-   covers it without another review. Exit 1 names the paths a conflict resolution or
-   a hook changed: give them and the contracts they touch a targeted correctness
-   review, and once it is READY run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py record`.
+   covers it without another review. Exit 1 names the paths a conflict resolution, a hand edit or a hook changed: start an integration review of exactly this merge, `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-start --integration` (it needs the checkout to equal the merge commit), give its output and the contracts those paths touch to a correctness review as VERIFY step 2a does, and once the reviewer has ended it READY run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py record`.
    The same holds for every later integration retry.
    Keep commit hooks enabled. Never rewrite history or force-push.
 5. **Validate the merged tree**, as the pre-queue check says

@@ -58,7 +58,8 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
 2. **VERIFY before changing HEAD.** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py check` must exit 0: the READY
    verdict in `.claude/.verify-state.json` covers exactly the current contents. A
    missing verdict means complete VERIFY through /feature or /refactor first; changed
-   contents get a review of the paths it names, then validation. Check it now, before committing and before
+   contents get a delta review of the paths it names (`verify-state.py review-start
+   --delta`, then the reviewer, then `record`), then validation. Check it now, before committing and before
    merging main; those steps do not re-arm VERIFY. A new feature change does.
 
 3. **The PR the owner reviewed.** `gh pr view --json number,state,headRefOid,headRefName,url`.
@@ -272,9 +273,7 @@ merge commit with that same conventional subject.
 Keep commit hooks enabled. Do not rewrite history or force-push.
 Right after the merge commit, run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py integrate`. Exit 0: the
 merge is exactly git's clean merge of the reviewed work and main, and the verdict
-covers it without another review. Exit 1 names the paths a conflict resolution or
-a hook changed: give them and the contracts they touch a targeted correctness
-review, and once it is READY run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py record`.
+covers it without another review. Exit 1 names the paths a conflict resolution, a hand edit or a hook changed: start an integration review of exactly this merge, `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-start --integration` (it needs the checkout to equal the merge commit), give its output and the contracts those paths touch to a correctness review as VERIFY step 2a does, and once the reviewer has ended it READY run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py record`.
 A new verdict means a new marker: run the runtime criteria the resolved paths touch
 again (or name each flow NOT RUN with its reason) and open for review again;
 `review-covers` refuses the old marker. Under the approval in force (the standing

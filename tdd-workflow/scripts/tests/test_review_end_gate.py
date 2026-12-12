@@ -1,0 +1,53 @@
+"""The release gate, run as the PreToolUse hook runs it, decides who may end a VERIFY review."""
+import json
+import os
+import subprocess
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+GATE = os.path.join(os.path.dirname(HERE), "release-approval-gate.py")
+VS = "python3 /opt/plugin/scripts/verify-state.py"
+
+
+def hook(command, **payload):
+    env = {**os.environ, "CLAUDE_TDD_RELEASE_APPROVAL_CONFIG": os.path.join(HERE, "no-such-standing-approval.json")}
+    body = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": HERE, **payload}
+    out = subprocess.run([sys.executable, GATE], input=json.dumps(body), capture_output=True, text=True,
+                         env=env).stdout
+    return json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"] if out.strip() else None
+
+
+class ReviewEndGateTest(unittest.TestCase):
+    def test_the_correctness_reviewer_ends_under_its_own_id(self):
+        self.assertIsNone(hook(f"{VS} review-end 0123456789abcdef READY --reviewer native",
+                               agent_id="a1b2", agent_type="claude-tdd-workflow:correctness-reviewer"))
+
+    def test_the_reviewer_cannot_claim_an_attested_run(self):
+        reason = hook(f"{VS} review-end 0123456789abcdef READY --reviewer attested:codex:x",
+                      agent_id="a1b2", agent_type="correctness-reviewer")
+        self.assertIn("--reviewer native", reason)
+
+    def test_another_subagent_cannot_end_a_review(self):
+        reason = hook(f"{VS} review-end 0123456789abcdef READY --reviewer native",
+                      agent_id="b9", agent_type="claude-tdd-workflow:service-builder")
+        self.assertIn("only the correctness-reviewer", reason)
+
+    def test_the_main_session_cannot_end_a_review_natively(self):
+        reason = hook(f"{VS} review-end 0123456789abcdef READY --reviewer native")
+        self.assertIn("the main conversation does not end a VERIFY review", reason)
+
+    def test_a_delegated_reviewer_ends_in_the_attested_form(self):
+        self.assertIsNone(hook(f"{VS} review-end 0123456789abcdef READY --reviewer attested:claude:verify-r1"))
+
+    def test_review_end_is_one_plain_command(self):
+        reason = hook(f"{VS} review-end 0123456789abcdef READY --reviewer attested:codex:x && echo done")
+        self.assertIn("one plain command", reason)
+
+    def test_other_verify_state_calls_pass(self):
+        self.assertIsNone(hook(f"{VS} record"))
+        self.assertIsNone(hook(f"{VS} review-start --full"))
+
+
+if __name__ == "__main__":
+    unittest.main()

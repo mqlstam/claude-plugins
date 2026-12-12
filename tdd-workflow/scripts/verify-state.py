@@ -9,13 +9,40 @@ by mode and git object id, and every submodule by the commit it has checked
 out. Committing reviewed work leaves the contents, and so the verdict,
 unchanged; editing, adding or deleting any file does not.
 
-    verify-state.py record                 # VERIFY reached READY
+    verify-state.py review-start --full    # VERIFY, before launching the reviewer
+    verify-state.py review-start --delta [<id>]   # a re-read of what changed since a review
+    verify-state.py review-start --integration    # a conflict merge of main
+    verify-state.py review-end <id> READY|NEEDS_FIX --reviewer <identity>   # the reviewer
+    verify-state.py record                 # VERIFY reached READY: from the receipt
     verify-state.py check                  # before staging: the working tree
     verify-state.py check --commit <rev>   # after committing, and before pushing
     verify-state.py adopt-squash           # right before merging main in
     verify-state.py integrate              # right after merging main in
     verify-state.py review-marker          # the marker the PR body carries
     verify-state.py review-covers <PR>     # /ship: the PR head is the reviewed work
+
+A verdict is the end of a review, never the author's claim. Until 1.22.0 `record` wrote
+READY for whatever the tree held; on endoxia-worker-1, 2026-11-12..12-12, 185 of 238
+refusals that ended in a `record` had no reviewer run in between, because the refusal
+said "review ... then record" and the shortest reading skipped the review. Now:
+
+- `review-start` snapshots the contents as a git tree (untracked files included, the
+  user's index untouched), kept by `refs/verify-reviews/<id>`, and stores the request in
+  the common git dir: outside every checkout, shared by all. It prints the tree, the base
+  tree and the paths to read. The reviewer reads that tree, never the working tree, so an
+  edit during the review cannot change what was read.
+- `review-end` is the reviewer's last step and writes the receipt once. `--reviewer`
+  names the run: `native` for a correctness-reviewer subagent (the release gate's
+  hook allows it only from that agent type; a subagent cannot know its own id), or
+  `attested:codex|claude:<clientRequestId>` for a delegated reviewer, which no hook
+  can check and the verdict records as attested.
+- A delta review names its predecessor receipt, READY or NEEDS_FIX, and reads only what
+  changed since; its chain must reach a full or integration review. An integration
+  review reads exactly the merge commit (a clean checkout is required) and the paths
+  that differ from git's clean merge.
+- `record` stays VERIFY's last step, after the reviewer, the runtime check and local
+  validation, and chooses nothing: it writes READY only from a READY receipt whose
+  tree is exactly the current contents.
 
 The PR body carries a marker naming the verdict that reviewed it (the verdict's
 `treeDigest`), and /ship lands a PR only when its head is covered by a verdict AND
@@ -63,7 +90,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 STATE_PATH = ".claude/.verify-state.json"
-FORMAT = 5
+# FORMAT 6 names the review that reached the verdict. A FORMAT 5 verdict, written by the
+# author's own `record` before 1.22.0, still covers what it covered (check, a clean
+# integrate, the PR marker), but no review extends it.
+FORMAT = 6
+LEGACY_FORMAT = 5
 MAIN_REF = "refs/remotes/origin/main"
 GITLINK = "160000"
 
@@ -83,8 +114,9 @@ class Refusal(Exception):
     """The contents cannot be bound to a verdict as they stand."""
 
 
-def git(root, *args, stdin=None, check=True):
-    result = subprocess.run(["git", *args], cwd=root, input=stdin, capture_output=True)
+def git(root, *args, stdin=None, check=True, env=None):
+    result = subprocess.run(["git", *args], cwd=root, input=stdin, capture_output=True,
+                            env=None if env is None else {**os.environ, **env})
     if check and result.returncode != 0:
         raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
     return result.stdout
@@ -143,19 +175,22 @@ def submodule_entry(root, path, recorded_oid):
     return GITLINK, git(full, "rev-parse", "HEAD").decode().strip()
 
 
-def working_entry(root, path, index_modes, index_oids):
-    """The (mode, object id) a commit of this path would record now, or None when gone."""
+def working_entry(root, path, index_modes, index_oids, write=False):
+    """The (mode, object id) a commit of this path would record now, or None when gone.
+    With `write`, the blob is stored too, so a review tree can be built from it."""
     full = root / path
+    store = ["-w"] if write else []
     if index_modes.get(path) == GITLINK or (full.is_dir() and (full / ".git").exists()):
         return submodule_entry(root, path, index_oids.get(path, ""))
     if full.is_symlink():
         # The link's target text, hashed by git in the repository's object format.
-        return "120000", git(root, "hash-object", "--stdin", stdin=os.readlink(full).encode()).decode().strip()
+        return "120000", git(root, "hash-object", *store, "--stdin",
+                             stdin=os.readlink(full).encode()).decode().strip()
     if not full.is_file():
         return None
     mode = "100755" if os.access(full, os.X_OK) else "100644"
     # hash-object applies the repository's clean filters, as a commit would.
-    return mode, git(root, "hash-object", "--", path).decode().strip()
+    return mode, git(root, "hash-object", *store, "--", path).decode().strip()
 
 
 def index_contents(root):
@@ -170,7 +205,7 @@ def index_contents(root):
     return contents, modes
 
 
-def tree_contents(root):
+def tree_contents(root, write=False):
     """{path: "mode id"} for every file a commit of the working tree would contain."""
     refuse_masked_entries(root)
     contents, modes = index_contents(root)
@@ -179,7 +214,7 @@ def tree_contents(root):
         if mode == GITLINK:
             contents[path] = " ".join(submodule_entry(root, path, oids[path]))
     for path in changed_paths(root):
-        entry = working_entry(root, path, modes, oids)
+        entry = working_entry(root, path, modes, oids, write)
         if entry is None:
             contents.pop(path, None)
         else:
@@ -229,7 +264,7 @@ def read_state(path):
         return None, f"the VERIFY verdict at {path} is unreadable ({error}); run VERIFY again"
     if state.get("verdict") != "READY":
         return None, f"the recorded VERIFY verdict is {state.get('verdict')!r}, not READY"
-    if state.get("format") != FORMAT:
+    if state.get("format") not in (LEGACY_FORMAT, FORMAT):
         return None, "the recorded VERIFY verdict predates the current format; run VERIFY again"
     return state, None
 
@@ -261,19 +296,328 @@ def worktree_states(root):
     return paths
 
 
+# --- reviews: an immutable request, the reviewer's receipt -------------------------
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def reviews_dir(root):
+    """Requests and receipts live in the repository's common git dir: outside every
+    checkout (a worktree sweep never meets them) and shared by all of them."""
+    common = Path(git(root, "rev-parse", "--git-common-dir").decode().strip())
+    return (common if common.is_absolute() else root / common) / "verify-reviews"
+
+
+def write_json(path, data, exclusive=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if exclusive:
+        # A receipt is written once: a second end of the same review is refused.
+        with open(path, "x") as handle:
+            handle.write(json.dumps(data, indent=1, sort_keys=True) + "\n")
+        return
+    partial = path.with_name(path.name + ".partial")
+    partial.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
+    os.replace(partial, path)
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def snapshot_tree(root, contents):
+    """A git tree holding exactly these contents, kept from gc by refs/verify-reviews/.
+    Built in a temporary index, so the user's index is untouched."""
+    index = reviews_dir(root) / f"index-{os.getpid()}"
+    index.parent.mkdir(parents=True, exist_ok=True)
+    env = {"GIT_INDEX_FILE": str(index)}
+    try:
+        git(root, "read-tree", "--empty", env=env)
+        lines = "".join(f"{entry.split(' ')[0]} {entry.split(' ')[1]}\t{path}\n"
+                        for path, entry in sorted(contents.items()))
+        git(root, "update-index", "--index-info", stdin=lines.encode(), env=env)
+        return git(root, "write-tree", env=env).decode().strip()
+    finally:
+        index.unlink(missing_ok=True)
+
+
+def request_of(root, review_id):
+    if not re.fullmatch(r"[0-9a-f]{16}", review_id or ""):
+        return None
+    return read_json(reviews_dir(root) / f"{review_id}.json")
+
+
+def receipt_of(root, review_id):
+    if not re.fullmatch(r"[0-9a-f]{16}", review_id or ""):
+        return None
+    return read_json(reviews_dir(root) / f"{review_id}.receipt.json")
+
+
+def chain_problem(root, review_id):
+    """None when this review's chain of predecessors reaches a full or integration
+    review, every link ended; otherwise why not."""
+    seen = set()
+    while review_id:
+        if review_id in seen:
+            return f"review {review_id} is part of a cycle"
+        seen.add(review_id)
+        request, receipt = request_of(root, review_id), receipt_of(root, review_id)
+        if request is None or receipt is None:
+            return f"review {review_id} has no request or no receipt"
+        if request["kind"] in ("full", "integration"):
+            return None
+        review_id = request.get("predecessor")
+    return "the chain has no full review at its root"
+
+
+def newest_receipt(root, checkout):
+    """The newest ended review started from this checkout, or None."""
+    found = []
+    directory = reviews_dir(root)
+    if not directory.is_dir():
+        return None
+    for path in directory.glob("*.receipt.json"):
+        receipt = read_json(path)
+        request = receipt and request_of(root, receipt.get("id"))
+        if request and request.get("checkout") == str(checkout):
+            found.append((receipt.get("ended", ""), receipt["id"]))
+    return max(found)[1] if found else None
+
+
+def tree_paths(root, base, tree):
+    if not base:
+        return sorted(commit_contents(root, tree))
+    out = git(root, "diff", "--name-only", "--no-renames", "-z", base, tree).split(b"\0")
+    return sorted(p.decode() for p in out if p)
+
+
+def integration_scope(root, state):
+    """For HEAD as a merge of main into covered work: (problem, paths, ours, theirs).
+    `paths` is empty when the merge is exactly git's clean merge."""
+    parents = git(root, "rev-list", "--parents", "-n", "1", "HEAD").decode().split()[1:]
+    if len(parents) != 2:
+        return "HEAD is not a merge of two parents; integrate runs right after merging main in", [], None, None
+    ours, theirs = parents
+    if not covers_commit(root, state, ours):
+        return (f"the merge's first parent {ours[:12]} is not covered by the verdict; "
+                "review it with `review-start --delta` first"), [], ours, theirs
+    # Only main's own history is exempt from review; anything else merged in is new
+    # code. "Of main" means an ancestor of the fetched tip, not the tip itself: the
+    # remote-tracking ref is shared by every worktree, and another session's fetch
+    # may have moved it on since this merge was made.
+    of_main = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", theirs, MAIN_REF], cwd=root, capture_output=True
+    ).returncode == 0
+    if not of_main:
+        return (f"the merged-in parent {theirs[:12]} is not part of {MAIN_REF}; only an integration "
+                "of the fetched main is accepted. Review what it brings in with `review-start --delta`"), \
+            [], ours, theirs
+    # Exit 1 means conflicts; with --name-only --no-messages the output is the
+    # merged tree id followed by one conflicted path per line.
+    merge = subprocess.run(
+        ["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs],
+        cwd=root, capture_output=True,
+    )
+    if merge.returncode not in (0, 1):
+        raise subprocess.CalledProcessError(merge.returncode, merge.args, merge.stdout, merge.stderr)
+    lines = merge.stdout.decode().splitlines()
+    expected = lines[0].strip()
+    conflicted = [line for line in lines[1:] if line] if merge.returncode == 1 else []
+    actual = tree_of(root, "HEAD")
+    # Every difference from git's own merge result is part of what needs review: a
+    # resolution may also change files that did not conflict, and so may a hook.
+    edited = {line.split("\t", 1)[1]
+              for line in git(root, "diff", "--name-status", "--no-renames", expected, actual).decode().splitlines()}
+    other = "edited in the resolution" if conflicted else "differs from git's clean merge"
+    return None, [("conflicted" if path in conflicted else other, path)
+                  for path in sorted(set(conflicted) | edited)], ours, theirs
+
+
+def head_is_clean(root):
+    return tree_contents(root) == commit_contents(root, "HEAD")
+
+
+def review_start(root, kind, after=None):
+    review_id = os.urandom(8).hex()
+    head = git(root, "rev-parse", "HEAD").decode().strip()
+    request = {"id": review_id, "kind": kind, "checkout": str(root), "head": head, "started": now(),
+               "startedBy": os.environ.get("CLAUDE_SESSION_ID") or None, "predecessor": None}
+    if kind == "integration":
+        state, reason = read_state(root / STATE_PATH)
+        if state is None:
+            print(reason)
+            return 1
+        if not head_is_clean(root):
+            print("refused: an integration review reads the merge commit, so the checkout must equal "
+                  "HEAD; commit or remove what differs (`verify-state.py check --commit HEAD`)")
+            return 1
+        problem, paths, ours, theirs = integration_scope(root, state)
+        if problem:
+            print(f"refused: {problem}")
+            return 1
+        if not paths:
+            print("refused: HEAD is git's clean merge; run `verify-state.py integrate`, no review needed")
+            return 1
+        tree = tree_of(root, "HEAD")
+        paths = [path for _label, path in paths]
+        # The base is git's own merge result, conflict markers included, so the diff the
+        # reviewer reads is the resolution and nothing main brought in cleanly.
+        merged = subprocess.run(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages",
+                                 ours, theirs], cwd=root, capture_output=True).stdout.decode().split("\n")[0]
+        request.update(tree=tree, base=merged.strip(), paths=paths, merge=head, parents=[ours, theirs],
+                       covering=state["treeDigest"])
+    else:
+        contents = tree_contents(root, write=True)
+        tree = snapshot_tree(root, contents)
+        if kind == "full":
+            base = git(root, "merge-base", "HEAD", MAIN_REF, check=False).decode().strip() or None
+            base_tree = tree_of(root, base) if base else None
+        else:
+            after = after or newest_receipt(root, root)
+            if after is None:
+                print("refused: a delta review re-reads changes since an earlier review, and this "
+                      "checkout has none that ended; start with `review-start --full`")
+                return 1
+            problem = chain_problem(root, after)
+            if problem:
+                print(f"refused: review {after} cannot be extended: {problem}; start with `review-start --full`")
+                return 1
+            base_tree = request_of(root, after)["tree"]
+            request["predecessor"] = after
+        paths = tree_paths(root, base_tree, tree)
+        if kind == "delta" and not paths:
+            print(f"refused: nothing changed since review {after}; a delta review needs a change to read")
+            return 1
+        # The digest lets `record` find the matching receipt without listing every
+        # reviewed tree; the match is then confirmed against the tree itself.
+        request.update(tree=tree, base=base_tree, paths=paths, digest=digest(contents))
+    git(root, "update-ref", f"refs/verify-reviews/{review_id}", request["tree"])
+    write_json(reviews_dir(root) / f"{review_id}.json", request)
+    script = Path(__file__).resolve()
+    print(f"review {review_id} ({kind}): tree {request['tree']}"
+          + (f", base {request['base']}" if request["base"] else "")
+          + (f", after review {request['predecessor']}" if request["predecessor"] else ""))
+    print("The reviewer reads this tree, never the working tree:")
+    if request["base"]:
+        print(f"  git diff {request['base']} {request['tree']}")
+    print(f"  git show {request['tree']}:<path>    git grep <pattern> {request['tree']}")
+    print(f"and ends with: python3 {script} review-end {review_id} READY|NEEDS_FIX --reviewer <identity>")
+    print(f"Paths to read ({len(paths)}):")
+    for path in paths[:200]:
+        print(f"  {path}")
+    if len(paths) > 200:
+        print(f"  ... and {len(paths) - 200} more (`git diff --name-only` of the two trees)")
+    return 0
+
+
+REVIEWER_PATTERN = r"(native|attested:(codex|claude):[\w.:-]+)"
+
+
+def review_end(root, review_id, verdict, reviewer):
+    request = request_of(root, review_id)
+    if request is None:
+        print(f"refused: no review {review_id} was started (`review-start` prints the id)")
+        return 1
+    if verdict not in ("READY", "NEEDS_FIX"):
+        print("refused: the verdict is READY or NEEDS_FIX")
+        return 1
+    if not re.fullmatch(REVIEWER_PATTERN, reviewer or ""):
+        print("refused: --reviewer names the run that read the change: `native` for a "
+              "correctness-reviewer subagent, `attested:codex:<task>` or `attested:claude:<task>` for "
+              "a delegated reviewer, with the task's clientRequestId")
+        return 1
+    receipt = {"id": review_id, "verdict": verdict, "reviewer": reviewer, "ended": now(),
+               "tree": request["tree"]}
+    try:
+        write_json(reviews_dir(root) / f"{review_id}.receipt.json", receipt, exclusive=True)
+    except FileExistsError:
+        print(f"refused: review {review_id} already ended; a later reading is a new review")
+        return 1
+    print(f"review {review_id} ended {verdict} by {reviewer}")
+    return 0
+
+
+def matching_receipt(root, contents):
+    """The newest READY receipt whose reviewed tree is exactly these contents and
+    whose chain reaches a full review, or None."""
+    directory = reviews_dir(root)
+    if not directory.is_dir():
+        return None
+    wanted = digest(contents)
+    candidates = []
+    for path in directory.glob("*.receipt.json"):
+        receipt = read_json(path)
+        if not receipt or receipt.get("verdict") != "READY":
+            continue
+        request = request_of(root, receipt.get("id"))
+        if not request or request.get("kind") == "integration" or request["tree"] != receipt.get("tree"):
+            continue
+        if request.get("digest") == wanted:
+            candidates.append((receipt.get("ended", ""), receipt["id"], receipt, request))
+    for _ended, review_id, receipt, request in sorted(candidates, reverse=True):
+        if chain_problem(root, review_id) is None and commit_contents(root, request["tree"]) == contents:
+            return receipt, request
+    return None
+
+
+def record_integration(root, state):
+    """HEAD is a conflict merge: accept it when an integration review of exactly this
+    merge ended READY."""
+    head = git(root, "rev-parse", "HEAD").decode().strip()
+    directory = reviews_dir(root)
+    for path in sorted(directory.glob("*.receipt.json")) if directory.is_dir() else []:
+        receipt = read_json(path)
+        request = receipt and request_of(root, receipt.get("id"))
+        if not request or request.get("kind") != "integration" or receipt.get("verdict") != "READY":
+            continue
+        if request.get("merge") != head or request.get("covering") != state["treeDigest"]:
+            continue
+        if not head_is_clean(root):
+            print("refused: the checkout differs from the reviewed merge commit; "
+                  "`verify-state.py check --commit HEAD` names what differs")
+            return 1
+        state.setdefault("accepted", []).append(
+            {"tree": request["tree"], "from": request["parents"][0], "main": request["parents"][1],
+             "review": {"id": receipt["id"], "reviewer": receipt["reviewer"]}})
+        write_state(root, state)
+        print(f"accepted the reviewed integration {head[:12]} (review {receipt['id']}, {receipt['reviewer']})")
+        return 0
+    return None
+
+
 def record(root):
+    """VERIFY's last step: the verdict, from the reviewer's receipt for exactly these contents."""
+    state, _reason = read_state(root / STATE_PATH)
+    if state is not None and not covers_commit(root, state, "HEAD"):
+        done = record_integration(root, state)
+        if done is not None:
+            return done
     contents = tree_contents(root)
+    found = matching_receipt(root, contents)
+    if found is None:
+        print("refused: no reviewer's READY receipt covers these contents. `record` writes the verdict "
+              "a review reached; it reaches none itself. Start a review: `verify-state.py review-start "
+              "--delta` (after an earlier review: the changed paths) or `--full`, give its id and "
+              "paths to the reviewer, and run `record` once it has ended READY.")
+        return 1
+    receipt, request = found
     state = {
         "format": FORMAT,
         "verdict": "READY",
-        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "timestamp": now(),
         "headSha": git(root, "rev-parse", "HEAD").decode().strip(),
         "treeDigest": digest(contents),
         "contents": contents,
         "accepted": [],
+        "review": {"id": receipt["id"], "kind": request["kind"], "reviewer": receipt["reviewer"],
+                   "predecessor": request.get("predecessor")},
     }
     write_state(root, state)
-    print(f"VERIFY READY recorded for {len(contents)} files, digest {state['treeDigest'][:12]}")
+    print(f"VERIFY READY recorded for {len(contents)} files, digest {state['treeDigest'][:12]}, "
+          f"from review {receipt['id']} ({request['kind']}, {receipt['reviewer']})")
     return 0
 
 
@@ -290,7 +634,7 @@ def check_working_tree(root):
     if clean and covers_commit(root, state, "HEAD"):
         print("VERIFY READY covers the working tree: a clean checkout of an accepted integration")
         return 0
-    print("the working tree differs from what VERIFY reviewed; review these paths again:")
+    print("the working tree differs from what VERIFY reviewed; a reviewer reads these paths (`verify-state.py review-start --delta`, then the reviewer, then `record`):")
     for label, path in differences(current, state["contents"]):
         print(f"  {label}: {path}")
     return 1
@@ -315,7 +659,7 @@ def check_commit(root, rev):
     if own is None:
         print(reasons[0] if reasons else "no VERIFY verdict in any checkout covers this commit")
         return 1
-    print(f"commit {rev} differs from what VERIFY reviewed; review these paths again:")
+    print(f"commit {rev} differs from what VERIFY reviewed; a reviewer reads these paths (`verify-state.py review-start --delta`, then the reviewer, then `record`):")
     for label, path in differences(commit_contents(root, rev), own["contents"]):
         print(f"  {label}: {path}")
     return 1
@@ -331,57 +675,18 @@ def integrate(root):
         # `git merge` answered "Already up to date", or the merge itself was reviewed.
         print("nothing to integrate: the verdict already covers HEAD")
         return 0
-    parents = git(root, "rev-list", "--parents", "-n", "1", "HEAD").decode().split()[1:]
-    if len(parents) != 2:
-        print("HEAD is not a merge of two parents; integrate runs right after merging main in")
+    problem, paths, ours, theirs = integration_scope(root, state)
+    if problem:
+        print(problem)
         return 1
-    ours, theirs = parents
-    if not covers_commit(root, state, ours):
-        print(f"the merge's first parent {ours[:12]} is not covered by the verdict; check it first")
-        return 1
-    # Only main's own history is exempt from review; anything else merged in is new
-    # code. "Of main" means an ancestor of the fetched tip, not the tip itself: the
-    # remote-tracking ref is shared by every worktree, and another session's fetch
-    # may have moved it on since this merge was made.
-    of_main = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", theirs, MAIN_REF], cwd=root, capture_output=True
-    ).returncode == 0
-    if not of_main:
-        print(f"the merged-in parent {theirs[:12]} is not part of {MAIN_REF};")
-        print("only an integration of the fetched main is accepted. Review what it brings in, then `record`.")
-        return 1
-    # Exit 1 means conflicts; with --name-only --no-messages the output is the
-    # merged tree id followed by one conflicted path per line.
-    merge = subprocess.run(
-        ["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs],
-        cwd=root, capture_output=True,
-    )
-    if merge.returncode not in (0, 1):
-        raise subprocess.CalledProcessError(merge.returncode, merge.args, merge.stdout, merge.stderr)
-    lines = merge.stdout.decode().splitlines()
-    expected = lines[0].strip()
-    conflicted = [line for line in lines[1:] if line] if merge.returncode == 1 else []
-    actual = tree_of(root, "HEAD")
-    if merge.returncode == 1:
-        # The resolution may also have changed files that did not conflict; every
-        # difference from git's own merge result is part of what needs review.
-        edited = {
-            line.split("\t", 1)[1]
-            for line in git(root, "diff", "--name-status", "--no-renames", expected, actual).decode().splitlines()
-        }
-        print("the merge had conflicts; give these paths a targeted correctness review,")
-        print("then run `verify-state.py record` once it is READY:")
-        for path in sorted(set(conflicted) | edited):
-            label = "conflicted" if path in conflicted else "edited in the resolution"
+    if paths:
+        print("the merge differs from git's clean merge of its parents (a conflict resolution, a hand")
+        print("edit or a hook). Start a review of exactly this merge: `verify-state.py review-start")
+        print("--integration`, give its id and paths to the reviewer, and run `record` once it ended READY:")
+        for label, path in paths:
             print(f"  {label}: {path}")
         return 1
-    if actual != expected:
-        print("the merge commit differs from git's clean merge of its parents (a hand edit or")
-        print("a hook); give these paths a targeted correctness review, then `record`:")
-        for line in git(root, "diff", "--name-status", "--no-renames", expected, actual).decode().splitlines():
-            status, path = line.split("\t", 1)
-            print(f"  {status}: {path}")
-        return 1
+    actual = tree_of(root, "HEAD")
     state.setdefault("accepted", []).append({"tree": actual, "from": ours, "main": theirs})
     write_state(root, state)
     print(f"accepted the clean integration of {theirs[:12]} into covered {ours[:12]}")
@@ -572,6 +877,12 @@ def main(argv):
         root = toplevel()
         if args == ["record"]:
             return record(root)
+        if len(args) == 2 and args[0] == "review-start" and args[1] in ("--full", "--delta", "--integration"):
+            return review_start(root, args[1][2:])
+        if len(args) == 3 and args[:2] == ["review-start", "--delta"]:
+            return review_start(root, "delta", after=args[2])
+        if len(args) == 5 and args[0] == "review-end" and args[3] == "--reviewer":
+            return review_end(root, args[1], args[2], args[4])
         if args == ["check"]:
             return check_working_tree(root)
         if len(args) == 3 and args[:2] == ["check", "--commit"]:
@@ -591,8 +902,9 @@ def main(argv):
         detail = (error.stderr or b"").decode(errors="replace").strip()
         print(f"refused: `{' '.join(error.cmd)}` failed: {detail}")
         return 1
-    print("usage: verify-state.py record | check [--commit <rev>] | adopt-squash | integrate | "
-          "review-marker | review-covers <PR>", file=sys.stderr)
+    print("usage: verify-state.py review-start --full|--delta [<review id>]|--integration | "
+          "review-end <id> READY|NEEDS_FIX --reviewer <identity> | record | check [--commit <rev>] | "
+          "adopt-squash | integrate | review-marker | review-covers <PR>", file=sys.stderr)
     return 2
 
 

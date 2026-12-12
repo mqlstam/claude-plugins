@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "verify-state.py"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from reviewing import reviewed_record  # noqa: E402
 
 
 def run(cwd, *args):
@@ -43,7 +45,7 @@ class VerifyStateTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def record(self):
-        result = run(self.root, "record")
+        result = reviewed_record(lambda *a: run(self.root, *a))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def assert_check(self, code, *args):
@@ -191,7 +193,7 @@ class SubmoduleTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_a_moved_submodule_commit_is_refused(self):
-        self.assertEqual(run(self.root, "record").returncode, 0)
+        self.assertEqual(reviewed_record(lambda *a: run(self.root, *a)).returncode, 0)
         (self.sub / "lib.py").write_text("v = 2\n")
         git(self.sub, "commit", "-q", "-am", "moved")
         result = run(self.root, "check")
@@ -199,7 +201,7 @@ class SubmoduleTest(unittest.TestCase):
         self.assertIn("modified: sub", result.stdout)
 
     def test_a_dirty_submodule_is_refused(self):
-        self.assertEqual(run(self.root, "record").returncode, 0)
+        self.assertEqual(reviewed_record(lambda *a: run(self.root, *a)).returncode, 0)
         (self.sub / "scratch.py").write_text("x = 1\n")
         result = run(self.root, "check")
         self.assertEqual(result.returncode, 1, result.stdout)
@@ -208,7 +210,7 @@ class SubmoduleTest(unittest.TestCase):
     def test_committing_the_reviewed_gitlink_keeps_the_verdict(self):
         (self.sub / "lib.py").write_text("v = 2\n")
         git(self.sub, "commit", "-q", "-am", "moved")
-        self.assertEqual(run(self.root, "record").returncode, 0)
+        self.assertEqual(reviewed_record(lambda *a: run(self.root, *a)).returncode, 0)
         git(self.root, "add", "sub")
         git(self.root, "commit", "-q", "-m", "bump")
         result = run(self.root, "check", "--commit", "HEAD")
@@ -227,7 +229,7 @@ class Sha256SymlinkTest(unittest.TestCase):
             git(root, "add", "-A")
             git(root, "commit", "-q", "-m", "base")
             os.symlink("target.txt", root / "link")
-            self.assertEqual(run(root, "record").returncode, 0)
+            self.assertEqual(reviewed_record(lambda *a: run(root, *a)).returncode, 0)
             git(root, "add", "-A")
             git(root, "commit", "-q", "-m", "link")
             result = run(root, "check")
@@ -252,7 +254,7 @@ class IntegrationTest(unittest.TestCase):
         git(self.root, "commit", "-q", "-m", "base")
         git(self.root, "checkout", "-q", "-b", "feature")
         (self.root / "feature.py").write_text("f = 1\n")
-        self.assertEqual(run(self.root, "record").returncode, 0)
+        self.assertEqual(reviewed_record(lambda *a: run(self.root, *a)).returncode, 0)
         git(self.root, "add", "-A")
         git(self.root, "commit", "-q", "-m", "feature")
         git(self.root, "checkout", "-q", "main")
@@ -305,7 +307,7 @@ class IntegrationTest(unittest.TestCase):
         git(self.root, "commit", "-q", "-am", "main edits shared")
         git(self.root, "checkout", "-q", "feature")
         (self.root / "shared.py").write_text("a = 'feature'\n")
-        self.assertEqual(run(self.root, "record").returncode, 0)
+        self.assertEqual(reviewed_record(lambda *a: run(self.root, *a)).returncode, 0)
         git(self.root, "commit", "-q", "-am", "feature edits shared")
         self.publish_main()
         subprocess.run(["git", "merge", "--no-edit", "origin/main"], cwd=self.root, capture_output=True)
@@ -365,7 +367,7 @@ class IntegrationTest(unittest.TestCase):
 
     def test_a_reviewed_merge_commit_needs_no_integration(self):
         self.merge_main()
-        self.assertEqual(run(self.root, "record").returncode, 0)
+        self.assertEqual(reviewed_record(lambda *a: run(self.root, *a)).returncode, 0)
         subprocess.run(["git", "merge", "--no-edit", "origin/main"], cwd=self.root, capture_output=True)
         result = run(self.root, "integrate")
         self.assertEqual(result.returncode, 0, result.stdout)
@@ -427,7 +429,7 @@ class AdoptSquashTest(unittest.TestCase):
         g("update-ref", "refs/heads/main", cls.squash)
         # The branch keeps going and edits line a again; main moves on elsewhere.
         (root / "shared.py").write_text("a = 'later'\nb = 0\nc = 0\nd = 0\ne = 0\n")
-        assert run(root, "record").returncode == 0
+        assert reviewed_record(lambda *a: run(root, *a)).returncode == 0
         g("commit", "-q", "-am", "feat: second PR")
         g("checkout", "-q", "main")
         (root / "shared.py").write_text("a = 'pr'\nb = 0\nc = 0\nd = 0\ne = 'main'\n")
@@ -586,7 +588,7 @@ class AdoptSquashTest(unittest.TestCase):
         squash2 = self.commit_tree(head2 + "^{tree}", self.squash, "feat: second and third (#8)")
         main_tip = self.commit_tree(self.rev("main^{tree}"), squash2, "feat: main moves on")
         git(self.root, "update-ref", "refs/remotes/origin/main", main_tip)
-        self.assertEqual(run(self.root, "record").returncode, 0)
+        self.assertEqual(reviewed_record(lambda *a: run(self.root, *a)).returncode, 0)
         self.answer([self.pr(7, self.head, self.squash, "2026-10-20T13:37:55Z"),
                      self.pr(8, head2, squash2, "2026-10-21T07:25:25Z")])
         result = self.adopt()
