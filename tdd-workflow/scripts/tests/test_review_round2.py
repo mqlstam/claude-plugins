@@ -133,7 +133,7 @@ class GraphQLReadsAreNoReleaseShapeTest(unittest.TestCase):
         "{reviews(first:5){nodes{state}}}}}' --jq .data",
         "gh api graphql --raw-field='query={viewer{login}}'",
         "gh api graphql -F query='{ rateLimit { remaining } }' | jq .data",
-        "bash -c \"gh api graphql -f query='{viewer{login}}'\"",
+        "gh api graphql --paginate -H 'Accept: application/json' -f query='{viewer{login}}' --jq .data",
     )
 
     def test_a_literal_read_passes_with_no_approval(self):
@@ -151,7 +151,16 @@ class GraphQLReadsAreNoReleaseShapeTest(unittest.TestCase):
                 "gh api graphql -f query=\"$(cat q.graphql)\"",
                 # two queries, a query from a file or standard input
                 "gh api graphql -f query='{viewer{login}}' -f query='mutation{x}'",
-                "gh api graphql -F query=@q.graphql", "gh api graphql --input q.json"):
+                "gh api graphql -F query=@q.graphql", "gh api graphql --input q.json",
+                # a word the read path does not know: gh reads `-f=X` as `-f X` (2026-12-12 review)
+                "gh api graphql -f query='{viewer{login}}' -f=query='mutation{mergePullRequest(input:{pullRequestId:1}){clientMutationId}}'",
+                "gh api graphql -f query='{viewer{login}}' -F=query='mutation{enqueuePullRequest(input:{pullRequestId:1}){clientMutationId}}'",
+                "gh api graphql -f query='{viewer{login}}' --hostname example.com",
+                "gh api graphql -f query='{viewer{login}}' extra",
+                # brace expansion makes words the hook never saw
+                "gh api graphql -f query='{viewer{login}}' {-f,'query=mutation{mergePullRequest(input:{pullRequestId:1}){x}}'}",
+                # text a shell hands on was expanded by the outer shell first
+                "bash -c \"gh api graphql -f query='{viewer{login}}'\""):
             self.assertIsNotNone(bash_decision(Transcript().prose("go"), cmd), cmd)
 
 
