@@ -217,11 +217,13 @@ it, which a stop from inside one session cannot know.
 
   **Then open the PR for review, in this chat, without asking:**
   `${CLAUDE_PLUGIN_ROOT}/skills/ship/open-for-review.md`. It commits,
-  pushes the branch, opens (or updates) the PR, links it to the thread, watches it,
-  and tells the owner the PR URL in one short message. Nothing merges, so it needs no
-  approval. The owner approves on GitHub or types `/ship`; changes they ask for are
-  fixed here, VERIFY runs again for them (step 4), and opening for review again
-  updates the PR. Tell the owner, in that same message, what was fixed, what you
+  pushes the branch, opens (or updates) the PR and links it to the thread. Nothing
+  merges, so it needs no approval. **Then land it under the approval in force:**
+  while the owner's standing approval names `ship`, or he typed `/ship` or `/approve ship`, run `/ship`
+  in this same turn; nothing waits for him. Only without either does the turn end
+  on the report, with the PR watched, and he approves on GitHub or types `/ship`.
+  Changes he asks for are fixed here, VERIFY runs again for them (step 4), and
+  opening for review again updates the PR. The report says what was fixed, what you
   rejected and why, and anything NOT RUN.
 
   **A new or changed UI** (something a person sees or presses is new or different):

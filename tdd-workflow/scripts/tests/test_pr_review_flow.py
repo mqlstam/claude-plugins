@@ -95,7 +95,7 @@ class LandsExactlyTheReviewedHeadTest(unittest.TestCase):
         self.assertIn("Do not merge on a wake alone", text)
         self.assertIn("watch_pull_request", read(OPEN))
         self.assertIn("link_pull_request", read(OPEN))
-        self.assertIn("Without the watch tool the owner types `/ship`", words(read(OPEN)))
+        self.assertIn("without the watch tool the owner types `/ship`", words(read(OPEN)))
 
     def test_verify_opens_the_pr_at_ready_instead_of_suggesting_ship(self):
         text = words(read(VERIFY))
@@ -115,7 +115,7 @@ class LandsExactlyTheReviewedHeadTest(unittest.TestCase):
 
     def test_version(self):
         manifest = json.loads(read(os.path.join(ROOT, ".claude-plugin", "plugin.json")))
-        self.assertEqual(manifest["version"], "1.20.1")
+        self.assertEqual(manifest["version"], "1.21.1")
 
 
 class AppSetupDocTest(unittest.TestCase):

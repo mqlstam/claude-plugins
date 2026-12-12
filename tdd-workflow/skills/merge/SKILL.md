@@ -143,7 +143,8 @@ c. `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py await <PR> --head <SHA>
    in the foreground (Bash `timeout` 600000). `6` → the same command again with the
    `--until <E>` it printed. `0` `merged=<M>` → the verdict as step 4 reads it, then
    step 5. `3` `removed` → name the failing merge-group run it prints and STOP: the
-   approval is unspent, and a fix lands under it. `4` `head_moved` → first
+   approval is unspent, and a fix lands under it when it is a typed or standing
+   approval; a GitHub review of `<SHA>` does not cover the fix's new head. `4` `head_moved` → first
    `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py dequeue <PR>` (its auto-merge
    may still be on and the unreviewed head could enter the queue; a `dequeue` exit
    `2` is run again once, and a second one is reported first: the unreviewed head
