@@ -40,11 +40,12 @@ class Clock:
         self.t += s
 
 
-def pr(state="OPEN", head=HEAD, queued=True, auto=False, position=2, entry="QUEUED", merge=None):
+def pr(state="OPEN", head=HEAD, queued=True, auto=False, position=2, entry="QUEUED", merge=None,
+       enqueued="2026-11-02T09:00:00Z"):
     return {"id": "PR_1", "state": state, "headRefOid": head, "baseRefName": "main",
             "isInMergeQueue": queued, "mergeCommit": {"oid": merge} if merge else None,
             "autoMergeRequest": {"enabledAt": "2026-11-02T10:00:00Z"} if auto else None,
-            "mergeQueueEntry": {"state": entry, "position": position} if queued else None}
+            "mergeQueueEntry": {"state": entry, "position": position, "enqueuedAt": enqueued} if queued else None}
 
 
 def queue(timeout_s=3600, total=3):
@@ -306,6 +307,42 @@ class Fixes1223Test(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn("merge_group_run=https://x/runs/101 name=Merge result proof conclusion=failure", line)
         self.assertNotIn("no-failure", line)
+
+    def test_an_earlier_enqueues_group_does_not_explain_this_removal(self):
+        # Failed at 10:00, enqueued again at 13:00, removed before a group was dispatched.
+        old = self.run_("Merge result proof", "gh-readonly-queue/main/pr-12-aaa", "s1", "completed", "failure",
+                        "2026-11-02T10:00:00Z")
+        (code, line), _ = run_await(FakeGh([pr(enqueued="2026-11-02T13:00:00Z"), pr(queued=False)], runs=[old]))
+        self.assertEqual(code, 3)
+        self.assertIn("merge_group_runs=none for gh-readonly-queue/main/pr-12-* since 2026-11-02T13:00:00Z", line)
+        self.assertNotIn("runs/9", line)
+
+    def test_a_group_named_without_the_enqueue_time_says_it_may_be_older(self):
+        old = self.run_("Merge result proof", "gh-readonly-queue/main/pr-12-aaa", "s1", "completed", "failure",
+                        "2026-11-02T10:00:00Z")
+        (code, line), _ = run_await(FakeGh([pr(queued=False)], runs=[old]))
+        self.assertIn("merge_group_run=https://x/runs/9", line)
+        self.assertIn("merge_group_runs=enqueue-unread", line)
+
+    def test_the_removal_report_stays_inside_one_call_past_the_slice(self):
+        # Removal seen at the slice's last read; each read takes all the time it is given.
+        clock = Clock()
+        failed = self.run_("Merge result proof", "gh-readonly-queue/main/pr-12-bbb", "s2", "completed", "failure",
+                           "2026-11-02T11:00:00Z")
+        gh = FakeGh([pr(), pr(queued=False)], runs=[failed])
+
+        def slow(args, timeout=30):
+            if args[0] == "api" and "actions/runs" in args[1]:
+                clock.t += max(0.0, min(29.99, timeout))
+                if timeout <= 0:
+                    return None
+            return gh(args, timeout)
+
+        with unittest.mock.patch.object(mq, "gh_json", slow):
+            code, line = mq.await_merge("12", HEAD, "o/r", 540, WALL0 + 9999, 539.9, None,
+                                        clock=clock.now, sleep=clock.sleep, wall=clock.wall)
+        self.assertEqual(code, 3)
+        self.assertLessEqual(clock.t, 540 + mq.GH_CALL_TIMEOUT_S)
 
     def test_an_empty_repo_is_refused(self):
         for argv in (["await", "12", "--head", HEAD, "--slice-min", "9", "--repo", ""], ["dequeue", "12", "--repo", ""]):

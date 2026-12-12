@@ -305,6 +305,50 @@ class Fixes1223Test(Base):
                 time.sleep(0.05)
             self.assertFalse(self.alive(pid), f"the child outlived a {sig.name} of the wrapper")
 
+    def test_a_signal_while_the_child_starts_still_ends_it(self):
+        # SIGTERM to the wrapper right after the fork, before it knows its child. The
+        # platform reads as macOS, which has no death signal: only the held signal ends it.
+        pidfile = Path(self.tmp.name) / "child.pid"
+        script = (f"import os, signal, subprocess, sys\nsys.path.insert(0, {str(SCRIPT.parent)!r})\n"
+                  "import bounded\nsys.platform = 'darwin'\nreal = subprocess.Popen\n"
+                  "def popen(*a, **k):\n    child = real(*a, **k)\n    os.kill(os.getpid(), signal.SIGTERM)\n"
+                  "    return child\n"
+                  "bounded.subprocess.Popen = popen\n"
+                  f"bounded.run_attached([sys.executable, '-c', \"import os, time; open({str(pidfile)!r}, 'w')"
+                  ".write(str(os.getpid())); time.sleep(30)\"], 60)\n")
+        wrapper = subprocess.Popen([sys.executable, "-c", script])
+        self.assertEqual(wrapper.wait(timeout=20), -signal.SIGTERM)
+        # A child that survived writes its pid within a moment; a killed one never does.
+        end = time.monotonic() + 3
+        while not (pidfile.exists() and pidfile.read_text().strip()) and time.monotonic() < end:
+            time.sleep(0.05)
+        if pidfile.exists() and pidfile.read_text().strip():
+            pid = int(pidfile.read_text())
+            end = time.monotonic() + 5
+            while self.alive(pid) and time.monotonic() < end:
+                time.sleep(0.05)
+            self.assertFalse(self.alive(pid), "the child outlived a SIGTERM sent while it started")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "PR_SET_PDEATHSIG is Linux's")
+    def test_a_child_whose_parent_died_before_the_death_signal_never_runs(self):
+        root = Path(self.tmp.name)
+        pidfile, ran = root / "child.pid", root / "ran"
+        script = (f"import os, sys, time\nsys.path.insert(0, {str(SCRIPT.parent)!r})\n"
+                  "import bounded\nreal = bounded._own_session\n"
+                  "def slow(*args):\n"
+                  f"    open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n    time.sleep(1)\n"
+                  "    real(*args)\n"
+                  "bounded._own_session = slow\n"
+                  f"bounded.run_attached(['touch', {str(ran)!r}], 60)\n")
+        wrapper = subprocess.Popen([sys.executable, "-c", script])
+        pid = self.pid_after(pidfile)
+        wrapper.kill()
+        wrapper.wait(timeout=10)
+        end = time.monotonic() + 5
+        while self.alive(pid) and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertFalse(ran.exists(), "the command ran after its wrapper was killed")
+
     def test_a_hung_openssl_is_stopped_at_its_bound(self):
         env = self.fake_on_path("openssl", "import time\ntime.sleep(20)")
         start = time.monotonic()

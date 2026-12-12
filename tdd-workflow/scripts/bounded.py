@@ -9,9 +9,12 @@ like any failure and tells it apart from an exit 124.
 
 A group of its own also leaves the group the caller's shell kills, so the child is
 tied to this process instead: SIGTERM, SIGINT or SIGHUP here kills the child's group
-first, and on Linux the child is killed by the kernel when this process dies of
-anything, SIGKILL included (PR_SET_PDEATHSIG). macOS has no such signal: there a
-SIGKILL of this process alone leaves the child running to its own end.
+first (those signals are held from before the fork until the child is known, so one
+that arrives while it starts is acted on, not lost), and on Linux the child is killed
+by the kernel when this process dies of anything, SIGKILL included
+(PR_SET_PDEATHSIG; a child whose parent died before that was set ends itself before
+exec). macOS has no such signal: there a SIGKILL of this process alone leaves the
+child running to its own end.
 
 `run` captures: `subprocess.run(timeout=...)` reads its pipes to EOF, and a process the
 child started that keeps them open holds that read for ever. So the child writes to
@@ -29,6 +32,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 
 TIMED_OUT = 124
 
@@ -40,12 +44,16 @@ _FORWARDED = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 _PR_SET_PDEATHSIG = 1
 
 
-def _own_session() -> None:
-    """In the child, before exec: a session of its own, and on Linux death with its parent."""
+def _own_session(parent: int, mask: set) -> None:
+    """In the child, before exec: a session of its own, the caller's signal mask back,
+    and on Linux death with its parent."""
     os.setsid()
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
     if sys.platform.startswith("linux"):
         with contextlib.suppress(OSError, AttributeError):
             ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
+        if os.getppid() != parent:  # the parent died before the death signal was set
+            os._exit(TIMED_OUT)
 
 
 def _kill(child: subprocess.Popen, sig: int) -> None:
@@ -54,39 +62,62 @@ def _kill(child: subprocess.Popen, sig: int) -> None:
 
 
 @contextlib.contextmanager
-def _tied(child: subprocess.Popen):
-    """While the child runs: a signal that ends this process ends the child's group first."""
+def _tied():
+    """Hold SIGTERM, SIGINT and SIGHUP from before the fork; once `started(child)` is
+    called they are let through, and one that ends this process ends the child's group
+    first. Yields `started` and the caller's signal mask, which the child gets back."""
+    box: dict = {}
+
     def end(signum, _frame):
-        _kill(child, signal.SIGKILL)
+        child = box.get("child")
+        if child is not None:
+            _kill(child, signal.SIGKILL)
         signal.signal(signum, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signum})
         os.kill(os.getpid(), signum)
 
-    previous = {}
-    for sig in _FORWARDED:
-        with contextlib.suppress(ValueError):  # not the main thread: nothing to install
-            previous[sig] = signal.signal(sig, end)
+    # Handlers can be installed only on the main thread; elsewhere nothing is held.
+    main = threading.current_thread() is threading.main_thread()
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, _FORWARDED if main else ())
+    previous = {sig: signal.signal(sig, end) for sig in _FORWARDED} if main else {}
+
+    def started(child: subprocess.Popen | None) -> None:
+        box["child"] = child
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)  # a held signal is delivered here
+
     try:
-        yield
+        yield started, mask
     finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         for sig, handler in previous.items():
             signal.signal(sig, handler)
 
 
+def _spawn(argv: list[str], started, mask, **kwargs) -> subprocess.Popen:
+    parent = os.getpid()
+    try:
+        child = subprocess.Popen(argv, preexec_fn=lambda: _own_session(parent, mask), **kwargs)
+    except OSError:
+        started(None)
+        raise
+    started(child)
+    return child
+
+
 def _wait(child: subprocess.Popen, timeout: float, grace: float | None) -> bool:
     """Wait for the child up to the bound; past it, end its group. True when it timed out."""
-    with _tied(child):
-        try:
-            child.wait(timeout=timeout)
-            return False
-        except subprocess.TimeoutExpired:
-            if grace:
-                _kill(child, signal.SIGTERM)
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    child.wait(timeout=grace)
-            _kill(child, signal.SIGKILL)
+    try:
+        child.wait(timeout=timeout)
+        return False
+    except subprocess.TimeoutExpired:
+        if grace:
+            _kill(child, signal.SIGTERM)
             with contextlib.suppress(subprocess.TimeoutExpired):
-                child.wait(timeout=REAP_S)
-            return True
+                child.wait(timeout=grace)
+        _kill(child, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            child.wait(timeout=REAP_S)
+        return True
 
 
 def _note(argv: list[str], timeout: float) -> str:
@@ -101,16 +132,18 @@ def run(argv: list[str], timeout: float, cwd=None, env=None, input: bytes | str 
         if input is not None:
             in_file.write(input.encode() if isinstance(input, str) else input)
             in_file.seek(0)
-        try:
-            child = subprocess.Popen(argv, cwd=cwd, env=env, preexec_fn=_own_session,
-                                     stdin=in_file if input is not None else subprocess.DEVNULL,
-                                     stdout=out_file, stderr=err_file)
-        except OSError as error:
-            message = f"{argv[0]} could not start: {error}"
-            failed = subprocess.CompletedProcess(argv, 127, "" if text else b"", message if text else message.encode())
-            failed.timed_out = False
-            return failed
-        timed_out = _wait(child, timeout, grace)
+        with _tied() as (started, mask):
+            try:
+                child = _spawn(argv, started, mask, cwd=cwd, env=env,
+                               stdin=in_file if input is not None else subprocess.DEVNULL,
+                               stdout=out_file, stderr=err_file)
+            except OSError as error:
+                message = f"{argv[0]} could not start: {error}"
+                failed = subprocess.CompletedProcess(argv, 127, "" if text else b"",
+                                                     message if text else message.encode())
+                failed.timed_out = False
+                return failed
+            timed_out = _wait(child, timeout, grace)
         out_file.seek(0)
         err_file.seek(0)
         out, err = out_file.read(), err_file.read()
@@ -126,12 +159,13 @@ def run(argv: list[str], timeout: float, cwd=None, env=None, input: bytes | str 
 def run_attached(argv: list[str], timeout: float, env=None, grace: float | None = None) -> int:
     """`argv` with this process's stdin, stdout and stderr, in its own process group,
     ended at `timeout` seconds; its exit status, or 124 with the reason on stderr."""
-    try:
-        child = subprocess.Popen(argv, env=env, preexec_fn=_own_session)
-    except OSError as error:
-        print(f"{argv[0]} could not start: {error}", file=sys.stderr)
-        return 127
-    if _wait(child, timeout, grace):
-        print(_note(argv, timeout).strip("\n"), file=sys.stderr, flush=True)
-        return TIMED_OUT
-    return child.returncode
+    with _tied() as (started, mask):
+        try:
+            child = _spawn(argv, started, mask, env=env)
+        except OSError as error:
+            print(f"{argv[0]} could not start: {error}", file=sys.stderr)
+            return 127
+        if _wait(child, timeout, grace):
+            print(_note(argv, timeout).strip("\n"), file=sys.stderr, flush=True)
+            return TIMED_OUT
+        return child.returncode

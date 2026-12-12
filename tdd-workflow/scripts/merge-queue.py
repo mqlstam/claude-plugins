@@ -74,6 +74,7 @@ import re
 import subprocess
 import sys
 import time
+from datetime import datetime
 
 # One slice of a foreground wait: the same 9 min as release-run.py's
 # FOREGROUND_SLICE_MIN (Claude Code stops a foreground Bash call at 10 min; a slice
@@ -243,23 +244,42 @@ def _same(head: str, other: str) -> bool:
     return bool(other) and (other.startswith(head) or head.startswith(other))
 
 
-def failing_group_runs(slug: str, pr: str, base: str, timeout: float) -> list[str]:
-    """The newest merge group of this PR's workflow runs that did not succeed, one
-    line each; or one line saying none could be read or none failed."""
+def _stamp(text: object) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def failing_group_runs(slug: str, pr: str, base: str, enqueued_at: str | None, stop: float,
+                       clock=time.monotonic) -> list[str]:
+    """The workflow runs of this PR's newest merge group since its enqueue that did not
+    succeed, one line each; or one line saying what is known instead.
+
+    `enqueued_at` is the entry's `enqueuedAt` as last read: a group created before it
+    belongs to an earlier enqueue of the same PR and explains nothing now. Unread, the
+    newest group is named with the warning that it may be an earlier one's. Both reads
+    share one budget, ending at `stop` (the caller's slice plus one call), so this never
+    holds the slice past what a single read may."""
     prefix = f"gh-readonly-queue/{base}/pr-{pr}-"
+    since = _stamp(enqueued_at) if enqueued_at else None
+    left = lambda: min(GH_CALL_TIMEOUT_S, stop - clock())  # noqa: E731
     runs = gh_json(["api", f"repos/{slug}/actions/runs?event=merge_group&per_page={RUNS_PER_PAGE}",
                     "--jq", "[.workflow_runs[] | {name, head_branch, head_sha, status, conclusion, "
-                            "html_url, created_at}]"], timeout)
+                            "html_url, created_at}]"], left())
     if not isinstance(runs, list):
         return [f"merge_group_runs=unread: read `gh run list --event merge_group -R {slug} --limit 200`"]
     mine = [r for r in runs if isinstance(r, dict) and str(r.get("head_branch") or "").startswith(prefix)]
+    if since is not None:
+        mine = [r for r in mine if (_stamp(r.get("created_at")) or since) >= since]
     if not mine:
         # The page holds the newest runs: on a full one, this PR's may be just past it.
         if len(runs) >= RUNS_PER_PAGE:
             return [f"merge_group_runs=unread: no run of {prefix}* among the newest {RUNS_PER_PAGE} merge "
                     f"group runs; read `gh run list --event merge_group -R {slug} --limit 500`"]
-        return [f"merge_group_runs=none for {prefix}*: no group of this PR ran a workflow (a conflict "
-                "with main, a timeout before dispatch, or a manual dequeue)"]
+        return [f"merge_group_runs=none for {prefix}*{' since ' + enqueued_at if since else ''}: no group "
+                "of this PR ran a workflow (a conflict with main, a timeout before dispatch, or a manual "
+                "dequeue)"]
     # This PR's newest run is on the page (every newer run is), so its group's commit is
     # known; the group itself is read whole by that commit, never judged from the page.
     newest = max(mine, key=lambda r: str(r.get("created_at") or ""))
@@ -267,15 +287,19 @@ def failing_group_runs(slug: str, pr: str, base: str, timeout: float) -> list[st
     read_group = f"read `gh run list -R {slug} --commit {sha}`"
     group = gh_json(["api", f"repos/{slug}/actions/runs?event=merge_group&head_sha={sha}&per_page={RUNS_PER_PAGE}",
                      "--jq", "[.workflow_runs[] | {name, head_branch, head_sha, status, conclusion, "
-                             "html_url, created_at}]"], timeout)
+                             "html_url, created_at}]"], left())
     group = [r for r in group if isinstance(r, dict)] if isinstance(group, list) else None
     if not group or len(group) >= RUNS_PER_PAGE:
         return [f"merge_group_runs=unread group={newest.get('head_branch')}: its runs could not be read "
                 f"whole; {read_group}"]
     bad = [r for r in group if r.get("status") == "completed" and r.get("conclusion") in NOT_SUCCEEDED]
     if bad:
-        return [f"merge_group_run={r.get('html_url')} name={r.get('name')} conclusion={r.get('conclusion')}"
-                for r in sorted(bad, key=lambda r: str(r.get("name")))]
+        lines = [f"merge_group_run={r.get('html_url')} name={r.get('name')} conclusion={r.get('conclusion')}"
+                 for r in sorted(bad, key=lambda r: str(r.get("name")))]
+        if since is None:
+            lines.append(f"merge_group_runs=enqueue-unread group created {newest.get('created_at')}: this "
+                         "entry's enqueue time was not read, so the group may be an earlier enqueue's")
+        return lines
     states = ", ".join(sorted({f"{r.get('name')}={r.get('conclusion') or r.get('status')}" for r in group}))
     running = [r for r in group if r.get("status") != "completed"]
     if running:
@@ -295,6 +319,9 @@ def await_merge(pr: str, head: str, repo: str, slice_s: float, until: float | No
         return 2, "merge_queue_await unread: `gh repo view` failed; run the same command again"
     slug = info[0]
     state, position, entry_state = "unknown", "-", "-"
+    # The entry's enqueue time as last read: a removal is explained only by a group
+    # built since (an earlier enqueue's failed group is not this one's cause).
+    enqueued_at: str | None = None
     # Whether any read of the PR answered in this slice: a slice that read nothing
     # claims nothing about the PR (landing-v2-read #13).
     answered = False
@@ -306,6 +333,7 @@ def await_merge(pr: str, head: str, repo: str, slice_s: float, until: float | No
             entry = view.get("mergeQueueEntry") or {}
             entry_state = str(entry.get("state") or "-")
             position = str(entry.get("position") if entry.get("position") is not None else "-")
+            enqueued_at = str(entry.get("enqueuedAt") or "") or enqueued_at
             current = str(view.get("headRefOid") or "")
             if not _same(head, current):
                 return 4, (f"head_moved pr={pr} head={current or '-'} (expected {head}) state={state}: "
@@ -315,8 +343,8 @@ def await_merge(pr: str, head: str, repo: str, slice_s: float, until: float | No
             pending = bool(view.get("isInMergeQueue")) or view.get("autoMergeRequest") is not None
             if state != "OPEN" or not pending:
                 lines = [f"removed pr={pr} state={state} queued=no auto_merge=off"]
-                lines += failing_group_runs(slug, pr, str(view.get("baseRefName") or ""),
-                                            _call_timeout(slice_end, clock()))
+                lines += failing_group_runs(slug, pr, str(view.get("baseRefName") or ""), enqueued_at,
+                                            slice_end + GH_CALL_TIMEOUT_S, clock)
                 return 3, "\n".join(lines)
             if until is None:
                 # Still waiting: the bound, read once (a verdict above needs none).
