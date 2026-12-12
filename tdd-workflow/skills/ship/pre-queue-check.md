@@ -23,8 +23,9 @@ the queue; follow it. Exit `0` passes, `1` fails (it names the step), `2` refuse
 (fix the named environment cause, then retry); any other exit or an interrupted run
 is not a pass. A check that keeps its verdict in a file (it says so on its first line)
 is recovered by issuing the same command again, never by waiting a second time: it
-returns the recorded verdict, joins the run that is going, or starts one; its exit `75`
-is "no verdict yet, the run goes on", and the same command again joins it. A check that refuses a dirty tree runs after the commit. The PR
+returns the recorded verdict, joins the run that is going, or starts one. Only its
+exit `0` or `1` is a verdict; any other exit (`75`, `70`, `2`) keeps none, is never a
+pass, and its last line names why; the same command again is the next step. A check that refuses a dirty tree runs after the commit. The PR
 body's validation evidence names the command, the commit it ran on and its result.
 
 ## 2. When it runs
