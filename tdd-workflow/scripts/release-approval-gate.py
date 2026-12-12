@@ -3365,7 +3365,7 @@ def status(transcript_path: str, cwd: str, scope: RepoScope | None = None,
            world: World | None = None, resolver: SkillResolver | None = None) -> str:
     resolver = resolver or SkillResolver(cwd)
     world = world or World()
-    ledger = build_ledger(transcript_path, None, resolver, scope, world)
+    ledger = build_ledger(transcript_path, None, resolver, scope, world) if transcript_path else None
     lines = []
     if world.standing:
         lines.append(f"Standing approval ON ({standing_path()}): "
@@ -3377,6 +3377,10 @@ def status(transcript_path: str, cwd: str, scope: RepoScope | None = None,
                          + ", ".join(stray))
     elif world.standing_problem:
         lines.append(f"Standing approval file unusable, so it approves nothing: {world.standing_problem}")
+    if not transcript_path:
+        # Without the session's transcript only the standing approval is known; claiming
+        # "none open" here would state what was never read.
+        return "\n".join(lines)
     if ledger.last_approve_args:
         lines.append("Last /approve named: " + ", ".join(ledger.last_approve_args))
         unknown = [n for n in ledger.last_approve_args if not resolver.actions(n)]
@@ -3414,11 +3418,16 @@ def _find_transcript(session_id: str) -> str | None:
 def main(argv: list[str]) -> None:
     if argv and argv[0] == "--status":
         opts = dict(zip(argv[1::2], argv[2::2]))
-        transcript = opts.get("--transcript") or _find_transcript(opts.get("--session", ""))
+        # Claude Code sets the session id in every Bash environment, a delegated session's
+        # too, so a bare `--status` (as the skill descriptions name it) finds its transcript.
+        session = opts.get("--session") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+        transcript = opts.get("--transcript") or (_find_transcript(session) if session else None)
+        # The standing approval is a file and needs no transcript: it is printed either way.
+        print(status(transcript or "", opts.get("--cwd") or os.getcwd()))
         if not transcript:
-            print("No transcript found for this session.")
-            return
-        print(status(transcript, opts.get("--cwd") or os.getcwd()))
+            print("Per-session approvals unreadable: no transcript found for "
+                  + (f"session {session}" if session else "this session (no --session and no CLAUDE_CODE_SESSION_ID)")
+                  + "; the standing approval above stands without one.")
         return
 
     try:
