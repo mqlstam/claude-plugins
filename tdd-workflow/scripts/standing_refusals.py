@@ -161,6 +161,13 @@ class Cmd(NamedTuple):
     cwd: str | None  # the directory it runs in; None when computed at runtime
     remote: bool  # inside a text an `ssh` runs on another host
     pipe_to: list[list[str]]  # the words of each later command in its pipeline
+    # Its arguments or its repository are not all in the text: an `xargs` appends words,
+    # a `GIT_DIR=`/`GIT_WORK_TREE=` assignment names another checkout.
+    opaque: bool = False
+    # Every directory a `cd`/`pushd` earlier in the same text went to (None: computed).
+    # A `cd` inside a subshell is read as the parent's, so a rule that trusts `cwd`
+    # checks all of them.
+    cds: tuple[str | None, ...] = ()
 
 
 _UNKNOWN = "\0unknown"
@@ -216,6 +223,7 @@ def _ssh_options(w: list[str]) -> tuple[bool, int, int]:
 def _words(seg: str) -> tuple[list[str], list[tuple[str, str]]]:
     lexer = shlex.shlex(seg, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
+    lexer.commenters = ""  # comments are masked before this; `fix#42` is one word
     try:
         tokens = list(lexer)
     except ValueError:
@@ -249,20 +257,27 @@ def _to_stdout_file(redirects: list[tuple[str, str]]) -> bool:
     return False
 
 
-def _strip(words: list[str]) -> tuple[list[str], bool]:
-    """The words from the program a simple command runs, and whether an `env -C` /
-    `env --chdir` moved it somewhere this reading does not follow."""
-    moved = False
+_OPAQUE_ASSIGNMENT = re.compile(r"^GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE)=")
+
+
+def _strip(words: list[str]) -> tuple[list[str], bool, bool]:
+    """The words from the program a simple command runs, whether an `env -C` /
+    `env --chdir` moved it somewhere this reading does not follow, and whether it is
+    opaque (Cmd.opaque)."""
+    moved = opaque = False
     i = 0
     while i < len(words):
         w = words[i]
         name = os.path.basename(w)
         if _ASSIGNMENT.match(w) or w in _CONTROL:
+            opaque = opaque or bool(_OPAQUE_ASSIGNMENT.match(w))
             i += 1
         elif name in _WRAPPERS:
             takes = _WRAPPERS[name]
+            opaque = opaque or name == "xargs"
             i += 1
             while i < len(words) and (words[i].startswith("-") or (name == "env" and _ASSIGNMENT.match(words[i]))):
+                opaque = opaque or bool(_OPAQUE_ASSIGNMENT.match(words[i]))
                 if name == "env" and words[i] in ("-C", "--chdir") or words[i].startswith("--chdir="):
                     moved = True
                 i += 2 if words[i] in takes else 1
@@ -270,7 +285,7 @@ def _strip(words: list[str]) -> tuple[list[str], bool]:
                 i += 1  # the duration
         else:
             break
-    return words[i:], moved
+    return words[i:], moved, opaque
 
 
 def _resolve(base: str | None, path: str) -> str | None:
@@ -390,11 +405,12 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
     parsed: list[tuple[list[str], list[tuple[str, str]], bool, int, int, str]] = []
     for start, end, sep in segs:
         words, redirects = _words(code[start:end])
-        words, moved = _strip(words)
-        parsed.append((words, redirects, moved, start, end, sep))
+        words, moved, opaque = _strip(words)
+        parsed.append((words, redirects, (moved, opaque), start, end, sep))
     out: list[Cmd] = []
     here = cwd
-    for k, (words, redirects, moved, start, end, sep) in enumerate(parsed):
+    cds: list[str | None] = []
+    for k, (words, redirects, (moved, opaque), start, end, sep) in enumerate(parsed):
         # A substitution runs first, in the directory its command runs in.
         for m in _PLACEHOLDER.finditer(text, start, end):
             if int(m.group(1)) == tag:
@@ -411,9 +427,10 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
         if prog in ("cd", "pushd") and not remote:
             target = next((w for w in words[1:] if not w.startswith("-")), "~")
             here = _resolve(here, target) or _UNKNOWN
+            cds.append(None if here == _UNKNOWN else here)
             continue
         run_dir = None if (moved or here == _UNKNOWN) else here
-        out.append(Cmd(words, redirects, run_dir, remote, pipe_to))
+        out.append(Cmd(words, redirects, run_dir, remote, pipe_to, opaque, tuple(cds)))
         # Texts this command hands to a shell.
         inner: list[tuple[str, bool]] = []
         if prog in _SHELLS:
@@ -535,7 +552,8 @@ _CREATE = {"switch": ("c", "--create"), "checkout": ("b", None)}
 
 def _names_new_branch(sub: str, args: list[str]) -> bool:
     """Whether `git <sub> <args>` only creates a new branch, at HEAD or a start
-    point: the create option, at most one start point, nothing but quiet/track."""
+    point: the create option, at most one start point, nothing but quiet/track, and
+    no word computed when it runs (it could expand to an option)."""
     letter, long = _CREATE[sub]
     name, rest, i = None, [], 0
     while i < len(args):
@@ -549,17 +567,31 @@ def _names_new_branch(sub: str, args: list[str]) -> bool:
             name, i = args[i + 1], i + 2
         elif long and a.startswith(long + "="):
             name, i = a.split("=", 1)[1], i + 1
+        elif a.startswith("-" + letter) and len(a) > 2:  # `-cnew`: the name attached
+            if name is not None:
+                return False
+            name, i = a[2:], i + 1
         elif a.startswith("-"):
             return False
         else:
             rest.append(a)
             i += 1
-    return bool(name) and not name.startswith("-") and len(rest) <= 1
+    return (bool(name) and not name.startswith("-") and len(rest) <= 1
+            and not any(re.search(r"[$`]", w) for w in args))
 
 
-def _lane_names_its_branch(sub: str, args: list[str], co: Checkout, session: Checkout | None) -> bool:
-    return (LANE_MAY_NAME_ITS_BRANCH and co.root != co.primary and session is not None
-            and session.root == co.root and _names_new_branch(sub, args))
+def _lane_names_its_branch(cmd: Cmd, sub: str, args: list[str], co: Checkout, session: Checkout | None,
+                           resolver: Resolver) -> bool:
+    """LANE_MAY_NAME_ITS_BRANCH, judged only where the text shows all of it: not
+    opaque, and every `cd` before it stayed in the session's own worktree."""
+    if not (LANE_MAY_NAME_ITS_BRANCH and co.root != co.primary and session is not None
+            and session.root == co.root and not cmd.opaque and _names_new_branch(sub, args)):
+        return False
+    for d in cmd.cds:
+        c = resolver.checkout(d) if d else None
+        if c is None or c.root != session.root:
+            return False
+    return True
 
 
 def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | None:
@@ -624,7 +656,7 @@ def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | No
         why = "`git stash` takes uncommitted work out of a checkout other sessions and subagents work in"
         instead = "Commit your work on your branch, or save it as a patch (`git diff > ~/scratch/<task>/x.patch`)"
     elif sub in ("checkout", "switch"):
-        if _lane_names_its_branch(sub, args, co, session):
+        if _lane_names_its_branch(cmd, sub, args, co, session, resolver):
             return None
         why = f"`git {sub}` changes the branch or the files of a checkout other sessions and subagents work in"
         instead = ("Stay on your branch: read another revision with `git show <rev>:<path>`, resolve a "

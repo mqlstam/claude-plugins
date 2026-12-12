@@ -143,6 +143,21 @@ class LaneNamesItsBranchTest(Checkouts):
                         f"git -C {self.lane} switch -c corpus/pull-sample-key-probes"):
             self.allowed(command)
         self.allowed("git switch -c x", cwd=os.path.join(self.lane, "packages"))
+        # Found in review: the name attached to its option.
+        self.allowed("git switch -cnew")
+        self.allowed("git checkout -bnew HEAD")
+
+    def test_what_the_text_does_not_show_stays_refused(self):
+        # Found in review: each passed while git received more than the guard read.
+        for command in ("git switch -c fix#42 --discard-changes",
+                        'git switch -c new "$(printf %s --discard-changes)"', "git switch -c new $START",
+                        "printf '%s' --force | xargs git switch -c new",
+                        f"env GIT_DIR={self.primary}/.git GIT_WORK_TREE={self.primary} git switch -c new",
+                        f"GIT_WORK_TREE={self.primary} git switch -c new",
+                        f"cd {self.primary} && (cd {self.lane} && git status) && git switch -c new"):
+            self.refused(command)
+        self.refused(f"cd {self.lane} && git switch -c new", cwd=self.primary)
+        self.allowed(f"cd {self.lane}; git fetch -q origin && git switch -c new origin/main")
 
     def test_moving_discarding_or_detaching_stays_refused_there(self):
         for command in ("git switch t3/other-lane", "git switch -C t3/x origin/main",
