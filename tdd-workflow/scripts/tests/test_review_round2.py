@@ -121,6 +121,49 @@ class GraphQLReleasesTest(unittest.TestCase):
         self.assertEqual(c("gh api graphql -f query={viewer{login}}"), set())
 
 
+class GraphQLReadsAreNoReleaseShapeTest(unittest.TestCase):
+    """The owner's rules review (2026-12-12), finding 4: a GraphQL read travels by POST,
+    so the plain-words rule refused it (47 of 179 refusals, each a detour). A read
+    passes; every write, release and unreadable request stays judged as before."""
+
+    READS = (
+        "gh api graphql -f query='query($o:String!,$r:String!){repository(owner:$o,name:$r)"
+        "{mergeQueue{entries(first:20){nodes{position state pullRequest{number}}}}}}' -f o=EndoxiaBV -f r=Endoxia",
+        "gh api graphql -f 'query={repository(owner:\"EndoxiaBV\",name:\"Endoxia\"){pullRequest(number:12)"
+        "{reviews(first:5){nodes{state}}}}}' --jq .data",
+        "gh api graphql --raw-field='query={viewer{login}}'",
+        "gh api graphql -F query='{ rateLimit { remaining } }' | jq .data",
+        "gh api graphql --paginate -H 'Accept: application/json' -f query='{viewer{login}}' --jq .data",
+    )
+
+    def test_a_literal_read_passes_with_no_approval(self):
+        for cmd in self.READS:
+            self.assertEqual(c(cmd), set(), cmd)
+            self.assertIsNone(bash_decision(Transcript().prose("go"), cmd), cmd)
+
+    def test_what_may_write_or_cannot_be_read_stays_judged(self):
+        for cmd in (
+                # a mutation, whatever it calls
+                "gh api graphql -f query='mutation{addComment(input:{subjectId:1,body:x}){clientMutationId}}'",
+                "gh api graphql -f query='mutation{enqueuePullRequest(input:{pullRequestId:1}){clientMutationId}}'",
+                # text the shell writes when it runs: a variable, a substitution
+                'gh api graphql -f query="$Q"', 'gh api graphql -f query="{viewer{login}}$X"',
+                "gh api graphql -f query=\"$(cat q.graphql)\"",
+                # two queries, a query from a file or standard input
+                "gh api graphql -f query='{viewer{login}}' -f query='mutation{x}'",
+                "gh api graphql -F query=@q.graphql", "gh api graphql --input q.json",
+                # a word the read path does not know: gh reads `-f=X` as `-f X` (2026-12-12 review)
+                "gh api graphql -f query='{viewer{login}}' -f=query='mutation{mergePullRequest(input:{pullRequestId:1}){clientMutationId}}'",
+                "gh api graphql -f query='{viewer{login}}' -F=query='mutation{enqueuePullRequest(input:{pullRequestId:1}){clientMutationId}}'",
+                "gh api graphql -f query='{viewer{login}}' --hostname example.com",
+                "gh api graphql -f query='{viewer{login}}' extra",
+                # brace expansion makes words the hook never saw
+                "gh api graphql -f query='{viewer{login}}' {-f,'query=mutation{mergePullRequest(input:{pullRequestId:1}){x}}'}",
+                # text a shell hands on was expanded by the outer shell first
+                "bash -c \"gh api graphql -f query='{viewer{login}}'\""):
+            self.assertIsNotNone(bash_decision(Transcript().prose("go"), cmd), cmd)
+
+
 class MatchHeadReadsGhsFlagsTest(unittest.TestCase):
     """4. A value flag's value is not a head guard."""
 

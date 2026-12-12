@@ -216,6 +216,10 @@ of it is a plain word (letters, digits, `._/:@+=,-`) or one of `>f`, `>>f`, `2>f
 `&>f`, `2>&1` with a plain file. Quotes, `$`, backticks, globs, braces, a subshell,
 `<`, any backslash in the call: refused, never interpreted. Commands are split at
 `;`, `&&`, `||`, `|`, a lone `&` and newlines.
+A GraphQL read is no release command, though it travels by POST: `gh api graphql`
+with one inline query that has no `mutation` in it, and no `$` or backtick outside
+single quotes, runs as written (owner's rules review, 2026-12-12). A query in a
+file or on standard input stays judged.
 
 ONE RELEASE EFFECT PER CALL. A call that can have more than one release effect
 (`gh pr merge 12 && gh pr merge 13`, two dispatches) is refused before it runs:
@@ -1484,6 +1488,73 @@ def _graphql_effect(fields: dict[str, str], has_input: bool) -> tuple[str, str |
     return None
 
 
+# The `gh api` options a GraphQL read may carry: what shapes its output or headers,
+# never what it sends. Anything else on the call (a flag this list does not know,
+# `-f=value`, a second endpoint, `--hostname`, `--input`) leaves it judged.
+_READ_FLAGS_WITH_VALUE = {"-f", "--raw-field", "-F", "--field", "-q", "--jq", "-t", "--template",
+                          "-H", "--header", "--cache", "-p", "--preview"}
+_READ_FLAGS = {"--paginate", "--slurp", "-i", "--include", "--silent", "--verbose"}
+
+
+def _graphql_read(args: list[str], endpoint: str | None, has_input: bool) -> bool:
+    """A `gh api graphql` call that can only read: every word is a read option, its
+    value, or the one endpoint; exactly one inline query; no `mutation` in it.
+    GraphQL carries a read by POST, so the method cannot tell; the plain-words rule
+    is for what releases, and a read releases nothing (owner's rules review,
+    2026-12-12: 116 past reads were refused, each a detour). A query in a file or on
+    standard input, and any word this reading does not know, stays judged."""
+    if (endpoint or "").split("?", 1)[0].strip("/") != "graphql" or has_input:
+        return False
+    queries, endpoints = [], 0
+    i = 0
+    while i < len(args):
+        word = args[i]
+        if word.startswith("--") and "=" in word:
+            opt, _, value = word.partition("=")
+            if opt not in _READ_FLAGS_WITH_VALUE:
+                return False
+        elif word in _READ_FLAGS_WITH_VALUE:
+            if i + 1 >= len(args):
+                return False
+            opt, value = word, args[i + 1]
+            i += 1
+        elif word in _READ_FLAGS:
+            i += 1
+            continue
+        elif word.startswith("-"):
+            return False
+        else:
+            endpoints += 1
+            i += 1
+            continue
+        if opt in _API_FIELD_FLAGS:
+            key, eq, val = value.partition("=")
+            if not eq or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                return False  # `-f=query=...` reaches here as `-f`, `=query=...`
+            if key == "query":
+                queries.append(val)
+        i += 1
+    return endpoints == 1 and len(queries) == 1 and not queries[0].startswith("@") and \
+        not re.search(r"\bmutation\b", queries[0], re.IGNORECASE)
+
+
+def _expands(cmd: str, start: int, end: int) -> bool:
+    """Whether the shell may change the words of `cmd[start:end]` when it runs: a `$`
+    or a backtick outside single quotes (a variable, a substitution, `$'...'`), or a
+    brace, glob or tilde outside any quotes (brace expansion and globs make words)."""
+    quoted = [(r.start, r.end, r.kind) for r in inert_regions(cmd) if r.kind in ("single", "double")]
+
+    def inside(i: int, kinds: tuple[str, ...]) -> bool:
+        return any(a <= i < b and k in kinds for a, b, k in quoted)
+
+    for i in range(start, end):
+        if cmd[i] in "$`" and not inside(i, ("single",)):
+            return True
+        if cmd[i] in "{}*?[~" and not inside(i, ("single", "double")):
+            return True
+    return False
+
+
 def _api_effect(endpoint: str, fields: dict[str, str], has_input: bool = False) -> tuple[str, str | None] | None:
     """(class, the PR / workflow / run it names) of a WRITE to `endpoint`, or None."""
     path = endpoint.split("?", 1)[0].rstrip("/")
@@ -1618,7 +1689,8 @@ def _computed(value: str) -> bool:
 
 def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = GUARD_ALL,
              piped: set[str] | None = None, details: dict | None = None,
-             env: dict[str, str] | None = None, also_dirs: tuple[str, ...] = ()) -> set[str]:
+             env: dict[str, str] | None = None, also_dirs: tuple[str, ...] = (),
+             nested: bool = False) -> set[str]:
     """The release action classes `cmd` performs, read on the normalised view of
     each top-level simple command. When `piped` is a set, the classes whose own
     command sends its output into a pipe are added to it as well. When `details`
@@ -1788,7 +1860,9 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
                 if r.kind == "heredoc" and start <= r.anchor < end]
             for text in texts:
                 inner: dict = {}
-                inner_classes = classify(text, run_dirs[0], branch_of, scope, None, inner, env=view_env,
+                # `nested`: the outer shell has already expanded this text, so a read in
+                # it cannot be shown literal and stays judged.
+                inner_classes = classify(text, run_dirs[0], branch_of, scope, None, inner, env=view_env, nested=True,
                                          also_dirs=tuple(_unique([*passed, *run_dirs])))
                 inner_problem = release_shape_problem(text, inner["shape_at"]) or next(
                     iter(inner["problems"]), None)
@@ -1874,7 +1948,8 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
                 and "{owner}" not in api_slug.group(1) else None
             if not guarded(gh_dirs, explicit, view.slug, repo_candidate):
                 continue
-            if method == "GET":
+            if method == "GET" or (not nested and _graphql_read(view.args, endpoint, _has_input)
+                                   and not _expands(cmd, start, end)):
                 continue
             judged()
             found = _api_effect(endpoint or "", fields, _has_input) if endpoint else ("deploy-tag", None)
