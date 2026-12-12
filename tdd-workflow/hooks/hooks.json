@@ -32,11 +32,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash ${CLAUDE_PLUGIN_ROOT}/scripts/block-destructive-docker.sh"
-          },
-          {
-            "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/bash-shape-guard.py\"",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/run-cached.py\" bash-shape-guard.py",
             "timeout": 10
           }
         ]
@@ -46,8 +42,18 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/release-approval-gate.py\"",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/run-cached.py\" release-approval-gate.py",
             "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/approval-file-guard.sh\"",
+            "timeout": 10
           }
         ]
       }
