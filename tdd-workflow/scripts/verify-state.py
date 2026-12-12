@@ -398,7 +398,10 @@ def newest_receipt(root, checkout):
 def tree_paths(root, base, tree):
     if not base:
         return sorted(commit_contents(root, tree))
-    out = git(root, "diff", "--name-only", "--no-renames", "-z", base, tree).split(b"\0")
+    # Plumbing with submodules never ignored: a user's diff.ignoreSubmodules must not
+    # hide a changed gitlink from the reviewer's list.
+    out = git(root, "diff-tree", "-r", "--name-only", "--no-renames", "--ignore-submodules=none", "-z",
+              base, tree).split(b"\0")
     return sorted(p.decode() for p in out if p)
 
 
@@ -510,14 +513,16 @@ def review_start(root, kind, after=None):
             base_tree = request_of(root, after)["tree"]
             request["predecessor"] = after
         paths = tree_paths(root, base_tree, tree)
-        if kind == "delta" and not paths:
+        if kind == "delta" and tree == base_tree:
             # Nothing changed: only a NEEDS_FIX whose findings the author rejects with
             # reasons is worth a second reading, of the same paths. A reviewer still
             # decides it; after a READY there is nothing to read.
             if receipt_of(root, after)["verdict"] != "NEEDS_FIX":
                 print(f"refused: nothing changed since review {after}, which ended READY; run `record`")
                 return 1
-            paths = request_of(root, after)["paths"]
+            # The same reading as before: its paths and its base, so a deleted file
+            # still shows in the diff the reviewer runs.
+            paths, base_tree = request_of(root, after)["paths"], request_of(root, after)["base"]
             request["reread"] = True
         # The digest lets `record` find the matching receipt without listing every
         # reviewed tree; the match is then confirmed against the tree itself.
@@ -533,7 +538,7 @@ def review_start(root, kind, after=None):
               "the author's response to each, which the brief carries.")
     print("The reviewer reads this tree, never the working tree:")
     if request["base"]:
-        print(f"  git diff {request['base']} {request['tree']}")
+        print(f"  git diff --ignore-submodules=none {request['base']} {request['tree']}")
     print(f"  git show {request['tree']}:<path>    git grep <pattern> {request['tree']}")
     print(f"and ends with: python3 {script} review-end {review_id} READY|NEEDS_FIX --reviewer <identity>")
     paths = request["paths"]

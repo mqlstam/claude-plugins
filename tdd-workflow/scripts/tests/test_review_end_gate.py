@@ -47,6 +47,8 @@ class ReviewEndGateTest(unittest.TestCase):
     def test_a_search_for_the_word_is_not_ending_a_review(self):
         # Codex VERIFY finding 7: the plain-command rule refused a read-only search.
         self.assertIsNone(hook("rg 'review-end' scripts/verify-state.py | head"))
+        # Codex re-read finding 3: the quoted call itself is still only a search term.
+        self.assertIsNone(hook("rg 'verify-state.py review-end' scripts | head"))
 
     def test_other_verify_state_calls_pass(self):
         self.assertIsNone(hook(f"{VS} record"))

@@ -3193,6 +3193,14 @@ def review_end_problem(cmd: str, payload: dict) -> str | None:
     (2026-11-12..12-12) had no reviewer run in between."""
     if not re.search(r"verify-state\.py['\"]?\s+['\"]?review-end\b", cmd):
         return None
+    try:
+        # A call, not a mention: some word names the script and the next is the
+        # subcommand (`rg 'verify-state.py review-end' scripts` only mentions it).
+        said = shlex.split(cmd, comments=True)
+        if not any(w.endswith("verify-state.py") and nxt == "review-end" for w, nxt in zip(said, said[1:])):
+            return None
+    except ValueError:
+        pass
     if re.search(r"[;&|`$()<>\n\\]", cmd):
         return ("Refused before running: `verify-state.py review-end` runs as one plain command, "
                 "with literal words and no redirection. Nothing was used.")

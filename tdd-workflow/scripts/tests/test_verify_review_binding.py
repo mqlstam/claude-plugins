@@ -120,6 +120,28 @@ class Binding(unittest.TestCase):
         end(self.run_, reread)
         self.assertEqual(self.code("record"), 0)
 
+    def test_a_hidden_gitlink_is_no_reread(self):
+        # Codex re-read finding 1: with diff.ignoreSubmodules=all an added gitlink made a
+        # delta look unchanged, so a re-read of the old paths covered it.
+        review_id, _ = start(self.run_)
+        end(self.run_, review_id, "NEEDS_FIX")
+        git(self.root, "config", "diff.ignoreSubmodules", "all")
+        git(self.root, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},vendor/lib")
+        _, out = start(self.run_, "--delta")
+        self.assertNotIn("re-reads its findings", out)
+        self.assertIn("vendor/lib", out.split("Paths to read")[1])
+
+    def test_a_reread_keeps_the_base_a_deletion_shows_against(self):
+        # Codex re-read finding 2: the re-read lost its base, so a deleted file vanished.
+        (self.root / "shared.py").unlink()
+        review_id, first = start(self.run_)
+        end(self.run_, review_id, "NEEDS_FIX")
+        _, out = start(self.run_, "--delta")
+        self.assertIn("re-reads its findings", out)
+        base = first.split("base ")[1].split()[0].rstrip(",")
+        self.assertIn(f"base {base}", out)
+        self.assertIn("shared.py", out.split("Paths to read")[1])
+
     def test_a_delta_with_nothing_changed_after_ready_is_refused(self):
         review_id, _ = start(self.run_)
         end(self.run_, review_id)
