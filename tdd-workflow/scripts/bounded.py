@@ -77,7 +77,9 @@ def _parents() -> dict[int, int] | None:
                     continue  # it ended while being read
         return table
     try:
-        out = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], capture_output=True, text=True,
+        # By its path first: a PATH without it must not cost the tree (macOS has /bin/ps).
+        ps = "/bin/ps" if os.access("/bin/ps", os.X_OK) else "ps"
+        out = subprocess.run([ps, "-A", "-o", "pid=", "-o", "ppid="], capture_output=True, text=True,
                              timeout=PS_TIMEOUT_S, stdin=subprocess.DEVNULL).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -117,9 +119,12 @@ def _terminal_kept():
                 os.close(fd)
 
     def restore() -> None:
+        # Only from the terminal's foreground group: a background job that sets it is
+        # stopped by SIGTTOU until someone brings it forward.
         if saved is not None:
             with contextlib.suppress(termios.error, OSError):
-                termios.tcsetattr(saved[0], termios.TCSANOW, saved[1])
+                if os.tcgetpgrp(saved[0]) == os.getpgrp():
+                    termios.tcsetattr(saved[0], termios.TCSANOW, saved[1])
 
     try:
         yield restore

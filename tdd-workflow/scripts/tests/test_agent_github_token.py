@@ -332,6 +332,7 @@ class Fixes1223Test(Base):
         self.assertEqual(wrapper.wait(timeout=20), 124)
         self.assertTrue(self.gone(*tree), "a process the command started outlived the bound")
 
+    @unittest.skipUnless(os.path.isdir("/proc/self"), "the tree is read from /proc where there is one")
     def test_the_bound_ends_the_tree_without_ps(self):
         # A minimal Linux has no `ps`: a grandchild (git's ssh) holding the caller's pipe
         # must still end at the bound, or the caller waits on it.
@@ -370,6 +371,37 @@ class Fixes1223Test(Base):
         finally:
             os.close(follower)
             os.close(leader)
+
+    def test_a_background_job_at_the_bound_is_not_stopped_by_its_terminal(self):
+        import fcntl
+        import pty
+        import termios
+        env = self.fake_on_path("gh", "import time\ntime.sleep(30)")
+        inner = (f"import sys\nsys.path.insert(0, {str(SCRIPT.parent)!r})\nimport bounded\n"
+                 "sys.exit(bounded.run_attached(['gh'], 1))\n")
+        # The session leader keeps the terminal's foreground; the wrapper runs as a
+        # background job (`… &` in a shell).
+        leader_script = ("import os, subprocess, sys\n"
+                         f"job = subprocess.Popen([sys.executable, '-c', {inner!r}], preexec_fn=lambda: os.setpgid(0, 0))\n"
+                         "try:\n    print(job.wait(timeout=15), flush=True)\n"
+                         "except subprocess.TimeoutExpired:\n    job.kill()\n    print('stopped', flush=True)\n")
+        leader, follower = pty.openpty()
+
+        def take_terminal():
+            os.setsid()
+            fcntl.ioctl(follower, termios.TIOCSCTTY, 0)
+
+        result = Path(self.tmp.name) / "result"
+        with open(result, "w") as out:
+            shell = subprocess.Popen([sys.executable, "-c", leader_script], env={**os.environ, **env},
+                                     stdin=follower, stdout=out, stderr=subprocess.DEVNULL,
+                                     preexec_fn=take_terminal)
+            try:
+                shell.wait(timeout=30)
+            finally:
+                os.close(follower)
+                os.close(leader)
+        self.assertEqual(result.read_text().strip(), "124")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "PR_SET_PDEATHSIG is Linux's")
     def test_on_linux_a_wrapper_killed_alone_takes_its_child(self):
