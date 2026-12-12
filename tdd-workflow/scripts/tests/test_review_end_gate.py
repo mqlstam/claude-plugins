@@ -43,6 +43,10 @@ class ReviewEndGateTest(unittest.TestCase):
                       "--reviewer native")
         self.assertIn("the main conversation does not end a VERIFY review", reason)
 
+    def test_a_comment_naming_the_call_is_no_call(self):
+        # Codex round-4 finding: with comments read as words a comment was judged a call.
+        self.assertIsNone(hook("git status --short # verify-state.py review-end is next\ngit diff --stat"))
+
     def test_a_delegated_reviewer_ends_in_the_attested_form(self):
         self.assertIsNone(hook(f"{VS} review-end 0123456789abcdef READY --reviewer attested:claude:verify-r1"))
 

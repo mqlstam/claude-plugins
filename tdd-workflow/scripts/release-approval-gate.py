@@ -3196,7 +3196,9 @@ def review_end_problem(cmd: str, payload: dict) -> str | None:
     try:
         # A call, not a mention: some word names the script and the next is the
         # subcommand (`rg 'verify-state.py review-end' scripts` only mentions it).
-        said = shlex.split(cmd)
+        # Comments and heredoc bodies are blanked as bash reads them: a `#` starts a
+        # comment only at the start of a word, which shlex's comment mode ignores.
+        said = shlex.split(mask_inert(cmd, keep=lambda _c, region: region.kind in ("single", "double")))
         if not any(w.endswith("verify-state.py") and nxt == "review-end" for w, nxt in zip(said, said[1:])):
             return None
     except ValueError:
