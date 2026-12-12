@@ -44,7 +44,7 @@ deterministic check. It does not get its own agent.
 **The review context.** Collect:
 
 - the slice doc path and its acceptance criteria;
-- the base, `git merge-base HEAD origin/main` (uncommitted work is part of the change);
+- the base, `git merge-base HEAD origin/main` after `git fetch -q origin main` (uncommitted work is part of the change);
 - what you ran: the tests, the failure modes they prove, what you verified yourself;
 - decisions you took on purpose and why.
 

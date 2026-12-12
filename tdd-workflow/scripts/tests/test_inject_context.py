@@ -18,7 +18,7 @@ def run(payload, env_root=ROOT):
 
 class InjectContextTest(unittest.TestCase):
     def test_subagents_and_sessions_get_the_whole_text(self):
-        with open(os.path.join(ROOT, "context", "bash-command-shape.md"), encoding="utf-8") as fh:
+        with open(os.path.join(ROOT, "context", "bash-and-waits.md"), encoding="utf-8") as fh:
             text = fh.read().strip()
         for event in ("SubagentStart", "SessionStart"):
             out = run({"hook_event_name": event, "agent_type": "general-purpose"})
@@ -28,15 +28,8 @@ class InjectContextTest(unittest.TestCase):
             self.assertEqual(body["additionalContext"], text)
 
     def test_the_text_fits_without_being_cut_to_a_preview(self):
-        with open(os.path.join(ROOT, "context", "bash-command-shape.md"), encoding="utf-8") as fh:
+        with open(os.path.join(ROOT, "context", "bash-and-waits.md"), encoding="utf-8") as fh:
             self.assertLess(len(fh.read().strip()), 10_000)
-
-    def test_the_text_names_the_measured_shapes(self):
-        with open(os.path.join(ROOT, "context", "bash-command-shape.md"), encoding="utf-8") as fh:
-            text = fh.read()
-        for needle in ("heredoc", "zsh", "${ACCT}:role", "last command's exit status",
-                       "run_in_background", "absolute paths"):
-            self.assertIn(needle, text)
 
     def test_other_events_and_a_missing_file_print_nothing(self):
         self.assertEqual(run({"hook_event_name": "PreToolUse"}).stdout, "")
@@ -52,6 +45,10 @@ class InjectContextTest(unittest.TestCase):
         bash_commands = [h["command"] for entry in hooks["PreToolUse"]
                          if "Bash" in entry.get("matcher", "") for h in entry["hooks"]]
         self.assertTrue(any("bash-shape-guard.py" in c for c in bash_commands))
+        # 2026-12-12: no fetch at session start, no per-edit marker hook.
+        self.assertEqual([h["command"] for entry in hooks["SessionStart"] for h in entry["hooks"]
+                          if "inject-context.py" not in h["command"]], [])
+        self.assertNotIn("PostToolUse", hooks)
         for entry in hooks["SubagentStart"]:
             self.assertNotIn("matcher", entry, "every subagent type gets the text")
 
