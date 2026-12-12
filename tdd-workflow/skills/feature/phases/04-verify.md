@@ -136,7 +136,9 @@ requires the merge queue, its required check is the proof. The reviewers do not
 write to the tree, so this run is valid unless a fix lands later.
 
 Do not edit the tree while these run. Long commands use `run_in_background: true`.
-Completions arrive as notifications, so never sleep-poll: each completion wakes you,
+Completions arrive as notifications, so never sleep-poll: each completion wakes you
+(a check that keeps its verdict in a file is read again by issuing its command again,
+`pre-queue-check.md` section 1),
 so carry on to step 3 in that turn. A wait on something with no local task (a review in
 another thread you did not start with `delegate_task`, a CI run) is wrapped in a local
 background command that exits on its terminal state; VERIFY never ends its turn on an
