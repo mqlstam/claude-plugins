@@ -81,29 +81,64 @@ class StatusTest(unittest.TestCase):
         self.assertIn(f"the transcript {missing} cannot be read", text)
         self.assertNotIn("Open approvals this session", text)
 
-    def test_a_readable_transcript_whose_open_fails_is_unreadable(self):
-        # A file that exists and is readable can still fail to open (out of file
-        # descriptors): the failure is judged from the read itself, never from a check
-        # made before it.
+    def status_in_process(self, path, open_transcript):
+        """gate.status() with the transcript at `path` opened by `open_transcript`."""
         import builtins
-        import errno
         import importlib.util
         from unittest import mock
         spec = importlib.util.spec_from_file_location("gate_under_test", GATE)
         gate = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(gate)
-        path = self.write_transcript(typed_approve("ship"))
         real_open = builtins.open
 
-        def failing_open(file, *args, **kwargs):
+        def patched_open(file, *args, **kwargs):
             if file == path:
-                raise OSError(errno.EMFILE, "Too many open files")
+                return open_transcript(real_open(file, *args, **kwargs))
             return real_open(file, *args, **kwargs)
 
         with mock.patch.dict(os.environ, {"CLAUDE_TDD_RELEASE_APPROVAL_CONFIG": self.standing}), \
-                mock.patch("builtins.open", failing_open):
-            text = gate.status(path, HERE)
+                mock.patch("builtins.open", patched_open):
+            return gate.status(path, HERE)
+
+    def test_a_readable_transcript_whose_open_fails_is_unreadable(self):
+        # A file that exists and is readable can still fail to open (out of file
+        # descriptors): the failure is judged from the read itself, never from a check
+        # made before it.
+        import errno
+        path = self.write_transcript(typed_approve("ship"))
+
+        def fail(fh):
+            fh.close()
+            raise OSError(errno.EMFILE, "Too many open files")
+
+        text = self.status_in_process(path, fail)
         self.assertIn(f"the transcript {path} cannot be read", text)
+        self.assertIn("Standing approval", text)
+        self.assertNotIn("Open approvals this session", text)
+
+    def test_a_transcript_whose_read_fails_partway_is_unreadable(self):
+        # An I/O error after the first entry: what was read is not the session's ledger,
+        # and the standing approval is still printed.
+        import errno
+        path = self.write_transcript(typed_approve("ship"), typed_approve("merge"))
+
+        class FailsAfterOneLine:
+            def __init__(self, fh):
+                self.fh = fh
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.fh.close()
+
+            def __iter__(self):
+                yield next(iter(self.fh))
+                raise OSError(errno.EIO, "Input/output error")
+
+        text = self.status_in_process(path, FailsAfterOneLine)
+        self.assertIn(f"the transcript {path} could not be read to its end", text)
+        self.assertIn("Standing approval", text)
         self.assertNotIn("Open approvals this session", text)
 
     def test_no_standing_file_says_it_is_off(self):

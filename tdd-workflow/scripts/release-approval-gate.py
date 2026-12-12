@@ -3369,7 +3369,15 @@ def status(transcript_path: str, cwd: str, scope: RepoScope | None = None,
            world: World | None = None, resolver: SkillResolver | None = None) -> str:
     resolver = resolver or SkillResolver(cwd)
     world = world or World()
-    ledger = build_ledger(transcript_path, None, resolver, scope, world) if transcript_path else None
+    ledger, unread = None, None
+    if transcript_path:
+        try:
+            ledger = build_ledger(transcript_path, None, resolver, scope, world)
+            unread = ledger.unread
+        except OSError as error:
+            # A read that fails partway left a partial ledger: the hook fails closed on
+            # it (main's handler); status reports it rather than what it half read.
+            unread = f"the transcript {transcript_path} could not be read to its end ({error.strerror or error})"
     lines = []
     if world.standing:
         lines.append(f"Standing approval ON ({standing_path()}): "
@@ -3383,11 +3391,11 @@ def status(transcript_path: str, cwd: str, scope: RepoScope | None = None,
         lines.append(f"Standing approval file unusable, so it approves nothing: {world.standing_problem}")
     else:
         lines.append(f"Standing approval OFF: no file at {standing_path()}; each release needs its own approval.")
-    if not transcript_path or ledger.unread:
+    if ledger is None or unread:
         # Without the session's transcript only the standing approval is known; claiming
         # "none open" here would state what was never read.
-        if ledger is not None and ledger.unread:
-            lines.append(f"Per-session approvals unreadable: {ledger.unread}. "
+        if unread:
+            lines.append(f"Per-session approvals unreadable: {unread}. "
                          "The standing-approval line holds without them.")
         return "\n".join(lines)
     if ledger.last_approve_args:

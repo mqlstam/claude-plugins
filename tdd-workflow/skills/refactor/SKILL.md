@@ -19,11 +19,9 @@ argument-hint: <target> [--layers]
 2. **Read the real docs** for the libraries the target files import, for the version
    this project runs: the existing code may use a pattern an older version needed, so
    confirm the replacement against that version's docs, and write in the plan per
-   library the version and the guides you read. When the project has its own docs skill
-   (Endoxia: `library-docs`), load it: it holds the method and that stack's traps.
-   Without one: the version comes from the lockfile or image pins; read that version's
-   guides, not only its types; read pages as raw text, never a WebFetch summary; and
-   settle what a provider actually does with a live probe.
+   library the version and the guides you read. Find and read them the one way
+   `/feature` step 3 states: the project's own docs skill when it has one, its fallback
+   when it does not.
 
 ## Build shape — single agent by default
 
