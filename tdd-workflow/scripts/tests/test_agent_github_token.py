@@ -289,70 +289,81 @@ class Fixes1223Test(Base):
             return not sys.platform.startswith("linux")  # gone on Linux; no /proc elsewhere
         return not state.startswith("Z")
 
-    def test_a_cancelled_wrapper_takes_its_child_with_it(self):
-        pidfile = Path(self.tmp.name) / "child.pid"
-        env = self.fake_on_path("gh", f"import os, time\nopen({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
-                                      "time.sleep(30)")
-        signals = [signal.SIGTERM] + ([signal.SIGKILL] if sys.platform.startswith("linux") else [])
-        for sig in signals:
-            pidfile.unlink(missing_ok=True)
-            wrapper = self.cli(env, "gh", "pr", "view", "12", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            pid = self.pid_after(pidfile)
+    def gone(self, *pids):
+        end = time.monotonic() + 5
+        while any(self.alive(p) for p in pids) and time.monotonic() < end:
+            time.sleep(0.05)
+        return not any(self.alive(p) for p in pids)
+
+    def hook_like(self, pids):
+        """A fake gh that starts a grandchild (a hook, git's ssh) and waits on it."""
+        return self.fake_on_path("gh", "import os, subprocess, sys, time\n"
+                                       "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                                       f"open({str(pids)!r}, 'w').write(f'{{os.getpid()}} {{g.pid}}')\n"
+                                       "time.sleep(30)")
+
+    def pids_after(self, path):
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            if path.exists() and len(path.read_text().split()) == 2:
+                return [int(p) for p in path.read_text().split()]
+            time.sleep(0.05)
+        self.fail("the child never started")
+
+    def test_a_cancelled_command_group_takes_the_whole_tree(self):
+        # The Bash tool cancels a command by killing its process group: the wrapper's
+        # child and what that child started are in it.
+        pids = Path(self.tmp.name) / "pids"
+        wrapper = self.cli(self.hook_like(pids), "gh", "pr", "view", "12", start_new_session=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        tree = self.pids_after(pids)
+        os.killpg(wrapper.pid, signal.SIGKILL)
+        wrapper.wait(timeout=10)
+        self.assertTrue(self.gone(*tree), "a process the command started outlived its group's cancellation")
+
+    def test_the_bound_ends_the_childs_whole_tree(self):
+        pids = Path(self.tmp.name) / "pids"
+        env = self.hook_like(pids)
+        script = (f"import sys\nsys.path.insert(0, {str(SCRIPT.parent)!r})\nimport bounded\n"
+                  "sys.exit(bounded.run_attached(['gh'], 2))\n")
+        wrapper = subprocess.Popen([sys.executable, "-c", script], env={**os.environ, **env},
+                                   stderr=subprocess.DEVNULL)
+        tree = self.pids_after(pids)
+        self.assertEqual(wrapper.wait(timeout=20), 124)
+        self.assertTrue(self.gone(*tree), "a process the command started outlived the bound")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "PR_SET_PDEATHSIG is Linux's")
+    def test_on_linux_a_wrapper_killed_alone_takes_its_child(self):
+        pids = Path(self.tmp.name) / "pids"
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            pids.unlink(missing_ok=True)
+            wrapper = self.cli(self.hook_like(pids), "gh", "pr", "view", "12", stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+            child, _grandchild = self.pids_after(pids)
             wrapper.send_signal(sig)
             wrapper.wait(timeout=10)
-            end = time.monotonic() + 5
-            while self.alive(pid) and time.monotonic() < end:
-                time.sleep(0.05)
-            self.assertFalse(self.alive(pid), f"the child outlived a {sig.name} of the wrapper")
-
-    def test_a_signal_while_the_child_starts_still_ends_it(self):
-        # SIGTERM to the wrapper right after the fork, before it knows its child. The
-        # platform reads as macOS, which has no death signal: only the held signal ends it.
-        pidfile = Path(self.tmp.name) / "child.pid"
-        script = (f"import os, signal, subprocess, sys\nsys.path.insert(0, {str(SCRIPT.parent)!r})\n"
-                  "import bounded, threading, time\nsys.platform = 'darwin'\nreal = subprocess.Popen\n"
-                  # A second thread that blocks nothing: the kernel may hand the signal to it.
-                  "helper = threading.Thread(target=time.sleep, args=(60,), daemon=True)\nhelper.start()\n"
-                  "def popen(*a, **k):\n    child = real(*a, **k)\n    signal.pthread_kill(helper.ident, signal.SIGTERM)\n"
-                  "    time.sleep(0.2)\n"
-                  "    return child\n"
-                  "bounded.subprocess.Popen = popen\n"
-                  f"bounded.run_attached([sys.executable, '-c', \"import os, time; open({str(pidfile)!r}, 'w')"
-                  ".write(str(os.getpid())); time.sleep(30)\"], 60)\n")
-        wrapper = subprocess.Popen([sys.executable, "-c", script])
-        self.assertEqual(wrapper.wait(timeout=20), -signal.SIGTERM)
-        # A child that survived writes its pid within a moment; a killed one never does.
-        end = time.monotonic() + 3
-        while not (pidfile.exists() and pidfile.read_text().strip()) and time.monotonic() < end:
-            time.sleep(0.05)
-        if pidfile.exists() and pidfile.read_text().strip():
-            pid = int(pidfile.read_text())
-            end = time.monotonic() + 5
-            while self.alive(pid) and time.monotonic() < end:
-                time.sleep(0.05)
-            self.assertFalse(self.alive(pid), "the child outlived a SIGTERM sent while it started")
+            self.assertTrue(self.gone(child), f"the child outlived a {sig.name} of the wrapper alone")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "PR_SET_PDEATHSIG is Linux's")
     def test_a_child_whose_parent_died_before_the_death_signal_never_runs(self):
         root = Path(self.tmp.name)
         pidfile, ran = root / "child.pid", root / "ran"
         script = (f"import os, sys, time\nsys.path.insert(0, {str(SCRIPT.parent)!r})\n"
-                  "import bounded\nreal = bounded._own_session\n"
+                  "import bounded\nreal = bounded._tie_to\n"
                   "def slow(*args):\n"
                   f"    open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n    time.sleep(1)\n"
                   "    real(*args)\n"
-                  "bounded._own_session = slow\n"
+                  "bounded._tie_to = slow\n"
                   f"bounded.run_attached(['touch', {str(ran)!r}], 60)\n")
         wrapper = subprocess.Popen([sys.executable, "-c", script])
         pid = self.pid_after(pidfile)
         wrapper.kill()
         wrapper.wait(timeout=10)
-        end = time.monotonic() + 5
-        while self.alive(pid) and time.monotonic() < end:
-            time.sleep(0.05)
+        self.gone(pid)
         self.assertFalse(ran.exists(), "the command ran after its wrapper was killed")
 
-    def test_ctrl_c_reaches_the_callers_own_handling(self):
+    def test_ctrl_c_at_a_terminal_reaches_the_child_and_the_callers_handling(self):
+        # A terminal sends Ctrl-C to its foreground process group.
         root = Path(self.tmp.name)
         pidfile = root / "child.pid"
         script = (f"import sys\nsys.path.insert(0, {str(SCRIPT.parent)!r})\nimport bounded\n"
@@ -361,15 +372,40 @@ class Fixes1223Test(Base):
                   ".write(str(os.getpid())); time.sleep(30)\"], 60)\n"
                   "except KeyboardInterrupt:\n    print('caught', flush=True)\n"
                   "finally:\n    print('finally', flush=True)\n")
-        caller = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+        caller = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True,
+                                  start_new_session=True)
         pid = self.pid_after(pidfile)
-        caller.send_signal(signal.SIGINT)
+        os.killpg(caller.pid, signal.SIGINT)
         out, _ = caller.communicate(timeout=20)
         self.assertEqual((caller.returncode, out), (0, "caught\nfinally\n"))
-        end = time.monotonic() + 5
-        while self.alive(pid) and time.monotonic() < end:
-            time.sleep(0.05)
-        self.assertFalse(self.alive(pid), "the child outlived the Ctrl-C")
+        self.assertTrue(self.gone(pid), "the child outlived the Ctrl-C")
+
+    def test_the_child_keeps_the_callers_terminal(self):
+        # git's SSH passphrase prompt opens /dev/tty: the child must still have it.
+        import pty
+        import termios
+        import fcntl
+        root = Path(self.tmp.name)
+        marker = root / "tty"
+        env = self.fake_on_path("gh", "try:\n    open('/dev/tty', 'w').close()\n    r = 'tty'\n"
+                                      "except OSError as e:\n    r = f'no tty: {e}'\n"
+                                      f"open({str(marker)!r}, 'w').write(r)")
+        env[tok.agent_app.CONFIG_ENV] = str(root / "absent.json")
+        leader, follower = pty.openpty()
+
+        def take_terminal():
+            os.setsid()
+            fcntl.ioctl(follower, termios.TIOCSCTTY, 0)
+
+        wrapper = subprocess.Popen([sys.executable, str(SCRIPT), "run", "gh", "pr", "view", "12"],
+                                   env={**os.environ, **env}, stdin=follower, stdout=follower, stderr=follower,
+                                   preexec_fn=take_terminal)
+        try:
+            self.assertEqual(wrapper.wait(timeout=20), 0)
+        finally:
+            os.close(follower)
+            os.close(leader)
+        self.assertEqual(marker.read_text(), "tty")
 
     def test_a_hung_openssl_is_stopped_at_its_bound(self):
         env = self.fake_on_path("openssl", "import time\ntime.sleep(20)")
