@@ -64,9 +64,10 @@ nothing waits for the owner: do steps 7 and 8, then land it at once with `/ship`
 (phase 2) in this turn.
 
 7. **Link the PR to the thread.** In T3 Code, `link_pull_request` with the PR URL.
-   Then `watch_pull_request` on it, so T3 wakes this chat when the owner reviews or
-   comments (or a check fails); end the turn after the report. Without the watch
-   tool the owner types `/ship` (or `/approve ship`) in this chat.
+   With an approval in force, go on to `/ship` (above). Without one, also
+   `watch_pull_request` on it, so T3 wakes this chat when the owner reviews or
+   comments (or a check fails), and end the turn after the report; without the
+   watch tool the owner types `/ship` (or `/approve ship`) in this chat.
 
 8. **Report in one short message:** the PR URL and each NOT RUN with its reason;
    for a new or changed UI, that its video went by the project's rule. Then how to

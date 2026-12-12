@@ -1,6 +1,6 @@
 ---
 name: quickship
-description: Validate, commit, merge origin/main and push directly to main without a review PR (where main requires GitHub's merge queue, through a PR the queue lands). It ends when the commit is on main or its PR is queued: it deploys nothing. Runs when the user types /quickship, after /approve quickship, or under the owner's standing approval (`release-approval-gate.py --status` names it; docs/STANDING-APPROVAL.md).
+description: Only for work on main in the repository's primary checkout - in a worktree or on a feature branch, land with /ship instead. Validate, commit, merge origin/main and push directly to main without a review PR (where main requires GitHub's merge queue, through a PR the queue lands). It ends when the commit is on main or its PR is queued: it deploys nothing. Runs when the user types /quickship, after /approve quickship, or under the owner's standing approval (`release-approval-gate.py --status` names it; docs/STANDING-APPROVAL.md).
 release-actions: push-main | merge
 argument-hint: "[commit message]"
 allowed-tools: Bash(git *), Bash(gh *), Bash(npm *), Bash(pnpm *), Bash(node *), Bash(jq *), Bash(date *), Bash(curl *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release-run.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/wait-mergeable.py *)
@@ -98,17 +98,3 @@ production (`/promote`, `/release`, `/hotfix`) need their own approval.
    push a `deploy-*` tag:** the staging release writes it itself once staging
    verified the release, so a pushed one starts nothing and falsely marks `<P>`
    as verified. `/deploy` gets main onto staging sooner (a dispatch).
-
-## After the push
-
-```bash
-rm -rf packages/web/.next
-```
-
-`/quickship` runs from the primary checkout, so there is no worktree to reclaim.
-
-**Delete only `.next` — never `packages/*/dist`.** Same rule as `/ship`, and the
-primary checkout is not an exception to it: a repo's checks may read a package's
-build output, so a checkout stripped of `dist` cannot run its own next gate, and the
-failure reads as a red gate rather than as a missing build — which is worse than
-the disk it frees.
