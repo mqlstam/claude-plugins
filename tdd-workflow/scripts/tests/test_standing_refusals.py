@@ -90,8 +90,8 @@ class SharedTreeTest(Checkouts):
 
     def test_shared_tree_commands_are_refused_in_the_session_checkout(self):
         # Shapes from the 2026-12-12 replay of past sessions.
-        self.refused("git switch -c l7/em4-parse-replicas origin/main", word="git switch")
-        self.refused("git checkout -b devspeed/x origin/main 2>&1 | tail -2", word="git checkout")
+        self.refused("git switch t3/other-lane", word="git switch")
+        self.refused("git checkout -B devspeed/x origin/main 2>&1 | tail -2", word="git checkout")
         self.refused("git checkout --theirs docs/slices/1483-x.md && git add docs/slices/1483-x.md")
         self.refused("git checkout origin/main -- scripts/check.mjs")
         self.refused("git reset -q --hard origin/main; git log --oneline -1", word="reset --hard")
@@ -127,6 +127,50 @@ class SharedTreeTest(Checkouts):
         self.refused("bash -c 'git stash && git pull'")
         self.refused("timeout 60 sh -c \"git checkout main\"")
         self.allowed("ssh prod 'git -C /opt/endoxia checkout --detach FETCH_HEAD'")
+
+
+class LaneNamesItsBranchTest(Checkouts):
+    """LANE_MAY_NAME_ITS_BRANCH: a session creates a new branch in its own worktree."""
+
+    def test_a_new_branch_in_the_sessions_own_worktree_passes(self):
+        # Shapes from the 2026-12-12 replay of past sessions.
+        for command in ("git switch -c l7/em4-parse-replicas origin/main",
+                        "git switch -c t3/typecheck-unowned-inputs c727cc0f41f53629dc66ec44bfd46353b973a78c",
+                        "git switch -c t3/1281-s5-plans-lines", "git switch -q -c t3/m365-a2-calls",
+                        "git switch --create=corpus/x origin/main", "git switch -c x --no-track origin/main",
+                        "git checkout -b devspeed/x origin/main 2>&1 | tail -2", "git checkout -b t3/1434-c2-guards",
+                        "git checkout -q -b x origin/main", "git fetch -q origin main && git switch -c x origin/main",
+                        f"git -C {self.lane} switch -c corpus/pull-sample-key-probes"):
+            self.allowed(command)
+        self.allowed("git switch -c x", cwd=os.path.join(self.lane, "packages"))
+
+    def test_moving_discarding_or_detaching_stays_refused_there(self):
+        for command in ("git switch t3/other-lane", "git switch -C t3/x origin/main",
+                        "git checkout -B t3/x origin/main", "git switch -c x --discard-changes origin/main",
+                        "git switch -f -c x origin/main", "git checkout -f -b x origin/main",
+                        "git switch -m -c x origin/main", "git switch --orphan x", "git switch --detach origin/main",
+                        "git checkout -b x origin/main -- README.md", "git checkout -b x a b",
+                        "git switch -c", "git checkout -- README.md", "git checkout --theirs README.md"):
+            self.refused(command)
+
+    def test_the_primary_checkout_and_another_sessions_worktree_stay_refused(self):
+        why = self.refused("git switch -c hotfix/x abc123", cwd=self.primary)
+        self.assertNotIn("git switch -c <new-branch>", why, "the primary checkout gets no lane hint")
+        self.refused("git checkout -b x", cwd=self.primary)
+        self.refused(f"git -C {self.lane} switch -c x origin/main", cwd=self.own)
+        self.refused(f"cd {self.lane} && git switch -c x", cwd=self.primary)
+
+    def test_a_refusal_in_a_lane_names_the_form_that_passes(self):
+        self.assertIn("git switch -c <new-branch>", self.refused("git switch main"))
+
+    def test_the_switch_restores_the_refusal(self):
+        saved = sr.LANE_MAY_NAME_ITS_BRANCH
+        sr.LANE_MAY_NAME_ITS_BRANCH = False
+        try:
+            why = self.refused("git switch -c x origin/main")
+            self.assertNotIn("git switch -c <new-branch>", why)
+        finally:
+            sr.LANE_MAY_NAME_ITS_BRANCH = saved
 
 
 class TextThatIsNotACommandTest(Checkouts):
@@ -318,11 +362,12 @@ class HookTest(Checkouts):
                                   "hook_event_name": "PreToolUse", "session_id": "test"})
 
     def test_a_refusal_reaches_claude_code_and_a_plain_command_passes(self):
-        reasons = self.bash("git switch -c x", self.lane)
+        reasons = self.bash("git switch main", self.lane)
         self.assertEqual(len(reasons), 1, reasons)
         self.assertTrue(reasons[0].startswith("Refused before running: `git switch`"), reasons[0])
         self.assertTrue(reasons[0].endswith("Nothing ran."))
         self.assertEqual(self.bash("git status --short", self.lane), [])
+        self.assertEqual(self.bash("git switch -c t3/x origin/main", self.lane), [])
 
     def test_the_volume_wiping_docker_rule_still_holds(self):
         # Moved from block-destructive-docker.sh into bash-shape-guard.py: same pattern, same text.

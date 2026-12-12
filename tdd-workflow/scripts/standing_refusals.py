@@ -24,6 +24,8 @@ machine are left alone: their sessions keep their own habits.
         `.claude/worktrees/`), which the session's subagents share. A checkout an
         agent made for itself anywhere else (`git worktree add --detach
         ~/scratch/<task>/wt <rev>`, the way the rules name) is its own and passes.
+        One exception, LANE_MAY_NAME_ITS_BRANCH below: a session names a new branch
+        in its own worktree.
       - Branch deletion (`branch -d/-D/-f`) refuses where the branch refs are
         shared: any checkout whose repository is the primary one (a scratch
         worktree of it included); a separate scratch clone has its own refs.
@@ -516,6 +518,50 @@ def _help(args: list[str]) -> bool:
     return "--help" in args or "-h" in args
 
 
+# The orchestrator's call (2026-12-12, reported to the owner; False restores 1.17.0):
+# a session may create a new branch in its OWN worktree, `git switch -c <new>
+# [<start>]` or `git checkout -b <new> [<start>]`, the way lanes have started their
+# work (the 2026-12-12 replay: ~300 such commands, nearly all in the session's own
+# harness worktree). CLAUDE.md forbids checkout and switch because in a shared tree
+# they discard another agent's uncommitted edits or move a branch under it. This
+# form does neither: the branch is new, and git refuses to switch when a local change
+# would be overwritten, carrying the others along. It stays refused in the primary
+# checkout (every session there would find itself on the new branch), in a worktree
+# other than the session's own, and with any option that discards or merges local
+# changes, resets an existing branch (`-C`, `-B`), detaches, or names paths.
+LANE_MAY_NAME_ITS_BRANCH = True
+_CREATE = {"switch": ("c", "--create"), "checkout": ("b", None)}
+
+
+def _names_new_branch(sub: str, args: list[str]) -> bool:
+    """Whether `git <sub> <args>` only creates a new branch, at HEAD or a start
+    point: the create option, at most one start point, nothing but quiet/track."""
+    letter, long = _CREATE[sub]
+    name, rest, i = None, [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-q", "--quiet", "-t", "--track", "--no-track") or a.startswith("--track="):
+            i += 1
+        elif (a.startswith("-") and not a.startswith("--") and a[-1] == letter and set(a[1:-1]) <= {"q"}) \
+                or a == long:
+            if name is not None or i + 1 >= len(args):
+                return False
+            name, i = args[i + 1], i + 2
+        elif long and a.startswith(long + "="):
+            name, i = a.split("=", 1)[1], i + 1
+        elif a.startswith("-"):
+            return False
+        else:
+            rest.append(a)
+            i += 1
+    return bool(name) and not name.startswith("-") and len(rest) <= 1
+
+
+def _lane_names_its_branch(sub: str, args: list[str], co: Checkout, session: Checkout | None) -> bool:
+    return (LANE_MAY_NAME_ITS_BRANCH and co.root != co.primary and session is not None
+            and session.root == co.root and _names_new_branch(sub, args))
+
+
 def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | None:
     if cmd.remote or os.path.basename(cmd.words[0]) != "git":
         return None
@@ -578,11 +624,16 @@ def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | No
         why = "`git stash` takes uncommitted work out of a checkout other sessions and subagents work in"
         instead = "Commit your work on your branch, or save it as a patch (`git diff > ~/scratch/<task>/x.patch`)"
     elif sub in ("checkout", "switch"):
+        if _lane_names_its_branch(sub, args, co, session):
+            return None
         why = f"`git {sub}` changes the branch or the files of a checkout other sessions and subagents work in"
         instead = ("Stay on your branch: read another revision with `git show <rev>:<path>`, resolve a "
                    "conflict by editing the file, publish under another name with `git push -u origin "
                    "HEAD:refs/heads/<name>`, and work on another commit or branch in your own checkout "
                    "(`git worktree add -b <branch> ~/scratch/<task>/wt <rev>`)")
+        if LANE_MAY_NAME_ITS_BRANCH and co.root != co.primary:
+            instead += (". To name a new branch for your work in your session's own worktree, run `git switch "
+                        "-c <new-branch> [<start>]` from that worktree, with no other option")
     elif sub == "reset" and "--hard" in args:
         why = "`git reset --hard` discards the uncommitted work of a checkout other sessions and subagents work in"
         instead = ("Undo your own commit with `git revert`, and work on another commit in your own checkout "
