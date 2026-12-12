@@ -216,6 +216,10 @@ of it is a plain word (letters, digits, `._/:@+=,-`) or one of `>f`, `>>f`, `2>f
 `&>f`, `2>&1` with a plain file. Quotes, `$`, backticks, globs, braces, a subshell,
 `<`, any backslash in the call: refused, never interpreted. Commands are split at
 `;`, `&&`, `||`, `|`, a lone `&` and newlines.
+A GraphQL read is no release command, though it travels by POST: `gh api graphql`
+with one inline query that has no `mutation` in it, and no `$` or backtick outside
+single quotes, runs as written (owner's rules review, 2026-12-12). A query in a
+file or on standard input stays judged.
 
 ONE RELEASE EFFECT PER CALL. A call that can have more than one release effect
 (`gh pr merge 12 && gh pr merge 13`, two dispatches) is refused before it runs:
@@ -1484,6 +1488,35 @@ def _graphql_effect(fields: dict[str, str], has_input: bool) -> tuple[str, str |
     return None
 
 
+def _graphql_read(args: list[str], endpoint: str | None, has_input: bool) -> bool:
+    """A `gh api graphql` call that can only read: exactly one inline query, and no
+    `mutation` anywhere in it. GraphQL carries a read by POST, so the method cannot
+    tell; the plain-words rule is for what releases, and a read releases nothing
+    (owner's rules review, 2026-12-12: 47 of 179 plain-word refusals were such
+    reads, each a detour). A query in a file or on standard input stays judged."""
+    if (endpoint or "").split("?", 1)[0].strip("/") != "graphql" or has_input:
+        return False
+    queries = []
+    i = 0
+    while i < len(args):
+        opt, eq, value = args[i].partition("=") if args[i].startswith("--") else (args[i], "", "")
+        if opt in _API_VALUE_FLAGS and not eq:
+            value = args[i + 1] if i + 1 < len(args) else ""
+            i += 1
+        if opt in _API_FIELD_FLAGS and value.partition("=")[0] == "query":
+            queries.append(value.partition("=")[2])
+        i += 1
+    return len(queries) == 1 and not queries[0].startswith("@") and \
+        not re.search(r"\bmutation\b", queries[0], re.IGNORECASE)
+
+
+def _expands(cmd: str, start: int, end: int) -> bool:
+    """Whether the shell may change the words of `cmd[start:end]` when it runs: a `$`
+    or a backtick outside single quotes (a variable, a substitution, `$'...'`)."""
+    singles = [(r.start, r.end) for r in inert_regions(cmd) if r.kind == "single"]
+    return any(cmd[i] in "$`" and not any(a <= i < b for a, b in singles) for i in range(start, end))
+
+
 def _api_effect(endpoint: str, fields: dict[str, str], has_input: bool = False) -> tuple[str, str | None] | None:
     """(class, the PR / workflow / run it names) of a WRITE to `endpoint`, or None."""
     path = endpoint.split("?", 1)[0].rstrip("/")
@@ -1874,7 +1907,7 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
                 and "{owner}" not in api_slug.group(1) else None
             if not guarded(gh_dirs, explicit, view.slug, repo_candidate):
                 continue
-            if method == "GET":
+            if method == "GET" or (_graphql_read(view.args, endpoint, _has_input) and not _expands(cmd, start, end)):
                 continue
             judged()
             found = _api_effect(endpoint or "", fields, _has_input) if endpoint else ("deploy-tag", None)
