@@ -129,6 +129,38 @@ class SharedTreeTest(Checkouts):
         self.allowed("ssh prod 'git -C /opt/endoxia checkout --detach FETCH_HEAD'")
 
 
+class TextThatIsNotACommandTest(Checkouts):
+    # Found in review: a quoted phrase inside `"$(cat <<'EOF' ... EOF)"` closed the
+    # outer quote, so the message's words were read as `git commit` options.
+    def test_a_commit_message_from_a_heredoc_substitution_is_text(self):
+        message = ('git commit -q -m "$(cat <<\'EOF\'\nfix(guard): "head -n 5" no longer counts as a wait\n\n'
+                   'Never "git push --no-verify" or git checkout main; a 5" screen; cat .env\nEOF\n)"')
+        self.allowed(message)
+        self.allowed('gh pr create --title t --body "$(cat <<\'EOF\'\ngit checkout main is now refused\nEOF\n)"')
+        self.allowed("python3 - <<'PY'\nprint(\"$(git stash)\")\nos.system('git checkout main')\nPY")
+
+    def test_a_substitution_runs_and_is_read(self):
+        self.refused('echo "$(git stash)"')
+        self.refused("x=$(git checkout -q main && git rev-parse HEAD); echo $x")
+        self.refused("echo `git switch main`")
+        self.allowed('git log -1 --format=%H "$(git rev-parse HEAD)"')
+
+    def test_option_values_are_not_options(self):
+        self.allowed("git commit -uno -m wip")
+        self.allowed('git commit --message "-n is no-verify"')
+        self.allowed("git branch --sort -committerdate")
+        self.allowed("git branch -u origin/x")
+        self.allowed("git push -o ci.skip origin HEAD")
+        self.allowed("git clean -n -e -f")
+        self.refused("git commit -u -n -m x")
+
+    def test_standard_error_alone_is_not_a_copy(self):
+        self.refused("cat .env 2>/dev/null")
+        self.refused("cat ~/.config/endoxia/operator.env 2>/tmp/err")
+        self.allowed("aws secretsmanager get-secret-value --secret-id x 2>/tmp/err")
+        self.refused("aws secretsmanager get-secret-value --secret-id x &> /tmp/all")
+
+
 class BranchAndWorktreeTest(Checkouts):
     def test_branch_deletion_is_refused_where_the_branches_are_shared(self):
         self.refused("git branch -D t3/old-branch", word="branch")
@@ -207,6 +239,7 @@ class SessionRulesTest(Checkouts):
         self.refused("ssh -fNL 5432:localhost:5432 corpus")
         self.refused('ssh -N -L 1:2:3 "$(pnpm -s boxes:login production corpus)"')
         self.refused("ssh -o LocalForward='5432 localhost:5432' corpus")
+        self.refused("ssh endoxia-corpus -N -L 5432:localhost:5432")
         self.allowed("ssh -L 4301:127.0.0.1:3301 endoxia-worker")
         self.allowed("ssh -L 4301:127.0.0.1:3301 endoxia-prod-public")
         self.allowed("ssh corpus 'df -h'")
@@ -237,7 +270,10 @@ class SessionRulesTest(Checkouts):
     def test_an_env_file_printed_whole(self):
         self.refused("cat ~/scratch/qw/app/.env", word="grep -E")
         self.refused("tail -3 packages/web/.env.local | sed 's/=.*/=…/'")
-        self.refused("cat ~/.config/endoxia/operator.env | grep -i heavy")
+        self.refused("cat .env.worktree 2>/dev/null | grep -v -i 'secret\\|key' | head -20")
+        self.refused("cat packages/db/.env.local | cut -c1-60")
+        self.allowed("cat .env.worktree 2>/dev/null | grep -i -E 'postgres|compose_project' | head")
+        self.allowed("cat packages/db/.env.local | grep -c URL")
         self.refused("ssh prod 'cat /opt/endoxia/.env'")
         for command in ("cat .env.example", "cat docker/environments/production.config.env",
                         "grep -c '^OPENAI_API_KEY=' .env", "cut -d= -f1 .env", "cat .envrc",

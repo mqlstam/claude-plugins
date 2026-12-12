@@ -157,7 +157,7 @@ class Cmd(NamedTuple):
     redirects: list[tuple[str, str]]  # (operator, target) of each file redirection
     cwd: str | None  # the directory it runs in; None when computed at runtime
     remote: bool  # inside a text an `ssh` runs on another host
-    pipe_to: list[str]  # the program of each later command in its pipeline
+    pipe_to: list[list[str]]  # the words of each later command in its pipeline
 
 
 _UNKNOWN = "\0unknown"
@@ -180,23 +180,34 @@ _PYTHON = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
 _SSH_WITH_VALUE = set("BbcDEeFIiJLlmOoPpQRSWw")
 
 
-def _ssh_options(w: list[str]) -> tuple[bool, int]:
+def _ssh_options(w: list[str]) -> tuple[bool, int, int]:
     """Whether an ssh command's options ask for a local forward (`-L`, in a cluster
-    such as `-fNL`, or `-o LocalForward=`), and the index of its destination."""
-    i, forwards = 1, False
-    while i < len(w) and w[i].startswith("-") and w[i] != "--":
-        letters = w[i][1:]
-        for pos, ch in enumerate(letters):
-            forwards = forwards or ch == "L"
-            if ch in _SSH_WITH_VALUE:
-                if pos == len(letters) - 1 and i + 1 < len(w):
-                    i += 1  # the value is the next word
-                    forwards = forwards or (ch == "o" and w[i].lower().startswith("localforward"))
-                break
-        i += 1
-    if i < len(w) and w[i] == "--":
-        i += 1
-    return forwards, i
+    such as `-fNL`, or `-o LocalForward=`), the index of its destination, and the
+    index where the remote command starts. OpenSSH reads options after the
+    destination too (`ssh host -N -L ...`), up to the first other word."""
+    i, forwards, host = 1, False, None
+    while i < len(w):
+        a = w[i]
+        if a == "--":
+            i += 1
+            if host is None and i < len(w):
+                host, i = i, i + 1
+            break
+        if a.startswith("-") and len(a) > 1:
+            letters = a[1:]
+            for pos, ch in enumerate(letters):
+                forwards = forwards or ch == "L"
+                if ch in _SSH_WITH_VALUE:
+                    if pos == len(letters) - 1 and i + 1 < len(w):
+                        i += 1  # the value is the next word
+                        forwards = forwards or (ch == "o" and w[i].lower().startswith("localforward"))
+                    break
+            i += 1
+        elif host is None:
+            host, i = i, i + 1
+        else:
+            break
+    return forwards, len(w) if host is None else host, i
 
 
 def _words(seg: str) -> tuple[list[str], list[tuple[str, str]]]:
@@ -214,7 +225,7 @@ def _words(seg: str) -> tuple[list[str], list[tuple[str, str]]]:
         if _REDIRECT_OP.match(tok) and not tok.isdigit():
             target = tokens[k + 1] if k + 1 < len(tokens) else ""
             if words and words[-1].isdigit() and len(words[-1]) == 1:
-                words.pop()  # `2>/dev/null`: the descriptor, not an argument
+                tok = words.pop() + tok  # `2>/dev/null`: the descriptor, not an argument
             if not (tok.endswith("&") and (target.isdigit() or target == "-")) and not tok.startswith("<"):
                 redirects.append((tok, target))
             k += 2
@@ -222,6 +233,17 @@ def _words(seg: str) -> tuple[list[str], list[tuple[str, str]]]:
         words.append(tok)
         k += 1
     return words, redirects
+
+
+def _to_stdout_file(redirects: list[tuple[str, str]]) -> bool:
+    """Whether standard output goes to a file (`>f`, `1>>f`, `&>f`, `>& f`), not
+    /dev/null; a redirection of standard error alone does not count."""
+    for op, target in redirects:
+        if target in ("/dev/null", "/dev/stderr", "/dev/stdout"):
+            continue
+        if op.lstrip("1") in (">", ">>", ">|") or op.startswith("&>") or op == ">&":
+            return True
+    return False
 
 
 def _strip(words: list[str]) -> tuple[list[str], bool]:
@@ -257,10 +279,104 @@ def _resolve(base: str | None, path: str) -> str | None:
     return os.path.normpath(os.path.join(base, path)) if base else None
 
 
+_HEREDOC_START = re.compile(r"<<(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+
+
+def _heredoc_bodies(text: str, i: int, pending: list[tuple[str, bool]]) -> int:
+    """The offset past the bodies of the heredocs `pending`, read from `i` (the
+    start of the line after their `<<WORD`)."""
+    n = len(text)
+    for word, dash in pending:
+        while i < n:
+            end = text.find("\n", i)
+            end = n if end == -1 else end
+            line = text[i:end]
+            i = end + 1
+            if (line.lstrip("\t") if dash else line) == word:
+                break
+    pending.clear()
+    return min(i, n)
+
+
+def _placeholder(body: str) -> str:
+    """One word standing for a substitution's output: computed (it starts with `$`),
+    and naming the body's words, so `ssh "$(boxes login production corpus)"` still
+    reads which box it reaches."""
+    return "$SUB:" + re.sub(r"[^\w.:@-]+", "-", body)[:200]
+
+
+def _scan(text: str, start: int, inner: bool) -> tuple[str, list[str], int]:
+    """Read `text` from `start` as the shell does, lifting out every command
+    substitution (`$(...)`, backticks; inside double quotes too, never inside single
+    quotes or a heredoc body): returns the text with each replaced by a placeholder, their
+    bodies, and, for `inner`, the offset of the `)` that closes the substitution."""
+    out: list[str] = []
+    bodies: list[str] = []
+    pending: list[tuple[str, bool]] = []
+    i, n, dq, depth = start, len(text), False, 0
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            out.append(text[i:i + 2])
+            i += 2
+        elif c == "'" and not dq:
+            j = text.find("'", i + 1)
+            j = n - 1 if j == -1 else j
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif c == '"':
+            dq = not dq
+            out.append(c)
+            i += 1
+        elif text.startswith("$(", i) and not text.startswith("$((", i):
+            _o, _b, close = _scan(text, i + 2, True)
+            bodies.append(text[i + 2:close])
+            out.append(_placeholder(bodies[-1]))
+            i = close + 1
+        elif c == "`":
+            j = i + 1
+            while j < n and text[j] != "`":
+                j += 2 if text[j] == "\\" else 1
+            bodies.append(text[i + 1:j])
+            out.append(_placeholder(bodies[-1]))
+            i = j + 1
+        elif dq:
+            out.append(c)
+            i += 1
+        elif c == "#" and (i == start or text[i - 1] in " \t\n;&|("):
+            j = text.find("\n", i)
+            j = n if j == -1 else j
+            out.append(text[i:j])
+            i = j
+        elif text.startswith("<<", i) and not text.startswith("<<<", i) and _HEREDOC_START.match(text, i):
+            m = _HEREDOC_START.match(text, i)
+            pending.append((m.group(3), m.group(1) == "-"))
+            out.append(m.group(0))
+            i = m.end()
+        elif c == "\n" and pending:
+            j = _heredoc_bodies(text, i + 1, pending)
+            out.append(text[i:j])
+            i = j
+        elif inner and c in "()":
+            depth += 1 if c == "(" else -1
+            if depth < 0:
+                return "".join(out), bodies, i
+            out.append(c)
+            i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out), bodies, n
+
+
 def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -> list[Cmd]:
     """Every simple command `text` runs, in order, with the directory it runs in."""
     if depth > 4:
         return []
+    text, substituted, _end = _scan(text, 0, False)
+    early: list[Cmd] = []
+    for body in substituted:
+        early += commands(body, cwd, remote, depth + 1)
     masked = mask_inert(text)
     code = mask_inert(text, keep=lambda _c, r: r.kind in ("single", "double"))
     heredocs = [r for r in inert_regions(text) if r.kind == "heredoc"]
@@ -275,12 +391,12 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
     for k, (words, redirects, moved, start, end, sep) in enumerate(parsed):
         if not words:
             continue
-        pipe_to: list[str] = []
+        pipe_to: list[list[str]] = []
         j = k
         while parsed[j][5] in ("|", "|&") and j + 1 < len(parsed):
             j += 1
             if parsed[j][0]:
-                pipe_to.append(os.path.basename(parsed[j][0][0]))
+                pipe_to.append(parsed[j][0])
         prog = os.path.basename(words[0])
         if prog in ("cd", "pushd") and not remote:
             target = next((w for w in words[1:] if not w.startswith("-")), "~")
@@ -302,8 +418,8 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
                 elif len(words) > words.index(script) + 1:  # `bash scripts/wt.sh <command>`
                     inner.append((shlex.join(words[words.index(script) + 1:]), remote))
         elif prog == "ssh":
-            _forwards, i = _ssh_options(words)
-            rest = words[i + 1:]
+            _forwards, _host, i = _ssh_options(words)
+            rest = words[i:]
             if rest:
                 inner.append((" ".join(rest), True))
             else:
@@ -317,7 +433,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
                 inner.append((shlex.join(words[k2 + 2:]), remote))
         for body, is_remote in inner:
             out += commands(body, None if is_remote else run_dir, is_remote, depth + 1)
-    return out
+    return early + out
 
 
 # ---------------------------------------------------------------------------
@@ -352,10 +468,12 @@ def _git(cmd: Cmd) -> tuple[str | None, list[str], list[str], str | None]:
     return args[i], args[i + 1:], cfg, here
 
 
-def _short_flags(args: list[str], stop_at: str = "") -> set[str]:
-    """The letters of every short-option cluster (`-qn` -> q, n), each cluster read
-    up to the first letter that takes a value (`-m`); a value given as the next word
-    (`-m "-n is ..."`) is skipped, not read as options."""
+def _short_flags(args: list[str], takes: str = "", optional: str = "",
+                 long_takes: frozenset[str] = frozenset()) -> set[str]:
+    """The letters of every short-option cluster (`-qn` -> q, n). A cluster is read
+    up to the first letter that takes a value: `takes` letters take the next word
+    when they end the cluster (`-m "-n is ..."`), `optional` letters only an attached
+    one (`-uno`). The word after a `long_takes` option (`--message X`) is a value."""
     out: set[str] = set()
     skip = False
     for a in args:
@@ -364,13 +482,26 @@ def _short_flags(args: list[str], stop_at: str = "") -> set[str]:
             continue
         if a == "--":
             break
-        if a.startswith("-") and not a.startswith("--") and len(a) > 1:
+        if a in long_takes:
+            skip = True
+        elif a.startswith("-") and not a.startswith("--") and len(a) > 1:
             for pos, ch in enumerate(a[1:], 1):
                 out.add(ch)
-                if ch in stop_at:
+                if ch in takes:
                     skip = pos == len(a) - 1
                     break
+                if ch in optional:
+                    break
     return out
+
+
+# git(1) options whose value may follow as the next word, per subcommand read here.
+_COMMIT_TAKES = frozenset({"--message", "--file", "--author", "--date", "--template", "--reuse-message",
+                           "--reedit-message", "--fixup", "--squash", "--trailer", "--cleanup",
+                           "--pathspec-from-file"})
+_BRANCH_TAKES = frozenset({"--sort", "--format", "--contains", "--no-contains", "--merged", "--no-merged",
+                           "--points-at", "--set-upstream-to"})
+_PUSH_TAKES = frozenset({"--push-option", "--repo", "--receive-pack", "--exec"})
 
 
 def _help(args: list[str]) -> bool:
@@ -391,7 +522,7 @@ def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | No
         bypass = None
         if sub in _HOOK_RUNNERS and "--no-verify" in args:
             bypass = f"`git {sub} --no-verify`"
-        elif sub == "commit" and "n" in _short_flags(args, stop_at="mFCctS"):
+        elif sub == "commit" and "n" in _short_flags(args, takes="mFCct", optional="uS", long_takes=_COMMIT_TAKES):
             bypass = "`git commit -n` (`--no-verify`)"
         elif sub in _HOOK_RUNNERS and any(c.lower().startswith("core.hookspath=") for c in cfg):
             bypass = "`git -c core.hooksPath=`"
@@ -405,7 +536,7 @@ def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | No
                     f"or scratch commit. Commit with porcelain `git commit` and let the hooks run; if one "
                     f"fails, fix what it names, or stop and say why it cannot run")
         if sub == "push":
-            forced = ("--force" in args or "f" in _short_flags(args, stop_at="o")
+            forced = ("--force" in args or "f" in _short_flags(args, takes="o", long_takes=_PUSH_TAKES)
                       or any(a.startswith("+") for a in args))
             if forced:
                 return ("`git push --force` (or `-f`, or a `+refspec`) overwrites the remote branch whatever "
@@ -416,7 +547,7 @@ def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | No
         return None
     where = co.root
     if sub == "branch":
-        flags = _short_flags(args)
+        flags = _short_flags(args, takes="u", long_takes=_BRANCH_TAKES)
         deletes = {"--delete", "--force"} & set(args) or {"d", "D", "f"} & flags
         if deletes and co.shared_refs:
             return (f"`git branch -d/-D/-f` deletes or moves a branch every checkout of this repository "
@@ -448,8 +579,8 @@ def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | No
         why = "`git reset --hard` discards the uncommitted work of a checkout other sessions and subagents work in"
         instead = ("Undo your own commit with `git revert`, and work on another commit in your own checkout "
                    "(`git worktree add --detach ~/scratch/<task>/wt <rev>`)")
-    elif sub == "clean" and ("f" in _short_flags(args) or "--force" in args) \
-            and not ("n" in _short_flags(args) or "--dry-run" in args):
+    elif sub == "clean" and ("f" in _short_flags(args, takes="e") or "--force" in args) \
+            and not ("n" in _short_flags(args, takes="e") or "--dry-run" in args):
         why = "`git clean -f` deletes untracked files of a checkout other sessions and subagents work in"
         instead = "Remove the files you made yourself, by name"
     else:
@@ -529,7 +660,7 @@ def ssh_forward_rule(cmd: Cmd) -> str | None:
     w = cmd.words
     if os.path.basename(w[0]) != "ssh":
         return None
-    forwards, i = _ssh_options(w)
+    forwards, i, _cmd = _ssh_options(w)
     host = w[i] if i < len(w) else ""
     if not forwards or not _CORPUS_HOST.search(host):
         return None
@@ -587,8 +718,7 @@ def key_to_disk_rule(cmd: Cmd) -> str | None:
     fetch = _fetches_key(cmd.words)
     if not fetch:
         return None
-    to_file = any(">" in op and t not in ("/dev/null", "/dev/stderr", "/dev/stdout") for op, t in cmd.redirects)
-    if not to_file and "tee" not in cmd.pipe_to:
+    if not _to_stdout_file(cmd.redirects) and not any(os.path.basename(w[0]) == "tee" for w in cmd.pipe_to):
         return None
     return (f"`{fetch}` writes a provider key into a file of your own, outside the secret store. Use the key "
             f"through `pnpm operator-env exec` or `pnpm secrets`, or run the probe through the staging stack; "
@@ -604,8 +734,12 @@ def env_print_rule(cmd: Cmd) -> str | None:
     prog = os.path.basename(cmd.words[0])
     if prog not in _PRINTERS:
         return None
-    if any(">" in op for op, _t in cmd.redirects):
+    if _to_stdout_file(cmd.redirects):
         return None  # a copy, not a print
+    nxt = cmd.pipe_to[0] if cmd.pipe_to else []
+    if prog == "cat" and nxt and os.path.basename(nxt[0]) in ("grep", "egrep", "rg") and not any(
+            w == "-v" or w == "--invert-match" or re.fullmatch(r"-[A-Za-z]*v[A-Za-z]*", w) for w in nxt[1:]):
+        return None  # `cat f | grep KEY` selects lines as `grep KEY f` does; `grep -v` masks afterwards
     for a in cmd.words[1:]:
         base = os.path.basename(a)
         if _ENV_FILE.match(base) and not _ENV_EXAMPLE.search(base):

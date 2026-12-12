@@ -662,7 +662,10 @@ def decide(payload: dict) -> str | None:
         return (f"Refused before running: {why}. Run it in the foreground, with no `&`, with `--slice-min "
                 f"9` and the Bash tool's `timeout` at 600000; exit 6 means the slice ended and the run goes "
                 f"on, so run the same command again until it prints the verdict. Nothing ran.")
-    why = standing_refusals.refusal(cmd, payload.get("cwd"))
+    try:
+        why = standing_refusals.refusal(cmd, payload.get("cwd"))
+    except Exception:  # a crash in rule 5 allows the command and leaves rules 1-4 to read it
+        why = None
     if why:
         return f"Refused before running: {why}. Nothing ran."
     if not cmd or not any(w in cmd for w in ("sleep", "watch", "|")):
