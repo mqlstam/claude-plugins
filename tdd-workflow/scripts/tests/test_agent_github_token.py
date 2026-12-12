@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -253,14 +254,56 @@ class Fixes1223Test(Base):
         self.assertEqual(code, 124)
         self.assertIn("did not finish within 1 s", err.getvalue())
 
-    def test_the_child_output_and_exit_reach_the_caller(self):
-        env = self.fake_on_path("gh", "import sys\nprint('out')\nprint('err', file=sys.stderr)\nsys.exit(3)")
-        env[tok.agent_app.CONFIG_ENV] = str(Path(self.tmp.name) / "absent.json")
-        with unittest.mock.patch.dict(os.environ, env), \
-                unittest.mock.patch("sys.stdout", io.StringIO()) as out, \
-                unittest.mock.patch("sys.stderr", io.StringIO()) as err:
-            code = tok.main(["run", "gh", "pr", "view", "12"])
-        self.assertEqual((code, out.getvalue(), err.getvalue()), (3, "out\n", "err\n"))
+    def cli(self, env, *argv, **kwargs):
+        env = {**os.environ, **env, tok.agent_app.CONFIG_ENV: str(Path(self.tmp.name) / "absent.json")}
+        return subprocess.Popen([sys.executable, str(SCRIPT), "run", *argv], env=env, **kwargs)
+
+    def test_the_child_has_the_callers_stdin_stdout_and_exit(self):
+        # `gh pr edit 12 --body-file -` reads the body from stdin; output passes as bytes.
+        env = self.fake_on_path("gh", "import sys\nbody = sys.stdin.buffer.read()\n"
+                                      "sys.stdout.buffer.write(b'got ' + body + b'\\xff')\n"
+                                      "print('err', file=sys.stderr)\nsys.exit(3)")
+        child = self.cli(env, "gh", "pr", "edit", "12", "--body-file", "-", stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        out, err = child.communicate(b"the body", timeout=30)
+        self.assertEqual((child.returncode, out, err), (3, b"got the body\xff", b"err\n"))
+
+    def pid_after(self, path, deadline=10):
+        end = time.monotonic() + deadline
+        while time.monotonic() < end:
+            if path.exists() and path.read_text().strip():
+                return int(path.read_text())
+            time.sleep(0.05)
+        self.fail("the child never started")
+
+    @staticmethod
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        # A zombie still answers kill(0): read its state where the system shows it.
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1]
+        except FileNotFoundError:
+            return not sys.platform.startswith("linux")  # gone on Linux; no /proc elsewhere
+        return not state.startswith("Z")
+
+    def test_a_cancelled_wrapper_takes_its_child_with_it(self):
+        pidfile = Path(self.tmp.name) / "child.pid"
+        env = self.fake_on_path("gh", f"import os, time\nopen({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+                                      "time.sleep(30)")
+        signals = [signal.SIGTERM] + ([signal.SIGKILL] if sys.platform.startswith("linux") else [])
+        for sig in signals:
+            pidfile.unlink(missing_ok=True)
+            wrapper = self.cli(env, "gh", "pr", "view", "12", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            pid = self.pid_after(pidfile)
+            wrapper.send_signal(sig)
+            wrapper.wait(timeout=10)
+            end = time.monotonic() + 5
+            while self.alive(pid) and time.monotonic() < end:
+                time.sleep(0.05)
+            self.assertFalse(self.alive(pid), f"the child outlived a {sig.name} of the wrapper")
 
     def test_a_hung_openssl_is_stopped_at_its_bound(self):
         env = self.fake_on_path("openssl", "import time\ntime.sleep(20)")

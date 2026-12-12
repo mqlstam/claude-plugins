@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import time
@@ -102,11 +103,18 @@ def wait(pr: str, head: str, repo: str, deadline_s: float, poll_s: float,
         sleep(poll_s)
 
 
+def _repo(text: str) -> str:
+    # Never empty: gh reads an absent repository as its default one.
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", text):
+        raise argparse.ArgumentTypeError(f"{text!r} is not owner/name")
+    return text
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("pr")
     ap.add_argument("--head", required=True, help="the commit just pushed")
-    ap.add_argument("--repo", required=True, help="owner/name of the PR's repository (`mode` prints it)")
+    ap.add_argument("--repo", required=True, type=_repo, help="owner/name of the PR's repository (`mode` prints it)")
     ap.add_argument("--deadline-s", type=float, default=DEADLINE_S)
     ap.add_argument("--poll-s", type=float, default=POLL_S)
     ap.add_argument("--queue", action="store_true",

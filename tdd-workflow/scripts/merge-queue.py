@@ -250,22 +250,28 @@ def failing_group_runs(slug: str, pr: str, base: str, timeout: float) -> list[st
     runs = gh_json(["api", f"repos/{slug}/actions/runs?event=merge_group&per_page={RUNS_PER_PAGE}",
                     "--jq", "[.workflow_runs[] | {name, head_branch, head_sha, status, conclusion, "
                             "html_url, created_at}]"], timeout)
-    read_them = f"read `gh run list --event merge_group -R {slug}`"
     if not isinstance(runs, list):
-        return [f"merge_group_runs=unread: {read_them}"]
-    # A full page may end inside this PR's newest group, or before it: what is not on the
-    # page is unknown, never "none" or "no failure".
-    full = len(runs) >= RUNS_PER_PAGE
-    oldest_read = min((str(r.get("created_at") or "") for r in runs if isinstance(r, dict)), default="")
+        return [f"merge_group_runs=unread: read `gh run list --event merge_group -R {slug} --limit 200`"]
     mine = [r for r in runs if isinstance(r, dict) and str(r.get("head_branch") or "").startswith(prefix)]
     if not mine:
-        if full:
+        # The page holds the newest runs: on a full one, this PR's may be just past it.
+        if len(runs) >= RUNS_PER_PAGE:
             return [f"merge_group_runs=unread: no run of {prefix}* among the newest {RUNS_PER_PAGE} merge "
-                    f"group runs; {read_them}"]
+                    f"group runs; read `gh run list --event merge_group -R {slug} --limit 500`"]
         return [f"merge_group_runs=none for {prefix}*: no group of this PR ran a workflow (a conflict "
                 "with main, a timeout before dispatch, or a manual dequeue)"]
+    # This PR's newest run is on the page (every newer run is), so its group's commit is
+    # known; the group itself is read whole by that commit, never judged from the page.
     newest = max(mine, key=lambda r: str(r.get("created_at") or ""))
-    group = [r for r in mine if r.get("head_sha") == newest.get("head_sha")]
+    sha = str(newest.get("head_sha") or "")
+    read_group = f"read `gh run list -R {slug} --commit {sha}`"
+    group = gh_json(["api", f"repos/{slug}/actions/runs?event=merge_group&head_sha={sha}&per_page={RUNS_PER_PAGE}",
+                     "--jq", "[.workflow_runs[] | {name, head_branch, head_sha, status, conclusion, "
+                             "html_url, created_at}]"], timeout)
+    group = [r for r in group if isinstance(r, dict)] if isinstance(group, list) else None
+    if not group or len(group) >= RUNS_PER_PAGE:
+        return [f"merge_group_runs=unread group={newest.get('head_branch')}: its runs could not be read "
+                f"whole; {read_group}"]
     bad = [r for r in group if r.get("status") == "completed" and r.get("conclusion") in NOT_SUCCEEDED]
     if bad:
         return [f"merge_group_run={r.get('html_url')} name={r.get('name')} conclusion={r.get('conclusion')}"
@@ -274,10 +280,7 @@ def failing_group_runs(slug: str, pr: str, base: str, timeout: float) -> list[st
     running = [r for r in group if r.get("status") != "completed"]
     if running:
         return [f"merge_group_runs=running group={newest.get('head_branch')} ({states}): the group's runs had "
-                f"not finished when the PR left the queue; what removed it is not known yet: {read_them}"]
-    if full and min(str(r.get("created_at") or "") for r in group) <= oldest_read:
-        return [f"merge_group_runs=unread group={newest.get('head_branch')} ({states}): the group may have "
-                f"runs older than the newest {RUNS_PER_PAGE} read; {read_them}"]
+                f"not finished when the PR left the queue; what removed it is not known yet: {read_group}"]
     return [f"merge_group_runs=no-failure group={newest.get('head_branch')} ({states}): GitHub removed "
             "the PR for another reason (a check that never reported, a conflict, a dequeue)"]
 
@@ -394,6 +397,13 @@ def _bound(text: str) -> float:
     return value
 
 
+def _repo(text: str) -> str:
+    # Never empty: gh reads an absent repository as its default one (landing-v2-read #3).
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", text):
+        raise argparse.ArgumentTypeError(f"{text!r} is not owner/name")
+    return text
+
+
 def _pr(text: str) -> str:
     if not re.fullmatch(r"\d+", text):
         raise argparse.ArgumentTypeError(f"{text!r} is not a PR number")
@@ -409,7 +419,7 @@ def main(argv: list[str]) -> int:
     a = sub.add_parser("await")
     a.add_argument("pr", type=_pr)
     a.add_argument("--head", required=True)
-    a.add_argument("--repo", required=True, help="owner/name of the PR's repository (as `mode` printed it)")
+    a.add_argument("--repo", required=True, type=_repo, help="owner/name of the PR's repository (as `mode` printed it)")
     a.add_argument("--slice-min", type=float,
                    help=f"required: end this call after this long with exit 6 (at most {FOREGROUND_SLICE_MIN})")
     a.add_argument("--until", type=_bound, help="the absolute bound (epoch s) the first call printed")
@@ -420,7 +430,7 @@ def main(argv: list[str]) -> int:
     q.add_argument("--repo")
     d = sub.add_parser("dequeue")
     d.add_argument("pr", type=_pr)
-    d.add_argument("--repo", required=True, help="owner/name of the PR's repository (as `mode` printed it)")
+    d.add_argument("--repo", required=True, type=_repo, help="owner/name of the PR's repository (as `mode` printed it)")
     args = ap.parse_args(argv)
     if args.cmd == "await" and not (args.slice_min and 0 < args.slice_min <= FOREGROUND_SLICE_MIN):
         # As in release-run.py: a wait without a slice outlives the foreground Bash call

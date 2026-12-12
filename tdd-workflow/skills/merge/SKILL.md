@@ -150,8 +150,9 @@ c. `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py await <PR> --head <SHA>
    may still be on and the unreviewed head could enter the queue; a `dequeue` exit
    `2` is run again once, and a second one is reported first: the unreviewed head
    may still land), then STOP and report the unreviewed head. `5` `merge not observed` → report the state and position it names
-   (as last read), and STOP. `2` `unread` → no read of the PR answered: the same command again (with its
-   `--until <E>`, if any); a second `2` → report it and STOP.
+   (as last read), and STOP. `2` `unread` → GitHub did not answer, so nothing about the PR is known:
+   the same command again (with its `--until <E>`, if any); a second `2` → report
+   that its state is unknown (queued, merged or removed) and STOP.
 
 Never push to a branch while its PR is queued: first
 `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py dequeue <PR> --repo <REPO>`.

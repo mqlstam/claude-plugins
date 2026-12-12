@@ -81,6 +81,9 @@ class FakeGh:
         if args[0] == "api" and "/rules/branches/" in args[1]:
             return self.rules
         if args[0] == "api" and "actions/runs?event=merge_group" in args[1]:
+            if "head_sha=" in args[1] and isinstance(self.runs, list):
+                sha = args[1].split("head_sha=", 1)[1].split("&", 1)[0]
+                return [r for r in self.runs if r.get("head_sha") == sha]
             return self.runs
         raise AssertionError(f"unexpected gh call {args}")
 
@@ -283,12 +286,38 @@ class Fixes1223Test(unittest.TestCase):
         (code, line), _ = run_await(FakeGh([pr(queued=False)], runs=others))
         self.assertEqual(code, 3)
         self.assertIn("merge_group_runs=unread: no run of gh-readonly-queue/main/pr-12-*", line)
-        # This PR's group at the page's oldest end: its failing run may be just past it.
-        tail = others[:-1] + [self.run_("Lint", "gh-readonly-queue/main/pr-12-bbb", "s2", "completed", "success",
-                                        "2026-11-02T11:00:00Z")]
-        (code, line), _ = run_await(FakeGh([pr(queued=False)], runs=tail))
-        self.assertIn("merge_group_runs=unread group=gh-readonly-queue/main/pr-12-bbb", line)
+        # The reviewer's case: this PR's lint on the page, another PR's run, then this
+        # PR's failing proof past the page. The group is read whole by its commit.
+        lint = self.run_("Lint", "gh-readonly-queue/main/pr-12-bbb", "s2", "completed", "success",
+                         "2026-11-02T13:00:00Z")
+        proof = self.run_("Merge result proof", "gh-readonly-queue/main/pr-12-bbb", "s2", "completed", "failure",
+                          "2026-11-02T10:59:59Z", url="https://x/runs/101")
+        gh = FakeGh([pr(queued=False)], runs=[lint, *others[:-1], proof])
+        page = gh.runs[:mq.RUNS_PER_PAGE]
+        real = gh.__call__
+
+        def first_page_only(args, timeout=30):
+            if args[0] == "api" and "event=merge_group&per_page" in args[1]:
+                gh.calls.append(args)
+                return page
+            return real(args, timeout)
+
+        (code, line), _ = run_await(first_page_only)
+        self.assertEqual(code, 3)
+        self.assertIn("merge_group_run=https://x/runs/101 name=Merge result proof conclusion=failure", line)
         self.assertNotIn("no-failure", line)
+
+    def test_an_empty_repo_is_refused(self):
+        for argv in (["await", "12", "--head", HEAD, "--slice-min", "9", "--repo", ""], ["dequeue", "12", "--repo", ""]):
+            gh = FakeGh([pr(state="MERGED", queued=False, merge=M)])
+            with unittest.mock.patch.object(mq, "gh_json", gh), \
+                    unittest.mock.patch("sys.stderr", io.StringIO()), \
+                    unittest.mock.patch("sys.stdout", io.StringIO()):
+                with self.assertRaises(SystemExit, msg=argv):
+                    mq.main(argv)
+            self.assertEqual(gh.calls, [])
+        with unittest.mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+            wm.main(["12", "--head", HEAD, "--repo", ""])
 
     def test_a_slice_without_one_answered_read_is_unread(self):
         # A continuation (its --until printed before) whose every PR read fails: 1.22.1

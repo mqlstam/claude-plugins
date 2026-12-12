@@ -235,10 +235,8 @@ def main(argv: list[str]) -> int:
             return 0
         if argv[:1] == ["run"] and len(argv) > 2:
             command, extra = plan(argv[1:], config, mint, os.path.abspath(__file__))
-            done = bounded.run(command, RUN_TIMEOUT_S, env={**os.environ, **extra})
-            sys.stdout.write(done.stdout)
-            sys.stderr.write(done.stderr)
-            return done.returncode
+            sys.stdout.flush()
+            return bounded.run_attached(command, RUN_TIMEOUT_S, env={**os.environ, **extra})
     except TokenError as error:
         print(f"refused: {error}", file=sys.stderr)
         return 1

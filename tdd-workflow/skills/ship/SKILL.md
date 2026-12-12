@@ -251,9 +251,11 @@ c. **The turn may end once the PR is queued.** Report it queued (7). The queue's
    - `5` `merge not observed` → report the entry's state and position it names (as
      last read), and STOP: the bound passed without a read that saw the merge, and
      nothing is done.
-   - `2` `unread` → no read of the PR answered, so nothing about it is known: run
-     the same command again (with the `--until <E>` it printed, if any). When it answers `2` again, report it and
-     STOP: the PR is queued and its approval charged until it merges or leaves.
+   - `2` `unread` → GitHub did not answer (every read of the PR in the slice, or the
+     queue's configuration at the first call), so nothing about the PR is known: run
+     the same command again (with the `--until <E>` it printed, if any). When it
+     answers `2` again, report it and STOP: the PR's state is unknown (queued, merged
+     or removed), and its approval stays charged until someone reads it.
 
 **Never push to a branch while its PR is queued**: a push evicts it from the queue
 (and a later merge would carry an unreviewed head). First
