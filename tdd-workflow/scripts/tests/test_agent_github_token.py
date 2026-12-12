@@ -285,7 +285,7 @@ class Fixes1223Test(Base):
         # A zombie still answers kill(0): read its state where the system shows it.
         try:
             state = Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1]
-        except FileNotFoundError:
+        except OSError:  # it ended while being read, or there is no /proc
             return not sys.platform.startswith("linux")  # gone on Linux; no /proc elsewhere
         return not state.startswith("Z")
 
@@ -331,6 +331,45 @@ class Fixes1223Test(Base):
         tree = self.pids_after(pids)
         self.assertEqual(wrapper.wait(timeout=20), 124)
         self.assertTrue(self.gone(*tree), "a process the command started outlived the bound")
+
+    def test_the_bound_ends_the_tree_without_ps(self):
+        # A minimal Linux has no `ps`: a grandchild (git's ssh) holding the caller's pipe
+        # must still end at the bound, or the caller waits on it.
+        pids = Path(self.tmp.name) / "pids"
+        env = self.hook_like(pids)
+        env["PATH"] = env["PATH"].split(os.pathsep)[0]  # the fake gh's directory only: no ps
+        script = (f"import sys\nsys.path.insert(0, {str(SCRIPT.parent)!r})\nimport bounded\n"
+                  "sys.exit(bounded.run_attached(['gh'], 1))\n")
+        start = time.monotonic()
+        wrapper = subprocess.Popen([sys.executable, "-c", script], env={**os.environ, **env},
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        wrapper.communicate(timeout=40)  # returns at EOF: when the last holder of the pipe is gone
+        self.assertEqual(wrapper.returncode, 124)
+        self.assertLess(time.monotonic() - start, 10, "a grandchild held the caller's pipe past the bound")
+
+    def test_a_prompt_killed_at_the_bound_leaves_the_terminal_as_it_was(self):
+        import fcntl
+        import pty
+        import termios
+        env = self.fake_on_path("gh", "import os, termios, time\nfd = os.open('/dev/tty', os.O_RDWR)\n"
+                                      "a = termios.tcgetattr(fd)\na[3] &= ~termios.ECHO\n"
+                                      "termios.tcsetattr(fd, termios.TCSANOW, a)\ntime.sleep(30)")
+        leader, follower = pty.openpty()
+
+        def take_terminal():
+            os.setsid()
+            fcntl.ioctl(follower, termios.TIOCSCTTY, 0)
+
+        script = (f"import sys\nsys.path.insert(0, {str(SCRIPT.parent)!r})\nimport bounded\n"
+                  "sys.exit(bounded.run_attached(['gh'], 2))\n")
+        wrapper = subprocess.Popen([sys.executable, "-c", script], env={**os.environ, **env}, stdin=follower,
+                                   stdout=follower, stderr=follower, preexec_fn=take_terminal)
+        try:
+            self.assertEqual(wrapper.wait(timeout=20), 124)
+            self.assertTrue(termios.tcgetattr(follower)[3] & termios.ECHO, "echo was left off")
+        finally:
+            os.close(follower)
+            os.close(leader)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "PR_SET_PDEATHSIG is Linux's")
     def test_on_linux_a_wrapper_killed_alone_takes_its_child(self):

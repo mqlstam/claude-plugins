@@ -5,12 +5,14 @@ The child stays in the caller's process group and session, so whatever controls 
 caller controls it too: a terminal's Ctrl-C and its `/dev/tty` (git's SSH passphrase
 prompt), and a Bash tool that ends the whole group when it cancels a command. At the
 bound this process ends the child's own tree instead: every process descended from it,
-read with `ps` before any is signalled (a killed parent hands its children to init, out
+read from /proc on Linux (always there, where `ps` may not be) and from `ps` elsewhere,
+before any is signalled (a killed parent hands its children to init, out
 of reach), frozen, then killed. SIGTERM first when a grace is given, SIGKILL after it. A
 bound that passed answers 124, as timeout(1) does, with the reason on stderr and
 `timed_out` set, so a caller reports it like any failure and tells it apart from an
 exit 124. A descendant that left the tree on purpose (a daemon that forked twice) is
-not followed.
+not followed. A killed prompt (ssh's passphrase, openssl's) cannot put the terminal
+back, so the terminal settings read before the start are restored at the bound.
 
 On Linux the kernel also kills the child when this process dies of anything, SIGKILL
 included, without its group (PR_SET_PDEATHSIG; a child whose parent died before that
@@ -34,6 +36,11 @@ import subprocess
 import sys
 import tempfile
 
+try:
+    import termios
+except ImportError:  # not a POSIX terminal: nothing to restore
+    termios = None
+
 TIMED_OUT = 124
 
 # How long to wait for the killed child itself to be reaped: SIGKILL is not ignorable,
@@ -56,19 +63,37 @@ def _tie_to(parent: int) -> None:
             os._exit(TIMED_OUT)
 
 
+def _parents() -> dict[int, int] | None:
+    """pid -> parent pid for every process, or None when the table cannot be read."""
+    if os.path.isdir("/proc/self"):
+        table: dict[int, int] = {}
+        for name in os.listdir("/proc"):
+            if name.isdigit():
+                try:
+                    with open(f"/proc/{name}/stat", encoding="utf-8", errors="replace") as fh:
+                        # The command name is in parentheses and may hold spaces: split after it.
+                        table[int(name)] = int(fh.read().rsplit(")", 1)[1].split()[1])
+                except (OSError, ValueError, IndexError):
+                    continue  # it ended while being read
+        return table
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], capture_output=True, text=True,
+                             timeout=PS_TIMEOUT_S, stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    pairs = (line.split() for line in out.splitlines())
+    return {int(p[0]): int(p[1]) for p in pairs if len(p) == 2 and p[0].isdigit() and p[1].isdigit()}
+
+
 def _tree(root: int) -> list[int]:
     """`root` and every process descended from it, from one read of the process table;
-    just `root` when `ps` cannot be read."""
-    try:
-        table = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], capture_output=True, text=True,
-                               timeout=PS_TIMEOUT_S, stdin=subprocess.DEVNULL).stdout
-    except (OSError, subprocess.TimeoutExpired):
+    just `root` when the table cannot be read."""
+    table = _parents()
+    if table is None:
         return [root]
     children: dict[int, list[int]] = {}
-    for line in table.splitlines():
-        fields = line.split()
-        if len(fields) == 2 and fields[0].isdigit() and fields[1].isdigit():
-            children.setdefault(int(fields[1]), []).append(int(fields[0]))
+    for pid, ppid in table.items():
+        children.setdefault(ppid, []).append(pid)
     found, todo = [], [root]
     while todo:
         pid = todo.pop()
@@ -76,6 +101,31 @@ def _tree(root: int) -> list[int]:
             found.append(pid)
             todo.extend(children.get(pid, []))
     return found
+
+
+@contextlib.contextmanager
+def _terminal_kept():
+    """Yields `restore()`, which puts the controlling terminal's settings back as they
+    were on entry; a no-op without a terminal."""
+    saved = None
+    if termios is not None:
+        with contextlib.suppress(OSError):
+            fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+            try:
+                saved = (fd, termios.tcgetattr(fd))
+            except termios.error:
+                os.close(fd)
+
+    def restore() -> None:
+        if saved is not None:
+            with contextlib.suppress(termios.error, OSError):
+                termios.tcsetattr(saved[0], termios.TCSANOW, saved[1])
+
+    try:
+        yield restore
+    finally:
+        if saved is not None:
+            os.close(saved[0])
 
 
 def _signal_tree(child: subprocess.Popen, sig: int) -> None:
@@ -95,8 +145,9 @@ def _signal_tree(child: subprocess.Popen, sig: int) -> None:
                 os.kill(pid, signal.SIGCONT)
 
 
-def _wait(child: subprocess.Popen, timeout: float, grace: float | None) -> bool:
-    """Wait for the child up to the bound; past it, end its tree. True when it timed out."""
+def _wait(child: subprocess.Popen, timeout: float, grace: float | None, restore) -> bool:
+    """Wait for the child up to the bound; past it, end its tree and put the terminal
+    back. True when it timed out."""
     try:
         child.wait(timeout=timeout)
         return False
@@ -108,6 +159,7 @@ def _wait(child: subprocess.Popen, timeout: float, grace: float | None) -> bool:
         _signal_tree(child, signal.SIGKILL)
         with contextlib.suppress(subprocess.TimeoutExpired):
             child.wait(timeout=REAP_S)
+        restore()
         return True
 
 
@@ -128,15 +180,17 @@ def run(argv: list[str], timeout: float, cwd=None, env=None, input: bytes | str 
         if input is not None:
             in_file.write(input.encode() if isinstance(input, str) else input)
             in_file.seek(0)
-        try:
-            child = _spawn(argv, cwd=cwd, env=env, stdin=in_file if input is not None else subprocess.DEVNULL,
-                           stdout=out_file, stderr=err_file)
-        except OSError as error:
-            message = f"{argv[0]} could not start: {error}"
-            failed = subprocess.CompletedProcess(argv, 127, "" if text else b"", message if text else message.encode())
-            failed.timed_out = False
-            return failed
-        timed_out = _wait(child, timeout, grace)
+        with _terminal_kept() as restore:
+            try:
+                child = _spawn(argv, cwd=cwd, env=env, stdin=in_file if input is not None else subprocess.DEVNULL,
+                               stdout=out_file, stderr=err_file)
+            except OSError as error:
+                message = f"{argv[0]} could not start: {error}"
+                failed = subprocess.CompletedProcess(argv, 127, "" if text else b"",
+                                                     message if text else message.encode())
+                failed.timed_out = False
+                return failed
+            timed_out = _wait(child, timeout, grace, restore)
         out_file.seek(0)
         err_file.seek(0)
         out, err = out_file.read(), err_file.read()
@@ -152,12 +206,13 @@ def run(argv: list[str], timeout: float, cwd=None, env=None, input: bytes | str 
 def run_attached(argv: list[str], timeout: float, env=None, grace: float | None = None) -> int:
     """`argv` with this process's stdin, stdout and stderr, ended with its tree at
     `timeout` seconds; its exit status, or 124 with the reason on stderr."""
-    try:
-        child = _spawn(argv, env=env)
-    except OSError as error:
-        print(f"{argv[0]} could not start: {error}", file=sys.stderr)
-        return 127
-    if _wait(child, timeout, grace):
-        print(_note(argv, timeout).strip("\n"), file=sys.stderr, flush=True)
-        return TIMED_OUT
-    return child.returncode
+    with _terminal_kept() as restore:
+        try:
+            child = _spawn(argv, env=env)
+        except OSError as error:
+            print(f"{argv[0]} could not start: {error}", file=sys.stderr)
+            return 127
+        if _wait(child, timeout, grace, restore):
+            print(_note(argv, timeout).strip("\n"), file=sys.stderr, flush=True)
+            return TIMED_OUT
+        return child.returncode
