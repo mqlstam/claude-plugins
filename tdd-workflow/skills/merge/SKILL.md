@@ -50,9 +50,7 @@ PR: the queue proves the merge result before main moves.
    keep commit hooks enabled.
    Right after the merge commit, run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py integrate`. Exit 0: the
    merge is exactly git's clean merge of the reviewed work and main, and the verdict
-   covers it without another review. Exit 1 names the paths a conflict resolution or
-   a hook changed: give them and the contracts they touch a targeted correctness
-   review, and once it is READY run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py record`.
+   covers it without another review. Exit 1 names the paths a conflict resolution, a hand edit or a hook changed: start an integration review of exactly this merge, `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-start --integration` (it needs the checkout to equal the merge commit), give its output and the contracts those paths touch to a correctness review as VERIFY step 2a does, and once the reviewer has ended it READY run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py record`.
    Substantive feature changes re-arm VERIFY fully.
    Read this checkout's `package.json` after merging, then let the pre-queue check
    decide (`${CLAUDE_PLUGIN_ROOT}/skills/ship/pre-queue-check.md` section 3, with the

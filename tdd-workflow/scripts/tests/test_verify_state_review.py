@@ -14,6 +14,8 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "verify-state.py"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from reviewing import reviewed_record  # noqa: E402
 
 
 def git(cwd, *args):
@@ -78,7 +80,7 @@ class ReviewCoversTest(Repo):
 
     def setUp(self):
         super().setUp()
-        self.assertEqual(self.run_script("record").returncode, 0)
+        self.assertEqual(reviewed_record(self.run_script).returncode, 0)
         self.head = self.commit()
 
     def marker(self):
@@ -119,7 +121,7 @@ class ReviewCoversTest(Repo):
         # A fix was reviewed again: the PR still carries the first VERIFY's marker.
         marker = self.marker()
         (self.root / "app.py").write_text("print('fixed')\n")
-        self.assertEqual(self.run_script("record").returncode, 0)
+        self.assertEqual(reviewed_record(self.run_script).returncode, 0)
         head = self.commit("fix: the review finding")
         self.answer(head, f"## Validation\n{marker}\n")
         self.refused("review-covers", "42", says=("names an earlier VERIFY", "open it for review again"))

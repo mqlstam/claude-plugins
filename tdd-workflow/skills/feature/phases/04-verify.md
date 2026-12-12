@@ -85,6 +85,13 @@ carries on, and the summary names each flow NOT RUN with that reason.
 
 **a. Correctness review.**
 
+- **First start the review:** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-start --full`.
+  It fixes the contents under review as a git tree (untracked files included) and
+  prints its id, the tree, the base and the `review-end` command with the script's
+  absolute path. Put that whole output in the brief. The reviewer reads the tree and
+  ends the review itself; the VERIFY verdict is made only from its receipt (on
+  endoxia-worker-1, 2026-11-12..12-12, 185 of 238 verdicts recorded after a refusal
+  had no reviewer run in between).
 - **The review runs on a model family other than the one that built the change.** A
   model reviewing its own family's output over-credits it (arxiv 2504.03846). Inside
   T3 Code (the `t3-code` MCP tools are available), call `orchestrator_capabilities`
@@ -111,10 +118,13 @@ carries on, and the summary names each flow NOT RUN with that reason.
   `clientRequestId` unique to this round and a title such as
   `VERIFY review <slice> r1`. The task text is the body of
   `${CLAUDE_PLUGIN_ROOT}/agents/correctness-reviewer.md` without its frontmatter,
-  followed by the review context. Keep the returned `taskId`.
+  followed by the review request, the review context, and its identity for
+  `review-end`: `attested:<codex|claude>:<the clientRequestId>`. Keep the returned
+  `taskId`.
 - **Otherwise**, or when the delegated task fails to start: the `correctness-reviewer`
-  agent with `model: "opus"` and the review context, and say in the summary that the
-  review ran on the builder's own family.
+  agent with `model: "opus"`, the review request and the review context (it ends the
+  review as `native`), and say in the summary that the review ran on
+  the builder's own family.
 
 **b. Runtime verification**, when in scope: the `runtime-verifier` agent with
 `model: "opus"`. Give it the slice, the base, the stack URL, the profile, the
@@ -153,7 +163,10 @@ there is yours to weigh and buys no round.
 - **Real:** fix it. It gets a regression test, at the boundary that owns the
   behaviour, only where the defect can come back and nothing else would catch it.
 - **Not real:** reject it with a one-line reason (the scenario cannot occur because
-  ...). Keep the reason for the summary and for the next round.
+  ...). Keep the reason for the summary and for the next round. When the review
+  ended NEEDS_FIX and you change nothing, `review-start --delta` starts a re-reading
+  of the same paths: give the reviewer your reason for each rejected finding, and its
+  verdict decides.
 - **Style, naming, structure or speculation:** do not act on it. Hold or block only
   for a failing run at this head or a fault a user would hit.
 
@@ -162,15 +175,18 @@ there is yours to weigh and buys no round.
 The review is sized to the change (owner, 2026-11-25): one full round by the other
 model family on a production-code change.
 
-- **After each fix:** one targeted check of the changed hunks: a new `delegate_task`
-  call (new `clientRequestId`) or a new agent, carrying the original brief, the slice,
-  the base, the previous findings, your response to each, and the diff since the
-  previous round.
+- **After each fix:** one targeted check of the changed paths.
+  `verify-state.py review-start --delta` extends the newest ended review of this
+  checkout (READY or NEEDS_FIX), and prints its paths and the diff base. Pass that
+  output to a new `delegate_task` call (new `clientRequestId`) or a new agent, with the
+  original brief, the slice, the previous findings and your response to each.
 - **A second full round** only when round 1 found a real defect in production code.
   Never a third.
-- **After a docs, test, comment or wording change:** no review round. What counts is
-  what the change can reach, not its length: one line in authorization, persistence
-  order, concurrency or workflow history is production code.
+- **After a docs, test, comment or wording change:** no full round, but the same
+  delta read of those lines. No path shows that a change reaches nothing a user gets:
+  in Endoxia, `.md` files are prompts and rules. What counts is what the change can
+  reach, not its length: one line in authorization, persistence order, concurrency or
+  workflow history is production code, and so is one line of a prompt.
 - **Across a merge of main the verdict carries** when the reviewed diff is unchanged:
   `git diff $(git merge-base HEAD origin/main) HEAD | git patch-id --stable` gives the
   same id before and after.
@@ -204,16 +220,18 @@ it; the project's session-end and idle hooks soft-stop it once no live session n
 it, which a stop from inside one session cannot know.
 
 - **READY** -> run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py record`
-  first. `record` writes `.claude/.verify-state.json` with the verdict bound to the exact contents
-  reviewed: every tracked and untracked, non-ignored file, by mode and blob id.
+  first. `record` writes `.claude/.verify-state.json` from the reviewer's READY
+  receipt whose tree is exactly the current contents (every tracked and untracked,
+  non-ignored file, by mode and blob id); without one it refuses and names
+  `review-start`. It never stands in for a review.
   `/ship`, `/quickship` and `/merge` run `verify-state.py check` before merging main
   and committing; committing the reviewed work keeps the verdict, and any other
-  change to the contents makes the check name the changed paths for review. After
-  merging main in they run `verify-state.py integrate`, which accepts the merge only
-  when it is exactly git's clean merge and names anything else for review. A merge of main that applies
-  cleanly does not re-arm VERIFY. A conflict resolved by hand that changes behaviour
-  gets a targeted correctness review of the resolved paths and the contracts they
-  touch before this verdict counts again.
+  change to the contents makes the check name the changed paths for a delta review.
+  After merging main in they run `verify-state.py integrate`, which accepts the merge
+  only when it is exactly git's clean merge. A merge of main that applies cleanly does
+  not re-arm VERIFY. A conflict resolution, a hand edit or a hook's change gets an
+  integration review (`review-start --integration`) of the paths it names before this
+  verdict counts again.
 
   **Then open the PR for review, in this chat, without asking:**
   `${CLAUDE_PLUGIN_ROOT}/skills/ship/open-for-review.md`. It commits,

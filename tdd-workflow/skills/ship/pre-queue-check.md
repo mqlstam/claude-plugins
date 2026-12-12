@@ -50,8 +50,8 @@ Read `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode` once for the la
   - a clean merge (`verify-state.py integrate` exits `0`), or
   - conflict-only: its only change beyond git's merge is a resolution that keeps both
     sides (an index line, a generated file, adjacent edits). It still gets the
-    targeted correctness review `integrate` asks for when the resolution changes
-    behaviour.
+    integration review `integrate` asks for (`verify-state.py review-start
+    --integration`).
 
   The queue's required check builds the PR on current main and proves that merge
   result before main moves. A red queue entry is fixed on the branch and queued

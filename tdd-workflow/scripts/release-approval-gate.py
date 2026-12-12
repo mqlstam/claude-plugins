@@ -3179,11 +3179,66 @@ def decide_skill(payload: dict, resolver: SkillResolver, read=build_ledger, slee
             + (f" {review_note}" if review_note else ""))
 
 
+REVIEWER_AGENT = "correctness-reviewer"
+
+
+def review_end_problem(cmd: str, payload: dict) -> str | None:
+    """`verify-state.py review-end` writes the reviewer's receipt that a VERIFY verdict is
+    made from (plugin 1.22.0). A subagent may end a review only as the correctness-reviewer
+    (the payload's `agent_type`, measured 2026-12-12 as
+    `claude-tdd-workflow:correctness-reviewer`); a main session only in the attested form a delegated reviewer
+    (Codex or Claude through T3) uses, which no hook can check and the verdict labels.
+    The mistake this stops is an author ending its own review: until 1.22.0 an author's
+    `record` was the verdict, and 185 of 238 records after a refusal on endoxia-worker-1
+    (2026-11-12..12-12) had no reviewer run in between."""
+    if not re.search(r"verify-state\.py['\"]?\s+['\"]?review-end\b", cmd):
+        return None
+    try:
+        # A call, not a mention: some word names the script and the next is the
+        # subcommand (`rg 'verify-state.py review-end' scripts` only mentions it).
+        # Comments and heredoc bodies are blanked as bash reads them: a `#` starts a
+        # comment only at the start of a word, which shlex's comment mode ignores.
+        said = shlex.split(mask_inert(cmd, keep=lambda _c, region: region.kind in ("single", "double")))
+        if not any(w.endswith("verify-state.py") and nxt == "review-end" for w, nxt in zip(said, said[1:])):
+            return None
+    except ValueError:
+        pass
+    if re.search(r"[;&|`$()<>\n\\]", cmd):
+        return ("Refused before running: `verify-state.py review-end` runs as one plain command, "
+                "with literal words and no redirection. Nothing was used.")
+    try:
+        words = shlex.split(cmd)
+    except ValueError:
+        return "Refused before running: `verify-state.py review-end` could not be read. Nothing was used."
+    if "--reviewer" not in words or words.index("--reviewer") + 1 >= len(words):
+        return None  # the script itself refuses it and names --reviewer
+    reviewer = words[words.index("--reviewer") + 1]
+    agent_id = str(payload.get("agent_id") or "")
+    if agent_id:
+        agent_type = str(payload.get("agent_type") or "")
+        if agent_type.split(":")[-1] != REVIEWER_AGENT:
+            return (f"Refused: only the {REVIEWER_AGENT} agent ends a VERIFY review; this is "
+                    f"`{agent_type or 'an unnamed agent'}`. Nothing was used.")
+        if reviewer != "native":
+            return (f"Refused: a {REVIEWER_AGENT} subagent ends its review as `--reviewer native`. "
+                    f"Nothing was used.")
+        return None
+    if not reviewer.startswith("attested:"):
+        return ("Refused: the main conversation does not end a VERIFY review. The reviewer ends it: a "
+                f"{REVIEWER_AGENT} subagent as `native`, a delegated reviewer as "
+                "`attested:codex|claude:<clientRequestId>`. The author starts the review "
+                "(`review-start`) and runs `record` after it ended. Nothing was used.")
+    return None
+
+
 def decide_bash(payload: dict, resolver: SkillResolver, read=build_ledger,
                 sleep=time.sleep, branch_of=None,
                 scope: RepoScope | None = None, history_scope: RepoScope | None = None,
                 world: World | None = None) -> str | None:
     cmd = str((payload.get("tool_input") or {}).get("command") or "")
+    review_end = review_end_problem(cmd, payload)
+    if review_end:
+        return review_end
     piped: set[str] = set()
     details: dict = {}
     scope = scope or release_scope(payload.get("cwd") or os.getcwd())

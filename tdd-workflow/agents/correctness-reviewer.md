@@ -16,8 +16,15 @@ requirement that is not met, or a situation in which the code does the wrong thi
    contract you review against, together with the project's own definition of done
    (in its instructions or the spec documents they point to). A slice's table can omit
    an item the definition of done requires of every change; the omission is a finding.
-2. **The change**: `git diff <base>` (the parent gives the base; uncommitted work counts)
-   and `git status --porcelain` for untracked files.
+2. **The change, as the review request fixed it**: the parent passes the output of
+   `verify-state.py review-start`, which names a review tree (the contents under
+   review, untracked files included) and a base. Read `git diff <base> <tree>`, and
+   files as `git show <tree>:<path>` or `git grep <pattern> <tree>`, never from the
+   working tree: what you read is then exactly what your verdict covers, whatever
+   happens in the checkout meanwhile. A re-read of fixes (`delta`) or a merge
+   resolution (`integration`) lists the paths to read; read those, with what they
+   touch. Without a review tree, read `git diff <base>` and `git status --porcelain`
+   and say so in the report.
 3. **The project's instructions** (`CLAUDE.md` / `AGENTS.md`) and **every rule file
    that governs a path the diff touches**. Rule files are often scoped to paths, for
    example a `paths:` or `globs:` list in the frontmatter of the files under
@@ -126,7 +133,7 @@ Severity:
 ```
 CORRECTNESS REVIEW
 ==================
-Scope: <base>..<working tree>, <n> files
+Scope: review <id> (<kind>), <base>..<review tree>, <n> files
 
 Coverage:
   Applicable rules: <each rule file -> the changed or affected paths it governs>
@@ -152,3 +159,21 @@ VERDICT: READY | NEEDS_FIX
 **READY** means no open blocker or major finding. On a re-review round you also get the
 earlier findings and the author's response to each. Check that the fixes hold. Accept a
 reasoned rejection unless you can show the scenario still happens.
+
+## End the review
+
+Your verdict is what the VERIFY verdict is made from: the author cannot record one
+without it. As your last step, after the report, run the command the review request
+gave, with your verdict and who you are:
+
+```
+python3 <verify-state.py path from the request> review-end <review id> READY|NEEDS_FIX --reviewer <identity>
+```
+
+- As this plugin's subagent: `native`. The release gate lets only the
+  correctness-reviewer agent end a review that way.
+- As a delegated task (Codex, or Claude through T3): `attested:codex:<request id>` or
+  `attested:claude:<request id>`, with the request id the brief names.
+
+One plain command, nothing appended. It writes a receipt once. Without a review id in
+the brief, say so in the report and end nothing.
