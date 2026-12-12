@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""SessionStart / SubagentStart hook: hand every conversation the Bash command shapes.
+"""SessionStart / SubagentStart hook: hand every conversation what the harness does
+not tell it about Bash and waits on this machine (context/bash-and-waits.md).
 
-The lesson already lived in the main session's memory, and the refusals kept
-coming: 70% of the 4,956 worktree-isolation refusals measured 2026-09-01..10-12
-came from subagents and workflow agents, which start with a fresh context and
-never see that memory. SubagentStart is the one place that reaches each of them
-before its first command; SessionStart gives the main conversation the same
-text, so there is one source (context/bash-command-shape.md) and no second copy
-in a CLAUDE.md.
+SubagentStart is the one place that reaches a subagent before its first command;
+SessionStart gives the main conversation the same text, so there is one source.
+The Bash shapes this text once listed (4,956 worktree-isolation refusals measured
+2026-09-01..10-12) are no longer refused: from 2026-12-05 to 12-12, 2,859 of 2,906
+`cd … &&` and 535 of 545 inline-interpreter calls in worktrees ran, and none of the
+rest failed on the harness (owner's review, 2026-12-12). What stays is what no
+harness says: a pipeline's exit status, zsh's word rules, and who owns a wait.
 
 Context only: these events cannot block. A missing or unreadable file prints
 nothing, so a broken plugin checkout never stops a session from starting.
@@ -21,7 +22,7 @@ import sys
 PLUGIN_ROOT = os.environ.get("CLAUDE_PLUGIN_ROOT") or os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))
 )
-CONTEXT_FILE = os.path.join(PLUGIN_ROOT, "context", "bash-command-shape.md")
+CONTEXT_FILE = os.path.join(PLUGIN_ROOT, "context", "bash-and-waits.md")
 
 # Claude Code moves a longer `additionalContext` to a file and hands Claude only a
 # 2,000-character preview of it (code.claude.com/docs/en/hooks, "Add context for
