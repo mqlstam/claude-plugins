@@ -103,7 +103,7 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
      the verdict. It is a new head, though, so an approval given
      as a GitHub review no longer covers it: tell the owner the PR was brought up
      to date with main and needs their approval again (on GitHub, or `/ship`), and
-     STOP. A typed approval covers it: go on.
+     STOP. A typed approval, or the standing approval naming `ship`, covers it: go on.
    - `4` `BLOCKED` → a required check or review is missing: `gh pr checks <PR>`,
      report it, STOP. `--admin` only when the user explicitly asks to force:
      `gh pr merge <PR> --squash --admin --match-head-commit <SHA>`. Never silently.
@@ -144,11 +144,9 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
    **Never create or push a `deploy-*` tag:** the staging release writes it
    itself once staging verified the release, so a pushed one starts nothing and
    falsely marks `<M>` as verified. `/deploy` gets main onto staging sooner (a
-   dispatch) and keeps its own watch. In T3 Code, settle
-   the thread (`t3_thread_organize`, `settle`; it takes effect when the turn ends)
-   once the PR is merged. A merge that failed is not a landing: the message STARTS
-   with what failed, and the thread is pinned and marked unread instead
-   (`t3_thread_organize` with `pin`, then with `mark_unread`).
+   dispatch) and keeps its own watch. The thread is never settled or archived
+   here: only the owner settles a thread (owner, 2026-12-05). A merge that failed is
+   not a landing: the message STARTS with what failed.
 
 ## Land through the merge queue
 
@@ -272,8 +270,10 @@ covers it without another review. Exit 1 names the paths a conflict resolution o
 a hook changed: give them and the contracts they touch a targeted correctness
 review, and once it is READY run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py record`.
 A new verdict means a new marker: run the runtime criteria the resolved paths touch
-again (or name each flow NOT RUN with its reason), open for review again, and STOP
-for the owner; `review-covers` refuses the old marker.
+again (or name each flow NOT RUN with its reason) and open for review again;
+`review-covers` refuses the old marker. Under the approval in force (the standing
+approval naming `ship`, or a typed one) land it in this turn; only an approval
+given as a GitHub review of the old head STOPS for the owner here.
 Substantive new feature work re-arms VERIFY fully.
 
 **Local validation.** The pre-queue check decides it
@@ -318,26 +318,11 @@ merge result before main moves.
 
 ## After it lands
 
-1. **Stop what this worktree started, in this order: dev server, Chrome, containers.**
-   Stop BEFORE deleting build output: `rm -rf packages/web/.next` under a live
-   `next dev` corrupts the server's state. Each entry point is pidfile-scoped and
-   idempotent, so calling it when nothing runs is a no-op.
+Stop nothing and delete nothing in the worktree: another session may share it and
+be using its stack, and the project's session-end and idle hooks stop what no live
+session needs, which a stop from inside one session cannot know.
 
-   ```bash
-   bash scripts/wt.sh ./scripts/worktree-dev-detached.sh --stop 2>/dev/null || true
-   bash scripts/wt.sh ./scripts/worktree-chrome.sh --stop 2>/dev/null || true
-   bash scripts/wt.sh docker compose stop 2>/dev/null || true
-   ```
-
-2. **Delete only `packages/web/.next`** (a stale one has skewed a bundle budget and
-   filled the disk). Never `packages/*/dist`: `pnpm env:drift` and the checks read
-   `packages/shared/dist`, and a worktree stripped of it cannot run its next gate.
-
-   ```bash
-   rm -rf packages/web/.next
-   ```
-
-3. **Do not remove the worktree, and do not tell the user to remove it from another
+**Do not remove the worktree, and do not tell the user to remove it from another
    terminal.** Leaving is one step for the user: exit this session (Ctrl-C) and
    choose "Remove worktree"; the plugin's SessionEnd hook then retires what the
    worktree left outside its checkout (stack, volumes, images, dev server, Chrome)
@@ -346,9 +331,9 @@ merge result before main moves.
    Say this in one line.
 
    **In a T3 Code thread** (the session runs in `~/.t3/worktrees/...`, or
-   `CLAUDE_CODE_ENTRYPOINT` is `sdk-*`) there is no exit prompt: step 7 settles
-   the thread of a merged PR. Where the repo reads T3's state (Endoxia,
-   slice 752) the session-start sweep then stops its stack and removes its
+   `CLAUDE_CODE_ENTRYPOINT` is `sdk-*`) there is no exit prompt: T3 settles a
+   thread itself once its linked PR merged. Where the repo reads T3's state
+   (Endoxia, slice 752) the session-start sweep then stops its stack and removes its
    checkout when it is clean and its work is on main. Say that instead.
 
 **Landing does not deploy, and this skill starts no deploy.** The builder ends at
