@@ -13,7 +13,7 @@ argument-hint: <target> [--layers]
 
 ## Setup
 
-**Workspace:** Stay on the current branch — never `git checkout`, `git switch`, `git checkout -b`, `git stash`, or create branches. The user picks the workspace at session start; the skill must respect that choice.
+**Workspace:** Work in the workspace the user picked at session start. In a shared primary checkout never move HEAD or discard files; never remove a worktree with `--force`.
 
 1. Create tasks for tracking — one per phase.
 2. **Read the real docs** for the libraries the refactor target uses:

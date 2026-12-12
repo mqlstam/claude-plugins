@@ -17,25 +17,23 @@ Where they apply. A guarded repository is one named in release-approval-gate.jso
 machine are left alone: their sessions keep their own habits.
 
   * Git rules are judged on the checkout the command acts on: the session's
-    directory, moved by `cd <literal>` and `git -C <literal>`.
-      - The shared-tree rules (stash, checkout, switch, reset --hard, clean -f)
-        refuse in a SHARED checkout of a guarded repository: its primary checkout,
-        or a worktree the harness made for a session (`.t3/worktrees/`,
-        `.claude/worktrees/`), which the session's subagents share. A checkout an
-        agent made for itself anywhere else (`git worktree add --detach
-        ~/scratch/<task>/wt <rev>`, the way the rules name) is its own and passes.
-        One exception, LANE_MAY_NAME_ITS_BRANCH below: a session names a new branch
-        in its own worktree.
-      - Branch deletion (`branch -d/-D/-f`) refuses where the branch refs are
-        shared: any checkout whose repository is the primary one (a scratch
-        worktree of it included); a separate scratch clone has its own refs.
-      - `worktree remove` refuses for a harness worktree, a primary checkout, or a
-        path it cannot read; an agent's own worktree elsewhere passes.
-      - Force push and every hook bypass (`--no-verify`, `commit -n`, `-c
-        core.hooksPath=`, setting core.hooksPath, `commit-tree`) refuse in every
-        checkout of a guarded repository, scratch included: the remote is shared,
-        and the hook rule has no scratch exception (memory, fourth and fifth time).
-        When the checkout cannot be read, the session's own repository decides.
+    directory, moved by `cd <literal>` and `git -C <literal>`. The owner decided on
+    2026-12-12 that git's own refusals protect the other lanes (it refuses a branch
+    another worktree holds, a switch that would overwrite uncommitted changes, the
+    removal of a worktree that holds uncommitted work), so only what git does not
+    guard is refused:
+      - In the PRIMARY checkout of a guarded repository, the one every thread
+        without a worktree of its own and every release share: a command that
+        moves its HEAD or discards its files or uncommitted work (checkout,
+        switch, reset to a revision or --hard, stash, clean -f, restore of the
+        working tree).
+      - Anywhere in a guarded repository: removing a worktree past git's refusal
+        (`git worktree remove --force`, or `rm -r` of a worktree's directory).
+      - Every hook bypass (`--no-verify`, `commit -n`, `-c core.hooksPath=`,
+        setting core.hooksPath, `commit-tree`), in every checkout, scratch
+        included: the hook rule has no scratch exception (memory, fourth and fifth
+        time). When the checkout cannot be read, the session's own repository
+        decides.
   * Every other rule applies when the session itself runs in a guarded repository.
 """
 from __future__ import annotations
@@ -55,10 +53,6 @@ HOME = os.path.expanduser("~")
 # are the system's temporary and cache roots.
 SCRATCH_ROOTS = tuple(os.path.join(p, "") for p in (
     os.path.join(HOME, "scratch"), os.path.join(HOME, ".cache"), "/tmp", "/private/tmp", "/var/folders"))
-# Worktrees a harness makes for one session or thread (T3 Code, Claude Code): the
-# session and every subagent it starts work in them.
-HARNESS_WORKTREES = ("/.t3/worktrees/", "/.claude/worktrees/")
-
 _CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "release-approval-gate.json")
 
 
@@ -80,20 +74,14 @@ class Checkout(NamedTuple):
     guarded: bool
 
     @property
-    def shared_tree(self) -> bool:
-        return _is_harness(self.root) or (self.root == self.primary and not _is_scratch(self.root))
-
-    @property
-    def shared_refs(self) -> bool:
-        return not _is_scratch(self.primary)
+    def is_primary(self) -> bool:
+        """The repository's primary checkout (a separate clone under a scratch root is
+        its own primary, but no one else's)."""
+        return self.root == self.primary and not _is_scratch(self.root)
 
 
 def _is_scratch(path: str) -> bool:
     return os.path.join(path, "").startswith(SCRATCH_ROOTS)
-
-
-def _is_harness(path: str) -> bool:
-    return any(h in os.path.join(path, "") for h in HARNESS_WORKTREES)
 
 
 class Resolver:
@@ -161,13 +149,6 @@ class Cmd(NamedTuple):
     cwd: str | None  # the directory it runs in; None when computed at runtime
     remote: bool  # inside a text an `ssh` runs on another host
     pipe_to: list[list[str]]  # the words of each later command in its pipeline
-    # Its arguments or its repository are not all in the text: an `xargs` appends words,
-    # a `GIT_DIR=`/`GIT_WORK_TREE=` assignment names another checkout.
-    opaque: bool = False
-    # Every directory a `cd`/`pushd` earlier in the same text went to (None: computed).
-    # A `cd` inside a subshell is read as the parent's, so a rule that trusts `cwd`
-    # checks all of them.
-    cds: tuple[str | None, ...] = ()
 
 
 _UNKNOWN = "\0unknown"
@@ -257,35 +238,30 @@ def _to_stdout_file(redirects: list[tuple[str, str]]) -> bool:
     return False
 
 
-_OPAQUE_ASSIGNMENT = re.compile(r"^GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE)=")
-
-
-def _strip(words: list[str]) -> tuple[list[str], bool, bool]:
-    """The words from the program a simple command runs, whether an `env -C` /
-    `env --chdir` moved it somewhere this reading does not follow, and whether it is
-    opaque (Cmd.opaque)."""
-    moved = opaque = False
+def _strip(words: list[str]) -> tuple[list[str], str | None]:
+    """The words from the program a simple command runs, and the directory an
+    `env -C` / `env --chdir` moves it to (None when it does not move it)."""
+    moved = None
     i = 0
     while i < len(words):
         w = words[i]
         name = os.path.basename(w)
         if _ASSIGNMENT.match(w) or w in _CONTROL:
-            opaque = opaque or bool(_OPAQUE_ASSIGNMENT.match(w))
             i += 1
         elif name in _WRAPPERS:
             takes = _WRAPPERS[name]
-            opaque = opaque or name == "xargs"
             i += 1
             while i < len(words) and (words[i].startswith("-") or (name == "env" and _ASSIGNMENT.match(words[i]))):
-                opaque = opaque or bool(_OPAQUE_ASSIGNMENT.match(words[i]))
-                if name == "env" and words[i] in ("-C", "--chdir") or words[i].startswith("--chdir="):
-                    moved = True
+                if name == "env" and words[i] in ("-C", "--chdir") and i + 1 < len(words):
+                    moved = words[i + 1]
+                elif name == "env" and words[i].startswith(("--chdir=", "-C")) and len(words[i]) > 2:
+                    moved = words[i].split("=", 1)[1] if words[i].startswith("--") else words[i][2:]
                 i += 2 if words[i] in takes else 1
             if name == "timeout" and i < len(words):
                 i += 1  # the duration
         else:
             break
-    return words[i:], moved, opaque
+    return words[i:], moved
 
 
 def _resolve(base: str | None, path: str) -> str | None:
@@ -402,20 +378,24 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
     code = mask_inert(text, keep=lambda _c, r: r.kind in ("single", "double"))
     heredocs = [r for r in inert_regions(text) if r.kind == "heredoc"]
     segs = simple_commands(masked)
-    parsed: list[tuple[list[str], list[tuple[str, str]], bool, int, int, str]] = []
+    parsed: list[tuple[list[str], list[tuple[str, str]], str | None, int, int, str]] = []
     for start, end, sep in segs:
         words, redirects = _words(code[start:end])
-        words, moved, opaque = _strip(words)
-        parsed.append((words, redirects, (moved, opaque), start, end, sep))
+        words, moved = _strip(words)
+        parsed.append((words, redirects, moved, start, end, sep))
     out: list[Cmd] = []
-    here = cwd
-    cds: list[str | None] = []
-    for k, (words, redirects, (moved, opaque), start, end, sep) in enumerate(parsed):
+    here, before = cwd, cwd
+    stack: list[tuple[str | None, str | None]] = []
+    for k, (words, redirects, moved, start, end, sep) in enumerate(parsed):
+        if k and parsed[k - 1][5] == "(":
+            stack.append((here, before))
         # A substitution runs first, in the directory its command runs in.
         for m in _PLACEHOLDER.finditer(text, start, end):
             if int(m.group(1)) == tag:
                 out += commands(substituted[int(m.group(2))], None if here == _UNKNOWN else here, remote, depth + 1)
         if not words:
+            if sep == ")" and stack:
+                here, before = stack.pop()
             continue
         pipe_to: list[list[str]] = []
         j = k
@@ -425,12 +405,19 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
                 pipe_to.append(parsed[j][0])
         prog = os.path.basename(words[0])
         if prog in ("cd", "pushd") and not remote:
-            target = next((w for w in words[1:] if not w.startswith("-")), "~")
-            here = _resolve(here, target) or _UNKNOWN
-            cds.append(None if here == _UNKNOWN else here)
+            if sep not in ("|", "|&", "&") and not (k and parsed[k - 1][5] in ("|", "|&")):
+                target = next((w for w in words[1:] if w == "-" or not w.startswith("-")), "~")
+                here, before = (before if target == "-" else _resolve(here, target) or _UNKNOWN), here
+            if sep == ")" and stack:
+                here, before = stack.pop()
             continue
-        run_dir = None if (moved or here == _UNKNOWN) else here
-        out.append(Cmd(words, redirects, run_dir, remote, pipe_to, opaque, tuple(cds)))
+        if here == _UNKNOWN:
+            run_dir = None
+        elif moved is not None:
+            run_dir = _resolve(here, moved) if moved else here
+        else:
+            run_dir = here
+        out.append(Cmd(words, redirects, run_dir, remote, pipe_to))
         # Texts this command hands to a shell.
         inner: list[tuple[str, bool]] = []
         if prog in _SHELLS:
@@ -460,6 +447,8 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
                 inner.append((shlex.join(words[k2 + 2:]), remote))
         for body, is_remote in inner:
             out += commands(body, None if is_remote else run_dir, is_remote, depth + 1)
+        if sep == ")" and stack:
+            here, before = stack.pop()
     return out
 
 
@@ -478,17 +467,18 @@ def _git(cmd: Cmd) -> tuple[str | None, list[str], list[str], str | None]:
     while i < len(args) and args[i].startswith("-"):
         a = args[i]
         if a == "-C" and i + 1 < len(args):
-            here = _resolve(here, args[i + 1])
+            here = _resolve(here, args[i + 1]) if args[i + 1] else here
             i += 2
         elif a == "-c" and i + 1 < len(args):
             cfg.append(args[i + 1])
             i += 2
         elif a in ("--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"):
-            here = None if a in ("--git-dir", "--work-tree") else here
+            if a == "--work-tree" and i + 1 < len(args):
+                here = _resolve(here, args[i + 1])
             i += 2
         else:
-            if a.startswith(("--git-dir=", "--work-tree=")):
-                here = None
+            if a.startswith("--work-tree="):
+                here = _resolve(here, a.split("=", 1)[1])
             i += 1
     if i >= len(args):
         return None, [], cfg, here
@@ -526,72 +516,10 @@ def _short_flags(args: list[str], takes: str = "", optional: str = "",
 _COMMIT_TAKES = frozenset({"--message", "--file", "--author", "--date", "--template", "--reuse-message",
                            "--reedit-message", "--fixup", "--squash", "--trailer", "--cleanup",
                            "--pathspec-from-file"})
-_BRANCH_TAKES = frozenset({"--sort", "--format", "--contains", "--no-contains", "--merged", "--no-merged",
-                           "--points-at", "--set-upstream-to"})
-_PUSH_TAKES = frozenset({"--push-option", "--repo", "--receive-pack", "--exec"})
 
 
 def _help(args: list[str]) -> bool:
     return "--help" in args or "-h" in args
-
-
-# The orchestrator's call (2026-12-12, reported to the owner; False restores 1.17.0):
-# a session may create a new branch in its OWN worktree, `git switch -c <new>
-# [<start>]` or `git checkout -b <new> [<start>]`, the way lanes have started their
-# work (the 2026-12-12 replay: ~300 such commands, nearly all in the session's own
-# harness worktree). CLAUDE.md forbids checkout and switch because in a shared tree
-# they discard another agent's uncommitted edits or move a branch under it. This
-# form does neither: the branch is new, and git refuses to switch when a local change
-# would be overwritten, carrying the others along. It stays refused in the primary
-# checkout (every session there would find itself on the new branch), in a worktree
-# other than the session's own, and with any option that discards or merges local
-# changes, resets an existing branch (`-C`, `-B`), detaches, or names paths.
-LANE_MAY_NAME_ITS_BRANCH = True
-_CREATE = {"switch": ("c", "--create"), "checkout": ("b", None)}
-
-
-def _names_new_branch(sub: str, args: list[str]) -> bool:
-    """Whether `git <sub> <args>` only creates a new branch, at HEAD or a start
-    point: the create option, at most one start point, nothing but quiet/track, and
-    no word computed when it runs (it could expand to an option)."""
-    letter, long = _CREATE[sub]
-    name, rest, i = None, [], 0
-    while i < len(args):
-        a = args[i]
-        if a in ("-q", "--quiet", "-t", "--track", "--no-track") or a.startswith("--track="):
-            i += 1
-        elif (a.startswith("-") and not a.startswith("--") and a[-1] == letter and set(a[1:-1]) <= {"q"}) \
-                or a == long:
-            if name is not None or i + 1 >= len(args):
-                return False
-            name, i = args[i + 1], i + 2
-        elif long and a.startswith(long + "="):
-            name, i = a.split("=", 1)[1], i + 1
-        elif a.startswith("-" + letter) and len(a) > 2:  # `-cnew`: the name attached
-            if name is not None:
-                return False
-            name, i = a[2:], i + 1
-        elif a.startswith("-"):
-            return False
-        else:
-            rest.append(a)
-            i += 1
-    return (bool(name) and not name.startswith("-") and len(rest) <= 1
-            and not any(re.search(r"[$`{}*?\[]", w) for w in args))  # expanded by the shell
-
-
-def _lane_names_its_branch(cmd: Cmd, sub: str, args: list[str], co: Checkout, session: Checkout | None,
-                           resolver: Resolver) -> bool:
-    """LANE_MAY_NAME_ITS_BRANCH, judged only where the text shows all of it: not
-    opaque, and every `cd` before it stayed in the session's own worktree."""
-    if not (LANE_MAY_NAME_ITS_BRANCH and co.root != co.primary and session is not None
-            and session.root == co.root and not cmd.opaque and _names_new_branch(sub, args)):
-        return False
-    for d in cmd.cds:
-        c = resolver.checkout(d) if d else None
-        if c is None or c.root != session.root:
-            return False
-    return True
 
 
 def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | None:
@@ -621,62 +549,96 @@ def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | No
             return (f"{bypass} skips the repository's git hooks, and the rule is never, not even on a local "
                     f"or scratch commit. Commit with porcelain `git commit` and let the hooks run; if one "
                     f"fails, fix what it names, or stop and say why it cannot run")
-        if sub == "push":
-            forced = ("--force" in args or "f" in _short_flags(args, takes="o", long_takes=_PUSH_TAKES)
-                      or any(a.startswith("+") for a in args))
-            if forced:
-                return ("`git push --force` (or `-f`, or a `+refspec`) overwrites the remote branch whatever "
-                        "it holds now. For your own branch push with `--force-with-lease=<branch>:<sha you "
-                        "expect there>`, or push under a new branch name")
 
     if co is None or not co.guarded:
         return None
-    where = co.root
-    if sub == "branch":
-        flags = _short_flags(args, takes="u", long_takes=_BRANCH_TAKES)
-        deletes = {"--delete", "--force"} & set(args) or {"d", "D", "f"} & flags
-        if deletes and co.shared_refs:
-            return (f"`git branch -d/-D/-f` deletes or moves a branch every checkout of this repository "
-                    f"shares ({co.primary}). Leave local branches alone; /ship deletes a merged PR's remote "
-                    f"branch")
+    if sub == "worktree" and args[:1] and args[0] in ("remove", "rm") and \
+            (_long(args[1:], "--force", 3) or "f" in _short_flags(args[1:])):
+        return _FORCED_REMOVAL.format(what=f"`git worktree {' '.join(args)}`")
+    if co.is_primary:
+        what = _moves_or_discards(sub, args, here)
+        if what:
+            return (f"`git {sub}` {what} of the primary checkout ({co.root}), which every thread without a "
+                    f"worktree of its own and every release share; git does not guard it. Do this in a "
+                    f"worktree of your own (the project's way to make one, or `git worktree add <dir> <rev>`)")
+    return None
+
+
+# Why only these two (owner, 2026-12-12): git already refuses what would overwrite
+# another lane's work; these are what it does not guard.
+_FORCED_REMOVAL = ("{what} removes a worktree past git's own refusal, and that refusal is what keeps another "
+                   "lane's uncommitted work. Remove it without --force; if git refuses, the work in it is "
+                   "someone's: commit and push it if it is yours, otherwise leave it")
+
+
+def _long(args: list[str], option: str, shortest: int) -> bool:
+    """Whether `option` is given before any `--`, git taking any unambiguous prefix
+    of a long option (`--for` is `--force`); `shortest` is the shortest it takes."""
+    for a in args:
+        if a == "--":
+            return False
+        name = a.split("=", 1)[0]
+        if a.startswith("--") and len(name) >= shortest and option.startswith(name):
+            return True
+    return False
+
+
+def _moves_or_discards(sub: str, args: list[str], here: str) -> str | None:
+    """What `git <sub> <args>` does to a checkout's HEAD or files, when it moves or
+    discards them; None for what only adds to them (commit, merge, pull) or reads."""
+    if sub in ("checkout", "switch"):
+        return "moves the HEAD or replaces files"
+    if sub == "reset":
+        if _long(args, "--hard", 4) or _long(args, "--keep", 3) or _long(args, "--merge", 4):
+            return "discards the uncommitted work"
+        cut = args.index("--") if "--" in args else len(args)
+        named = [a for a in args[:cut] if not a.startswith("-")]
+        # One name and no path: a commit moves the HEAD, a path only unstages (git
+        # itself refuses a name that is both). A commit and paths only unstage.
+        if len(named) == 1 and cut == len(args) and not os.path.lexists(os.path.join(here, named[0])):
+            return "moves the HEAD"
         return None
-    if sub == "worktree" and args[:1] and args[0] in ("remove", "rm"):
-        targets = [a for a in args[1:] if not a.startswith("-")]
-        for t in targets:
-            path = _resolve(here, t)
-            if path and (_is_harness(path) or path == co.primary and not _is_scratch(path)):
-                return (f"`git worktree remove {t}` removes a checkout a session or thread works in: the "
-                        f"harness's worktree folders hold the sessions' own. Leave those to the harness and "
-                        f"the sweep, and make your own worktrees under ~/scratch/<task>/, where removing "
-                        f"them is yours")
+    if sub == "stash" and not (args[:1] and args[0] in ("list", "show", "create", "export")):
+        return "takes away or replaces the uncommitted work"
+    if sub == "clean":
+        flags = _short_flags(args, takes="e", long_takes=frozenset({"--exclude"}))
+        dry = ("n" in flags or _long(args, "--dry-run", 3)) and not _long(args, "--no-dry-run", 6)
+        if not dry:
+            return "deletes the untracked files"
+    if sub == "restore":
+        flags = _short_flags(args, takes="s", long_takes=frozenset({"--source", "--pathspec-from-file"}))
+        staged = "S" in flags or _long(args, "--staged", 4)
+        worktree = "W" in flags or _long(args, "--worktree", 3)
+        if worktree or not staged:
+            return "discards the uncommitted changes"
+    if sub == "rm" and ("f" in _short_flags(args) or _long(args, "--force", 3)) and not _long(args, "--cached", 3):
+        return "deletes modified files"
+    return None
+
+
+def worktree_rm_rule(cmd: Cmd, resolver: Resolver) -> str | None:
+    """`rm -r` of a worktree's (or the primary checkout's) directory: a removal that
+    git never gets to refuse."""
+    if cmd.remote or os.path.basename(cmd.words[0]) != "rm":
         return None
-    if not co.shared_tree:
+    args = cmd.words[1:]
+    flags = args[:args.index("--")] if "--" in args else args
+    if not any(a in ("-r", "-R", "--recursive") or re.fullmatch(r"-[A-Za-z]*[rR][A-Za-z]*", a) for a in flags):
         return None
-    if sub == "stash" and not (args[:1] and args[0] in ("list", "show", "create")):
-        why = "`git stash` takes uncommitted work out of a checkout other sessions and subagents work in"
-        instead = "Commit your work on your branch, or save it as a patch (`git diff > ~/scratch/<task>/x.patch`)"
-    elif sub in ("checkout", "switch"):
-        if _lane_names_its_branch(cmd, sub, args, co, session, resolver):
-            return None
-        why = f"`git {sub}` changes the branch or the files of a checkout other sessions and subagents work in"
-        instead = ("Stay on your branch: read another revision with `git show <rev>:<path>`, resolve a "
-                   "conflict by editing the file, publish under another name with `git push -u origin "
-                   "HEAD:refs/heads/<name>`, and work on another commit or branch in your own checkout "
-                   "(`git worktree add -b <branch> ~/scratch/<task>/wt <rev>`)")
-        if LANE_MAY_NAME_ITS_BRANCH and co.root != co.primary:
-            instead += (". To name a new branch for your work in your session's own worktree, run `git switch "
-                        "-c <new-branch> [<start>]` from that worktree, with no other option")
-    elif sub == "reset" and "--hard" in args:
-        why = "`git reset --hard` discards the uncommitted work of a checkout other sessions and subagents work in"
-        instead = ("Undo your own commit with `git revert`, and work on another commit in your own checkout "
-                   "(`git worktree add --detach ~/scratch/<task>/wt <rev>`)")
-    elif sub == "clean" and ("f" in _short_flags(args, takes="e") or "--force" in args) \
-            and not ("n" in _short_flags(args, takes="e") or "--dry-run" in args):
-        why = "`git clean -f` deletes untracked files of a checkout other sessions and subagents work in"
-        instead = "Remove the files you made yourself, by name"
-    else:
-        return None
-    return f"{why} ({where}). {instead}"
+    operands = False
+    for a in args:
+        if a == "--" and not operands:
+            operands = True
+            continue
+        if a.startswith("-") and not operands:
+            continue
+        path = _resolve(cmd.cwd, a.rstrip("/") or a)
+        if not path or (os.path.islink(path) and not a.endswith("/")):
+            continue
+        co = resolver.checkout(path) if os.path.isdir(path) else None
+        if co and co.guarded and co.root == path:
+            return _FORCED_REMOVAL.format(what=f"`rm {' '.join(args)}`")
+    return None
 
 
 _PKILL_WITH_VALUE = {"-P", "--parent", "-g", "--pgroup", "-s", "--session", "-u", "--euid", "-U", "--uid",
@@ -845,7 +807,7 @@ SESSION_RULES = (pkill_rule, secrets_prune_rule, docker_prune_rule, ssh_forward_
                  approval_file_rule, key_to_disk_rule, env_print_rule)
 
 # Words without which no rule can fire: a command naming none of them is not read.
-_TRIGGER = re.compile(r"git|pkill|killall|secrets|docker|ssh|corpus-cutover|release-approval|keys|"
+_TRIGGER = re.compile(r"git|\brm\b|pkill|killall|secrets|docker|ssh|corpus-cutover|release-approval|keys|"
                       r"get-secret-value|create-access-key|\.env|operator\.env")
 
 
@@ -859,7 +821,7 @@ def refusal(command: str, cwd: str | None, resolver: Resolver | None = None) -> 
     session = resolver.checkout(cwd)
     session_guarded = bool(session and session.guarded)
     for cmd in commands(command, cwd):
-        why = git_rule(cmd, resolver, session)
+        why = git_rule(cmd, resolver, session) or worktree_rm_rule(cmd, resolver)
         if why:
             return why
         if session_guarded:

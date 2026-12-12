@@ -90,10 +90,11 @@ watch belongs in the background, so that is where this rule matters):
     be read and passes; `--help` watches nothing and passes.
 
 Rule 5, the owner's standing refusals. Refused in either mode: the commands the
-guarded repository's rules forbid outright (shared-tree git, force push, hook bypass,
-pattern pkill, `docker system prune`, a production secrets prune, an own `ssh -L` to
-the corpus box, removing the corpus cutover lock, writing the owner's approval file,
-a provider key fetched into a file, an env file printed whole). They live in
+guarded repository's rules forbid outright (moving or emptying the primary checkout,
+a forced worktree removal, a hook bypass, pattern pkill, `docker system prune`, a
+production secrets prune, an own `ssh -L` to the corpus box, removing the corpus
+cutover lock, writing the owner's approval file, a provider key fetched into a file,
+an env file printed whole). They live in
 standing_refusals.py, which says where each applies and why; this hook runs them so
 they cost no process of their own.
 
