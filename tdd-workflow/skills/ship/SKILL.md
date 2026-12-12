@@ -67,18 +67,18 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
      `<SHA>`: the owner has not seen this. Open for review now
      (`${CLAUDE_SKILL_DIR}/open-for-review.md`), then continue here under the
      approval in force: the owner's standing approval naming `ship`, or his typed
-     `/ship` or `/approve ship`. Only when this run was started by an approving
-     GitHub review of an older head does it STOP after the report: that review does
-     not cover the new head. His explicit go in this chat (`/ship` again, or plainly
-     saying to land it), or his approving review of the new head, lands it. A
-     question or a change request is not a go: work it, and report again.
+     `/ship` or `/approve ship`. Only when the sole approval is an approving GitHub
+     review of an older head does it STOP after the report: that review does not
+     cover the new head, and the release gate reads no prose. His `/ship` or
+     `/approve ship` in this chat, or his approving review of the new head, lands
+     it. A question or a change request is not a go: work it, and report again.
    - **The head is the reviewed work:**
      `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-covers <PR>` must
      exit 0. Exit 1 says which: a commit came after the review (VERIFY it, as VERIFY
      step 4 says), or the PR carries an earlier verdict's marker. Either way open
      for review again so the PR carries the verdict of what lands, run
      `review-covers` again, and on exit 0 continue under the approval in force, as
-     in the bullet above (an approving GitHub review of the older head STOPS).
+     in the bullet above (when its sole approval is a GitHub review of the older head, it STOPS).
      Never land a head no verdict covers.
 
 4. **Which landing path.** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode`
@@ -174,7 +174,7 @@ were the PR's own fault or such a clash).
 - `git fetch origin main`, then `git merge-base --is-ancestor origin/main <SHA>`.
   Exit `1`: "Integrate main" below. When its `integrate` exits `1`, that section's
   new verdict applies, and this landing continues from step 3 under the approval
-  in force (an approving GitHub review of the older head STOPS).
+  in force (when its sole approval is a GitHub review of the older head, it STOPS).
 - Then run the pre-queue check on `HEAD` as it now is, unless it already passed on
   exactly that commit (this landing ran it on `git rev-parse HEAD`, or `HEAD` is
   `<SHA>` and the PR's validation evidence names `<SHA>` with a pass): the command
@@ -186,7 +186,7 @@ were the PR's own fault or such a clash).
     run `review-covers <PR>` again. Go to (a).
   - `1` → read what failed. A failure in this PR's change: fix it on the branch,
     VERIFY the fix as VERIFY step 4 says, open for review again, and land again
-    from step 3 (it reads the new `<SHA>`) under the same approval. The fixed head is a new commit, so it runs
+    from step 3 (it reads the new `<SHA>`) under the approval in force. The fixed head is a new commit, so it runs
     the check again, and only a head that passed it is queued. A failure main has
     on its own (main's CI for `origin/main` is red on the same step and path; the
     health status below names it) is not this PR's: say so, push as on `0`, and go
@@ -231,7 +231,7 @@ c. **The turn may end once the PR is queued.** Report it queued (7). The queue's
      <run-id>`). When the failure is this PR's, fix it on the branch, VERIFY the
      fix as VERIFY step 4 says, open for review again, and land again from step 3
      under the approval in force, which the removal did not spend; an approving
-     GitHub review of the old head does not cover the fix's new head, so that
+     GitHub review of the old head does not cover the fix's new head, so with no other approval that
      case STOPS after the report. When it is not
      this PR's (a flaky check, an infrastructure failure), report it and STOP. A
      group that failed for ANOTHER queued PR is rebuilt by GitHub with this one
@@ -278,8 +278,8 @@ review, and once it is READY run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-s
 A new verdict means a new marker: run the runtime criteria the resolved paths touch
 again (or name each flow NOT RUN with its reason) and open for review again;
 `review-covers` refuses the old marker. Under the approval in force (the standing
-approval naming `ship`, or a typed one) land it in this turn; only an approval
-given as a GitHub review of the old head STOPS for the owner here.
+approval naming `ship`, or a typed one) land it in this turn; an approval
+given only as a GitHub review of the old head STOPS for the owner here.
 Substantive new feature work re-arms VERIFY fully.
 
 **Local validation.** The pre-queue check decides it

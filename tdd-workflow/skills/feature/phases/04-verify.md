@@ -217,7 +217,7 @@ it, which a stop from inside one session cannot know.
   `${CLAUDE_PLUGIN_ROOT}/skills/ship/open-for-review.md`. It commits,
   pushes the branch, opens (or updates) the PR and links it to the thread. Nothing
   merges, so it needs no approval. **Then land it under the approval in force:**
-  while the owner's standing approval names `ship`, or he gave his go, run `/ship`
+  while the owner's standing approval names `ship`, or he typed `/ship` or `/approve ship`, run `/ship`
   in this same turn; nothing waits for him. Only without either does the turn end
   on the report, with the PR watched, and he approves on GitHub or types `/ship`.
   Changes he asks for are fixed here, VERIFY runs again for them (step 4), and
