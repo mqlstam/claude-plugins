@@ -24,7 +24,8 @@ production (`/promote`, `/release`, `/hotfix`) need their own approval.
 
 1. **Only main, in the primary checkout.** Otherwise STOP and use /ship from the
    feature branch. Never switch branches in a shared tree. If nothing changed, STOP.
-   **Which landing path:** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode`.
+   **Which landing path:** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode`;
+   it prints `repo=<REPO>`, which step 7's waits and `dequeue` take as `--repo <REPO>`.
    `1` `merge_queue=none` → push to main (step 7). `0` `merge_queue=required` →
    GitHub refuses every push to main (`GH013 … Changes must be made through the
    merge queue`), so step 7 lands through a PR instead. `2` → GitHub could not be
@@ -77,16 +78,17 @@ production (`/promote`, `/release`, `/hotfix`) need their own approval.
      `gh pr create --base main --head quickship/<S> --title "<the commit's conventional subject>" --body "Landed by /quickship through the merge queue."`
      and take `<PR>` from the URL it prints. Then land it exactly as /ship's "Land
      through the merge queue" (a) to (c) says (`${CLAUDE_PLUGIN_ROOT}/skills/ship/SKILL.md`),
-     with `<SHA>` = `<C>`: `wait-mergeable.py <PR> --head <C> --queue`, then
+     with `<SHA>` = `<C>`: `wait-mergeable.py <PR> --head <C> --queue --repo <REPO>`, then
      `gh pr merge <PR> --squash --match-head-commit <C>`, then
-     `merge-queue.py await <PR> --head <C> --slice-min 9` as a background command,
+     `merge-queue.py await <PR> --head <C> --slice-min 9 --repo <REPO>` as a background command,
      every exit read as /ship's (c) reads it (`head_moved` dequeues first, `2` is
      read again once).
      `merged=<M>` → `<P>` is `<M>`, the squash commit the queue put on main; delete
      the branch (`gh api -X DELETE repos/:owner/:repo/git/refs/heads/quickship/<S>`,
-     a 422 means it is already gone). `removed` → name the failing merge-group run;
+     a 422 means it is already gone). `removed` → name the failing merge-group run (or that its runs were still
+     `running` or `unread`);
      a fix is a new commit, checked and pushed to the same branch after
-     `merge-queue.py dequeue <PR>`, landed under this same unspent approval. Local
+     `merge-queue.py dequeue <PR> --repo <REPO>`, landed under this same unspent approval. Local
      main keeps the commits the queue squashed; the next integration merges
      origin/main in without changing a file for them. Never reset or rewrite it.
 8. **Report, and end.** The landed commit `<P>`, or that the PR is queued. Deploy

@@ -11,23 +11,30 @@
         repo waits for a queue that never merges.
         <B> defaults to the repository's default branch.
 
-    python3 merge-queue.py await <PR> --head <SHA> --slice-min <m> [--until <epoch>] [--repo owner/name]
+    python3 merge-queue.py await <PR> --head <SHA> --slice-min <m> --repo owner/name [--until <epoch>]
         Waits until the queue has merged the PR, in foreground slices, the way
         release-run.py `await` waits for a run. Exit status and the last line:
           0  `merged=<merge commit> pr=<PR>`: the queue landed it; <merge commit> is
              the commit on main.
           3  `removed pr=<PR> state=<…>`: the PR left the queue without merging (its
              merge group failed or timed out, a conflict with main, a manual dequeue,
-             or the PR was closed). Followed, when GitHub has it, by the merge group's
-             workflow runs of this PR that did not succeed (`merge_group_run=…`).
+             or the PR was closed). Followed by what the merge group's workflow runs
+             of this PR show: the runs that did not succeed (`merge_group_run=…`), or
+             `merge_group_runs=running` (the group's runs had not finished when the PR
+             left), `none`, `no-failure`, or `unread` (not readable, or not among the
+             newest runs read).
              A group that failed for ANOTHER queued PR is rebuilt by GitHub with
              this PR still queued: that is not a removal and the wait goes on.
           4  `head_moved pr=<PR> head=<…>`: the PR's head is not <SHA>; someone pushed.
-          5  `merge_queue_await_deadline NOT MERGED …`: the bound passed (below); the
-             line names the entry's state and position. It is not done.
+          5  `merge_queue_await_deadline merge not observed …`: the bound passed
+             (below) without a read that saw the merge; the line names the entry's
+             state and position as last read. It is not done.
           6  `merge_queue_still_queued … --until <epoch>`: the slice ended, the bound
              has not: run the same command again with that `--until`.
-          2  usage, or the PR or its queue could not be read at the first call.
+          2  usage, or `merge_queue_await unread …`: no read of the PR answered in
+             the whole slice, or its queue could not be read at the first call. Nothing
+             about the PR is claimed; run the same command again (with the `--until`
+             the line names, when it names one).
         A PR not in the queue yet but with auto-merge enabled (it waits for its own
         required check before GitHub adds it) is waited for too.
 
@@ -36,11 +43,15 @@
         `queued=yes pr=<PR>`, 1 `queued=no pr=<PR>`, 2 `gh` failed. /ship reads it
         before it pushes the landing's integration of main: a push evicts a queued PR.
 
-    python3 merge-queue.py dequeue <PR> [--repo owner/name]
+    python3 merge-queue.py dequeue <PR> --repo owner/name
         Takes the PR out of the queue (GraphQL `dequeuePullRequest`) and turns off a
         pending auto-merge (`disablePullRequestAutoMerge`), so a push to its branch
         cannot land under the old enqueue. Not a release: it un-queues. Exit 0 did it,
         1 nothing was queued or pending, 2 `gh` failed.
+
+`--repo` is required on `await` and `dequeue`: without it gh acts on its default
+repository, which need not be the one the PR was merged in (a fork, `gh repo
+set-default`), and a wait reported another repository's merge (landing-v2-read #3).
 
 Why the wait is sliced (release-run.py, "a release wait that cannot outlive its
 call"): Claude Code stops a foreground Bash call at 10 minutes and a background one
@@ -206,14 +217,17 @@ def derive_until(view: dict, queue: dict, wall_now: float) -> float | None:
     Worst case, every group ahead of this PR runs to the queue's check timeout once
     before this PR's own group is built, and that group runs to the timeout too:
     (position) x checkResponseTimeout + one checkResponseTimeout for this entry, plus
-    DISPATCH_GRACE_S for GitHub to start the groups. The position is read once, here,
+    DISPATCH_GRACE_S for GitHub to start the groups. GraphQL's `checkResponseTimeout`
+    is in SECONDS, whatever its description says: EndoxiaBV/Endoxia's ruleset reads
+    `check_response_timeout_minutes: 338` over REST and `checkResponseTimeout: 20280`
+    over GraphQL (both read 2026-12-12). The position is read once, here,
     and never re-derived: a queue that moves only shortens the real wait. `position`
     counts from 1 at the head (if it counts from 0 the bound is one timeout tighter
     and still covers every group ahead: GitHub does not say which). A PR not in the
     queue yet (auto-merge waits for its own required check) joins behind every entry
     now queued, and its own check gets one more timeout."""
-    timeout_min = (queue.get("configuration") or {}).get("checkResponseTimeout")
-    if not isinstance(timeout_min, int) or timeout_min <= 0:
+    timeout_s = (queue.get("configuration") or {}).get("checkResponseTimeout")
+    if not isinstance(timeout_s, int) or timeout_s <= 0:
         return None
     entry = view.get("mergeQueueEntry") or {}
     if isinstance(entry.get("position"), int):
@@ -222,7 +236,6 @@ def derive_until(view: dict, queue: dict, wall_now: float) -> float | None:
     else:
         ahead = int(((queue.get("entries") or {}).get("totalCount")) or 0)
         own_check = 1
-    timeout_s = timeout_min * 60  # GraphQL: "The amount of time in minutes"
     return wall_now + (ahead + 1 + own_check) * timeout_s + DISPATCH_GRACE_S
 
 
@@ -237,24 +250,39 @@ def failing_group_runs(slug: str, pr: str, base: str, timeout: float) -> list[st
     runs = gh_json(["api", f"repos/{slug}/actions/runs?event=merge_group&per_page={RUNS_PER_PAGE}",
                     "--jq", "[.workflow_runs[] | {name, head_branch, head_sha, status, conclusion, "
                             "html_url, created_at}]"], timeout)
+    read_them = f"read `gh run list --event merge_group -R {slug}`"
     if not isinstance(runs, list):
-        return [f"merge_group_runs=unread: read `gh run list --event merge_group -R {slug}`"]
+        return [f"merge_group_runs=unread: {read_them}"]
+    # A full page may end inside this PR's newest group, or before it: what is not on the
+    # page is unknown, never "none" or "no failure".
+    full = len(runs) >= RUNS_PER_PAGE
+    oldest_read = min((str(r.get("created_at") or "") for r in runs if isinstance(r, dict)), default="")
     mine = [r for r in runs if isinstance(r, dict) and str(r.get("head_branch") or "").startswith(prefix)]
     if not mine:
+        if full:
+            return [f"merge_group_runs=unread: no run of {prefix}* among the newest {RUNS_PER_PAGE} merge "
+                    f"group runs; {read_them}"]
         return [f"merge_group_runs=none for {prefix}*: no group of this PR ran a workflow (a conflict "
                 "with main, a timeout before dispatch, or a manual dequeue)"]
     newest = max(mine, key=lambda r: str(r.get("created_at") or ""))
     group = [r for r in mine if r.get("head_sha") == newest.get("head_sha")]
     bad = [r for r in group if r.get("status") == "completed" and r.get("conclusion") in NOT_SUCCEEDED]
-    if not bad:
-        states = ", ".join(sorted({f"{r.get('name')}={r.get('conclusion') or r.get('status')}" for r in group}))
-        return [f"merge_group_runs=no-failure group={newest.get('head_branch')} ({states}): GitHub removed "
-                "the PR for another reason (a check that never reported, a conflict, a dequeue)"]
-    return [f"merge_group_run={r.get('html_url')} name={r.get('name')} conclusion={r.get('conclusion')}"
-            for r in sorted(bad, key=lambda r: str(r.get("name")))]
+    if bad:
+        return [f"merge_group_run={r.get('html_url')} name={r.get('name')} conclusion={r.get('conclusion')}"
+                for r in sorted(bad, key=lambda r: str(r.get("name")))]
+    states = ", ".join(sorted({f"{r.get('name')}={r.get('conclusion') or r.get('status')}" for r in group}))
+    running = [r for r in group if r.get("status") != "completed"]
+    if running:
+        return [f"merge_group_runs=running group={newest.get('head_branch')} ({states}): the group's runs had "
+                f"not finished when the PR left the queue; what removed it is not known yet: {read_them}"]
+    if full and min(str(r.get("created_at") or "") for r in group) <= oldest_read:
+        return [f"merge_group_runs=unread group={newest.get('head_branch')} ({states}): the group may have "
+                f"runs older than the newest {RUNS_PER_PAGE} read; {read_them}"]
+    return [f"merge_group_runs=no-failure group={newest.get('head_branch')} ({states}): GitHub removed "
+            "the PR for another reason (a check that never reported, a conflict, a dequeue)"]
 
 
-def await_merge(pr: str, head: str, repo: str | None, slice_s: float, until: float | None,
+def await_merge(pr: str, head: str, repo: str, slice_s: float, until: float | None,
                 poll_s: float = POLL_S, deadline_s: float | None = None,
                 clock=time.monotonic, sleep=time.sleep, wall=time.time) -> tuple[int, str]:
     start = clock()
@@ -264,9 +292,13 @@ def await_merge(pr: str, head: str, repo: str | None, slice_s: float, until: flo
         return 2, "merge_queue_await unread: `gh repo view` failed; run the same command again"
     slug = info[0]
     state, position, entry_state = "unknown", "-", "-"
+    # Whether any read of the PR answered in this slice: a slice that read nothing
+    # claims nothing about the PR (landing-v2-read #13).
+    answered = False
     while True:
         view = read_pr(slug, pr, _call_timeout(slice_end, clock()))
         if view is not None:
+            answered = True
             state = str(view.get("state") or "unknown")
             entry = view.get("mergeQueueEntry") or {}
             entry_state = str(entry.get("state") or "-")
@@ -294,13 +326,17 @@ def await_merge(pr: str, head: str, repo: str | None, slice_s: float, until: flo
                         return 2, (f"merge_queue_await unread pr={pr}: the queue of "
                                    f"{view.get('baseRefName')} or its checkResponseTimeout could not be read")
         now = clock()
-        if until is not None and wall() >= until:
-            return 5, (f"merge_queue_await_deadline NOT MERGED pr={pr} state={state} entry={entry_state} "
-                       f"position={position}: the bound derived from the queue's check timeout passed; "
-                       "the PR is not merged and this is not done")
+        at_bound = until is not None and wall() >= until
+        if not answered and (at_bound or now >= slice_end):
+            again = f"; run this same command again with --until {until:.0f}" if until is not None else \
+                "; run this same command again"
+            return 2, (f"merge_queue_await unread pr={pr}: no read of the PR answered in this slice, so "
+                       f"nothing about it is known{again}")
+        if at_bound:
+            return 5, (f"merge_queue_await_deadline merge not observed pr={pr} state={state} "
+                       f"entry={entry_state} position={position} (as last read): the bound derived from the "
+                       "queue's check timeout passed; this is not done")
         if now >= slice_end:
-            if until is None:
-                return 2, f"merge_queue_await unread pr={pr}: GitHub did not answer within the slice"
             left = max(0.0, until - wall())
             return 6, (f"merge_queue_still_queued pr={pr} state={state} entry={entry_state} "
                        f"position={position} {left / 60:.0f}min left of the bound: run this same "
@@ -327,7 +363,7 @@ def queued(pr: str, repo: str | None) -> tuple[int, str]:
 
 # --- dequeue ----------------------------------------------------------------------
 
-def dequeue(pr: str, repo: str | None) -> tuple[int, str]:
+def dequeue(pr: str, repo: str) -> tuple[int, str]:
     info = repo_info(repo)
     if info is None:
         return 2, "dequeue failed: `gh repo view` failed"
@@ -373,7 +409,7 @@ def main(argv: list[str]) -> int:
     a = sub.add_parser("await")
     a.add_argument("pr", type=_pr)
     a.add_argument("--head", required=True)
-    a.add_argument("--repo")
+    a.add_argument("--repo", required=True, help="owner/name of the PR's repository (as `mode` printed it)")
     a.add_argument("--slice-min", type=float,
                    help=f"required: end this call after this long with exit 6 (at most {FOREGROUND_SLICE_MIN})")
     a.add_argument("--until", type=_bound, help="the absolute bound (epoch s) the first call printed")
@@ -384,7 +420,7 @@ def main(argv: list[str]) -> int:
     q.add_argument("--repo")
     d = sub.add_parser("dequeue")
     d.add_argument("pr", type=_pr)
-    d.add_argument("--repo")
+    d.add_argument("--repo", required=True, help="owner/name of the PR's repository (as `mode` printed it)")
     args = ap.parse_args(argv)
     if args.cmd == "await" and not (args.slice_min and 0 < args.slice_min <= FOREGROUND_SLICE_MIN):
         # As in release-run.py: a wait without a slice outlives the foreground Bash call

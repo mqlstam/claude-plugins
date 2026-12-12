@@ -33,7 +33,6 @@ from __future__ import annotations
 import base64
 import json
 import os
-import subprocess
 import sys
 import time
 import urllib.error
@@ -42,6 +41,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import agent_app  # noqa: E402
+import bounded  # noqa: E402
 import push_refs  # noqa: E402
 
 API = "https://api.github.com"
@@ -58,10 +58,18 @@ JWT_LIFETIME_S = 540
 REFRESH_MARGIN_S = 600
 # The token exchange is one small POST; 0.4-0.9 s measured for gh reads here.
 HTTP_TIMEOUT_S = 30
+# One RS256 signature: openssl answers in milliseconds; a bound ends a hung one (a
+# passphrase prompt, a broken engine) instead of the push or PR call it serves.
+OPENSSL_TIMEOUT_S = 30
+# The push or `gh pr` call `run` starts: seconds as a rule, and never past the 10 minutes
+# Claude Code gives a foreground Bash call, so a hung hook or credential prompt ends here
+# with a reason (exit 124) instead of the call being cut off without one.
+RUN_TIMEOUT_S = 600
 
 # No force of any kind (--force, --force-with-lease, --force-if-includes, a `+`
 # refspec): the skills never force a push.
-GIT_PUSH_OPTIONS = {"-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "--no-verify", "--porcelain"}
+GIT_PUSH_OPTIONS = {"-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "--no-verify", "--porcelain",
+                    "--no-follow-tags"}
 GH_PR_SUBCOMMANDS = {"create", "edit", "view", "comment", "ready"}
 PROTECTED = {"main", "master"}
 
@@ -89,8 +97,8 @@ def app_jwt(config: agent_app.AppConfig, now: float | None = None) -> str:
     payload = _b64(json.dumps(claims, separators=(",", ":")).encode())
     if not os.path.isfile(config.private_key_path):
         raise TokenError(f"the App's private key {config.private_key_path} is missing")
-    signed = subprocess.run(["openssl", "dgst", "-sha256", "-sign", config.private_key_path],
-                            input=f"{header}.{payload}".encode(), capture_output=True)
+    signed = bounded.run(["openssl", "dgst", "-sha256", "-sign", config.private_key_path], OPENSSL_TIMEOUT_S,
+                         input=f"{header}.{payload}".encode(), text=False)
     if signed.returncode != 0 or not signed.stdout:
         raise TokenError(f"openssl could not sign with the private key {config.private_key_path}")
     return f"{header}.{payload}.{_b64(signed.stdout)}"
@@ -177,6 +185,9 @@ def plan(argv: list[str], config: agent_app.AppConfig | None, token, helper: str
     """The command to run and the environment it adds; refuses anything but review work."""
     if argv[:2] == ["git", "push"]:
         _refuse_push(argv[2:])
+        # A branch push carries no tag: `push.followTags` in the user's config would add
+        # every annotated tag the branch reaches (a `deploy-*` one too) to the push.
+        argv = ["git", "push", "--no-follow-tags", *[a for a in argv[2:] if a != "--no-follow-tags"]]
         if config is None:
             return argv, {}
         pairs = [("credential.https://github.com.helper", ""),  # drop the user's own helper for this push
@@ -224,7 +235,10 @@ def main(argv: list[str]) -> int:
             return 0
         if argv[:1] == ["run"] and len(argv) > 2:
             command, extra = plan(argv[1:], config, mint, os.path.abspath(__file__))
-            return subprocess.run(command, env={**os.environ, **extra}).returncode
+            done = bounded.run(command, RUN_TIMEOUT_S, env={**os.environ, **extra})
+            sys.stdout.write(done.stdout)
+            sys.stderr.write(done.stderr)
+            return done.returncode
     except TokenError as error:
         print(f"refused: {error}", file=sys.stderr)
         return 1

@@ -47,8 +47,8 @@ def pr(state="OPEN", head=HEAD, queued=True, auto=False, position=2, entry="QUEU
             "mergeQueueEntry": {"state": entry, "position": position} if queued else None}
 
 
-def queue(timeout_min=60, total=3):
-    return {"configuration": {"checkResponseTimeout": timeout_min, "mergeMethod": "SQUASH"},
+def queue(timeout_s=3600, total=3):
+    return {"configuration": {"checkResponseTimeout": timeout_s, "mergeMethod": "SQUASH"},
             "entries": {"totalCount": total}}
 
 
@@ -88,7 +88,7 @@ class FakeGh:
 def run_await(gh, slice_s=540, until=None, deadline_s=None, poll_s=30):
     clock = Clock()
     with unittest.mock.patch.object(mq, "gh_json", gh):
-        result = mq.await_merge("12", HEAD, None, slice_s, until, poll_s, deadline_s,
+        result = mq.await_merge("12", HEAD, "o/r", slice_s, until, poll_s, deadline_s,
                                 clock=clock.now, sleep=clock.sleep, wall=clock.wall)
     return result, clock.t
 
@@ -175,10 +175,11 @@ class AwaitTest(unittest.TestCase):
         # The next slice carries the same bound and ends at it with exit 5.
         (code, line), waited = run_await(FakeGh([pr()]), until=WALL0 + 120)
         self.assertEqual((code, waited), (5, 120))
-        self.assertIn("merge_queue_await_deadline NOT MERGED pr=12 state=OPEN entry=QUEUED position=2", line)
+        self.assertIn("merge_queue_await_deadline merge not observed pr=12 state=OPEN entry=QUEUED position=2",
+                      line)
 
     def test_a_pr_not_queued_yet_joins_behind_every_entry(self):
-        until = mq.derive_until(pr(queued=False, auto=True), queue(timeout_min=10, total=3), WALL0)
+        until = mq.derive_until(pr(queued=False, auto=True), queue(timeout_s=600, total=3), WALL0)
         # Three entries ahead, its own group, its own PR check: 5 x 10 min + grace.
         self.assertEqual(until, WALL0 + 5 * 600 + mq.DISPATCH_GRACE_S)
         self.assertIsNone(mq.derive_until(pr(), {"configuration": {}}, WALL0))
@@ -213,10 +214,108 @@ class AwaitTest(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 2)
 
 
+class Fixes1223Test(unittest.TestCase):
+    """The five 1.22.3 defects of 1.22.1 (landing-v2 §15 rows 3, 12, 13; the read's unit row)."""
+
+    def test_the_queue_timeout_is_read_as_seconds(self):
+        # Recorded live, EndoxiaBV/Endoxia 2026-12-12: GraphQL checkResponseTimeout 20280,
+        # REST check_response_timeout_minutes 338 (= 20280 s). Position 1: its own group
+        # and the one ahead, 2 x 20280 s, plus the dispatch grace: 40,860 s, not 2,433,900.
+        until = mq.derive_until(pr(position=1), queue(timeout_s=20280, total=1), WALL0)
+        self.assertEqual(until - WALL0, 40_860)
+
+    def test_await_and_dequeue_refuse_to_run_without_repo(self):
+        # gh's default repository held the same PR number, merged: 1.22.1 reported it.
+        for argv in (["await", "12", "--head", HEAD, "--slice-min", "9"], ["dequeue", "12"]):
+            gh = FakeGh([pr(state="MERGED", queued=False, merge=M)])
+            with unittest.mock.patch.object(mq, "gh_json", gh), \
+                    unittest.mock.patch("sys.stderr", io.StringIO()), \
+                    unittest.mock.patch("sys.stdout", io.StringIO()):
+                with self.assertRaises(SystemExit, msg=argv) as ctx:
+                    mq.main(argv)
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertEqual(gh.calls, [], "nothing is read before the repository is named")
+
+    def test_await_reads_the_repository_it_was_given(self):
+        gh = FakeGh([pr(state="MERGED", queued=False, merge=M)])
+        with unittest.mock.patch.object(mq, "gh_json", gh), unittest.mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(mq.main(["await", "12", "--head", HEAD, "--slice-min", "9", "--repo", "R/r"]), 0)
+        self.assertEqual(gh.calls[0][:3], ["repo", "view", "R/r"])
+
+    def test_wait_mergeable_refuses_to_run_without_repo(self):
+        reads = []
+        with unittest.mock.patch.object(wm, "read", lambda *a: reads.append(a) or
+                                        {"state": "OPEN", "mergeStateStatus": "CLEAN", "headRefOid": HEAD}), \
+                unittest.mock.patch("sys.stderr", io.StringIO()), unittest.mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                wm.main(["12", "--head", HEAD])
+        self.assertEqual((ctx.exception.code, reads), (2, []))
+
+    def test_wait_mergeable_reads_the_named_repository(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            raise OSError("no gh here")
+
+        with unittest.mock.patch.object(wm.subprocess, "run", fake_run):
+            wm.read("12", "R/r")
+        self.assertEqual(calls[0][-2:], ["--repo", "R/r"])
+
+    @staticmethod
+    def run_(name, branch, sha, status, conclusion, created, url="https://x/runs/9"):
+        return {"name": name, "head_branch": branch, "head_sha": sha, "status": status,
+                "conclusion": conclusion, "html_url": url, "created_at": created}
+
+    def test_a_removal_while_the_groups_run_is_going_is_reported_as_running(self):
+        runs = [self.run_("Merge result proof", "gh-readonly-queue/main/pr-12-bbb", "s2", "in_progress", None,
+                          "2026-11-02T11:00:00Z"),
+                self.run_("Lint", "gh-readonly-queue/main/pr-12-bbb", "s2", "completed", "success",
+                          "2026-11-02T11:00:01Z")]
+        (code, line), _ = run_await(FakeGh([pr(queued=False)], runs=runs))
+        self.assertEqual(code, 3)
+        self.assertIn("merge_group_runs=running group=gh-readonly-queue/main/pr-12-bbb", line)
+        self.assertNotIn("no-failure", line)
+
+    def test_a_group_not_on_the_page_read_is_unread_not_absent(self):
+        others = [self.run_("Proof", f"gh-readonly-queue/main/pr-{900 + i}-x", f"o{i}", "completed", "success",
+                            f"2026-11-02T12:{i // 60:02d}:{i % 60:02d}Z") for i in range(mq.RUNS_PER_PAGE)]
+        (code, line), _ = run_await(FakeGh([pr(queued=False)], runs=others))
+        self.assertEqual(code, 3)
+        self.assertIn("merge_group_runs=unread: no run of gh-readonly-queue/main/pr-12-*", line)
+        # This PR's group at the page's oldest end: its failing run may be just past it.
+        tail = others[:-1] + [self.run_("Lint", "gh-readonly-queue/main/pr-12-bbb", "s2", "completed", "success",
+                                        "2026-11-02T11:00:00Z")]
+        (code, line), _ = run_await(FakeGh([pr(queued=False)], runs=tail))
+        self.assertIn("merge_group_runs=unread group=gh-readonly-queue/main/pr-12-bbb", line)
+        self.assertNotIn("no-failure", line)
+
+    def test_a_slice_without_one_answered_read_is_unread(self):
+        # A continuation (its --until printed before) whose every PR read fails: 1.22.1
+        # said `merge_queue_still_queued … state=unknown`.
+        until = WALL0 + 3600
+        (code, line), waited = run_await(FakeGh([None]), slice_s=90, until=until)
+        self.assertEqual((code, waited), (2, 90))
+        self.assertIn("merge_queue_await unread pr=12", line)
+        self.assertIn(f"--until {until:.0f}", line)
+        self.assertNotIn("still_queued", line)
+
+    def test_the_bound_never_claims_the_pr_did_not_merge(self):
+        # Every read failing up to the bound: unread, never NOT MERGED.
+        (code, line), _ = run_await(FakeGh([None]), until=WALL0 + 120)
+        self.assertEqual(code, 2)
+        self.assertNotIn("NOT MERGED", line)
+        # Reads that answered, then the bound: the merge was not observed.
+        (code, line), _ = run_await(FakeGh([pr()]), until=WALL0 + 120)
+        self.assertEqual(code, 5)
+        self.assertIn("merge not observed", line)
+        self.assertNotIn("NOT MERGED", line)
+
+
 class DequeueTest(unittest.TestCase):
     def dequeue(self, gh):
         with unittest.mock.patch.object(mq, "gh_json", gh):
-            return mq.dequeue("12", None)
+            return mq.dequeue("12", "o/r")
 
     def test_dequeues_and_turns_auto_merge_off(self):
         gh = FakeGh([pr(auto=True)])
@@ -262,7 +361,7 @@ class WaitMergeableQueueTest(unittest.TestCase):
         clock = Clock()
         it = iter(seq)
         with unittest.mock.patch.object(wm, "read", lambda *_a: next(it, seq[-1])):
-            return wm.wait("12", HEAD, None, deadline, 5, clock=clock.now, sleep=clock.sleep,
+            return wm.wait("12", HEAD, "o/r", deadline, 5, clock=clock.now, sleep=clock.sleep,
                            queue=queue), clock.t
 
     @staticmethod

@@ -13,7 +13,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -182,7 +184,7 @@ class RunTest(Base):
 
     def test_git_push_uses_the_credential_helper_over_https(self):
         argv, env = self.planned("git", "push", "-u", "origin", "t3/feature")
-        self.assertEqual(argv, ["git", "push", "-u", "origin", "t3/feature"])
+        self.assertEqual(argv, ["git", "push", "--no-follow-tags", "-u", "origin", "t3/feature"])
         pairs = [(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"]) for i in range(int(env["GIT_CONFIG_COUNT"]))]
         helpers = [v for k, v in pairs if k == "credential.https://github.com.helper"]
         # An empty value first resets the user's own helpers (git-config(1), credential.helper).
@@ -225,6 +227,67 @@ class RunTest(Base):
         self.assertEqual(out.stdout.strip(), "gh ran as the user")
         status = subprocess.run([sys.executable, str(SCRIPT), "status"], env=env, capture_output=True, text=True)
         self.assertIn("no agent App", status.stdout)
+
+
+class Fixes1223Test(Base):
+    """1.22.3: the wrapper's child and its openssl are bounded; its push carries no tag."""
+
+    def fake_on_path(self, name, body):
+        bindir = Path(self.tmp.name) / "bin"
+        bindir.mkdir(exist_ok=True)
+        fake = bindir / name
+        fake.write_text(f"#!{sys.executable}\n{body}\n")
+        fake.chmod(0o755)
+        return {"PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"}
+
+    def test_a_hung_child_is_stopped_at_the_bound(self):
+        env = self.fake_on_path("gh", "import time\ntime.sleep(20)")
+        env[tok.agent_app.CONFIG_ENV] = str(Path(self.tmp.name) / "absent.json")
+        start = time.monotonic()
+        with unittest.mock.patch.dict(os.environ, env), \
+                unittest.mock.patch.object(tok, "RUN_TIMEOUT_S", 1, create=True), \
+                unittest.mock.patch("sys.stdout", io.StringIO()), \
+                unittest.mock.patch("sys.stderr", io.StringIO()) as err:
+            code = tok.main(["run", "gh", "pr", "view", "12"])
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertEqual(code, 124)
+        self.assertIn("did not finish within 1 s", err.getvalue())
+
+    def test_the_child_output_and_exit_reach_the_caller(self):
+        env = self.fake_on_path("gh", "import sys\nprint('out')\nprint('err', file=sys.stderr)\nsys.exit(3)")
+        env[tok.agent_app.CONFIG_ENV] = str(Path(self.tmp.name) / "absent.json")
+        with unittest.mock.patch.dict(os.environ, env), \
+                unittest.mock.patch("sys.stdout", io.StringIO()) as out, \
+                unittest.mock.patch("sys.stderr", io.StringIO()) as err:
+            code = tok.main(["run", "gh", "pr", "view", "12"])
+        self.assertEqual((code, out.getvalue(), err.getvalue()), (3, "out\n", "err\n"))
+
+    def test_a_hung_openssl_is_stopped_at_its_bound(self):
+        env = self.fake_on_path("openssl", "import time\ntime.sleep(20)")
+        start = time.monotonic()
+        with unittest.mock.patch.dict(os.environ, env), \
+                unittest.mock.patch.object(tok, "OPENSSL_TIMEOUT_S", 1, create=True):
+            with self.assertRaises(tok.TokenError):
+                tok.app_jwt(self.config, NOW)
+        self.assertLess(time.monotonic() - start, 10)
+
+    def test_a_branch_push_carries_no_tag_under_push_follow_tags(self):
+        root = Path(self.tmp.name)
+        remote, work = root / "remote.git", root / "work"
+        git = lambda *a, cwd=work: subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True)  # noqa: E731
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+        subprocess.run(["git", "init", "-q", "-b", "t3/feature", str(work)], check=True)
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "tag", "-a", "deploy-20261213", "-m", "t")
+        git("config", "push.followTags", "true")
+        git("remote", "add", "origin", str(remote))
+        env = {**os.environ, tok.agent_app.CONFIG_ENV: str(root / "absent.json")}
+        out = subprocess.run([sys.executable, str(SCRIPT), "run", "git", "push", "-q", "origin", "t3/feature"],
+                             cwd=work, env=env, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        refs = subprocess.run(["git", "for-each-ref", "--format=%(refname)"], cwd=remote, check=True,
+                              capture_output=True, text=True).stdout.split()
+        self.assertEqual(refs, ["refs/heads/t3/feature"])
 
 
 if __name__ == "__main__":
