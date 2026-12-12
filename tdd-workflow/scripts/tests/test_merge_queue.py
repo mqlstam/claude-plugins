@@ -316,7 +316,7 @@ class SkillContractTest(unittest.TestCase):
             self.assertNotIn("gh pr merge <PR> --auto", queue, name)
         ship = self.skill("ship")
         self.assertIn("never a reason to integrate", ship)
-        self.assertIn("under the same approval, which the removal did not spend", ship)
+        self.assertIn("under the approval in force, which the removal did not spend", ship)
 
     def test_ship_checks_the_pr_on_current_main_once_before_the_queue(self):
         # Endoxia 2026-11-28..12-06: 58 of 83 red merge groups were the PR's own fault

@@ -65,18 +65,21 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
    From here on `<PR>`, `<SHA>` (its head) and `<BRANCH>` are written literally.
    - **No open PR**, or uncommitted reviewed work, or `git rev-parse HEAD` is not
      `<SHA>`: the owner has not seen this. Open for review now
-     (`${CLAUDE_SKILL_DIR}/open-for-review.md`). A change with nothing to observe
-     then continues here, and so does every change while the owner's standing
-     approval names `ship`. Otherwise an observable one STOPS after the report. Their explicit go in
-     this chat (`/ship` again, or plainly saying to land it), or their approving
-     review, lands it under this same approval, which is still unspent. A question
-     or a change request is not a go: work it, and report again.
+     (`${CLAUDE_SKILL_DIR}/open-for-review.md`), then continue here under the
+     approval in force: the owner's standing approval naming `ship`, or his typed
+     `/ship` or `/approve ship`. Only when this run was started by an approving
+     GitHub review of an older head does it STOP after the report: that review does
+     not cover the new head. His explicit go in this chat (`/ship` again, or plainly
+     saying to land it), or his approving review of the new head, lands it. A
+     question or a change request is not a go: work it, and report again.
    - **The head is the reviewed work:**
      `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-covers <PR>` must
      exit 0. Exit 1 says which: a commit came after the review (VERIFY it, as VERIFY
-     step 4 says), or the PR carries an earlier verdict's marker. Either way say so
-     to the owner, open for review again so the PR carries the verdict of what
-     lands, and STOP. Never land a head no verdict covers.
+     step 4 says), or the PR carries an earlier verdict's marker. Either way open
+     for review again so the PR carries the verdict of what lands, run
+     `review-covers` again, and on exit 0 continue under the approval in force, as
+     in the bullet above (an approving GitHub review of the older head STOPS).
+     Never land a head no verdict covers.
 
 4. **Which landing path.** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode`
    reads main's active rules on GitHub:
@@ -170,7 +173,8 @@ were the PR's own fault or such a clash).
   spend that approval (step 4), and the queue still proves the merge result.
 - `git fetch origin main`, then `git merge-base --is-ancestor origin/main <SHA>`.
   Exit `1`: "Integrate main" below. When its `integrate` exits `1`, that section's
-  new verdict and STOP apply; the next landing starts here again.
+  new verdict applies, and this landing continues from step 3 under the approval
+  in force (an approving GitHub review of the older head STOPS).
 - Then run the pre-queue check on `HEAD` as it now is, unless it already passed on
   exactly that commit (this landing ran it on `git rev-parse HEAD`, or `HEAD` is
   `<SHA>` and the PR's validation evidence names `<SHA>` with a pass): the command
@@ -226,7 +230,9 @@ c. **The turn may end once the PR is queued.** Report it queued (7). The queue's
      merge-group run (`merge_group_run=<url>`): read it (`release-run.py reason
      <run-id>`). When the failure is this PR's, fix it on the branch, VERIFY the
      fix as VERIFY step 4 says, open for review again, and land again from step 3
-     under the same approval, which the removal did not spend. When it is not
+     under the approval in force, which the removal did not spend; an approving
+     GitHub review of the old head does not cover the fix's new head, so that
+     case STOPS after the report. When it is not
      this PR's (a flaky check, an infrastructure failure), report it and STOP. A
      group that failed for ANOTHER queued PR is rebuilt by GitHub with this one
      still queued: `await` keeps waiting then, it does not exit.
