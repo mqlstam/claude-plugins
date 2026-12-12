@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Wait until GitHub has settled a PR's mergeability for the commit just pushed.
 
-    python3 wait-mergeable.py <pr> --head <sha> [--repo owner/name] [--queue]
+    python3 wait-mergeable.py <pr> --head <sha> --repo owner/name [--queue]
 
 Run it with `run_in_background: true` and act on the completion notification.
 `--queue` when the base branch requires a merge queue (`merge-queue.py mode` exit 0).
+`--repo` is required: gh's default repository need not be the PR's (a fork, `gh repo
+set-default`), and a state read there belongs to another PR. `mode` prints `repo=`.
 
 Why: GitHub recomputes mergeability in the background after every push. Until it
 has, `mergeStateStatus` reads UNKNOWN, or still describes the PREVIOUS head, and a
@@ -36,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import time
@@ -59,10 +62,8 @@ SETTLED = {"CLEAN": 0, "HAS_HOOKS": 0, "DIRTY": 3, "BEHIND": 3, "BLOCKED": 4}
 SETTLED_QUEUE = {"CLEAN": 0, "HAS_HOOKS": 0, "BEHIND": 0, "DIRTY": 3}
 
 
-def read(pr: str, repo: str | None) -> dict | None:
-    cmd = ["gh", "pr", "view", pr, "--json", "state,mergeStateStatus,headRefOid"]
-    if repo:
-        cmd += ["--repo", repo]
+def read(pr: str, repo: str) -> dict | None:
+    cmd = ["gh", "pr", "view", pr, "--json", "state,mergeStateStatus,headRefOid", "--repo", repo]
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
@@ -75,7 +76,7 @@ def read(pr: str, repo: str | None) -> dict | None:
         return None
 
 
-def wait(pr: str, head: str, repo: str | None, deadline_s: float, poll_s: float,
+def wait(pr: str, head: str, repo: str, deadline_s: float, poll_s: float,
          clock=time.monotonic, sleep=time.sleep, queue: bool = False) -> tuple[int, str]:
     end = clock() + deadline_s
     settled = SETTLED_QUEUE if queue else SETTLED
@@ -102,11 +103,18 @@ def wait(pr: str, head: str, repo: str | None, deadline_s: float, poll_s: float,
         sleep(poll_s)
 
 
+def _repo(text: str) -> str:
+    # Never empty: gh reads an absent repository as its default one.
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", text):
+        raise argparse.ArgumentTypeError(f"{text!r} is not owner/name")
+    return text
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("pr")
     ap.add_argument("--head", required=True, help="the commit just pushed")
-    ap.add_argument("--repo")
+    ap.add_argument("--repo", required=True, type=_repo, help="owner/name of the PR's repository (`mode` prints it)")
     ap.add_argument("--deadline-s", type=float, default=DEADLINE_S)
     ap.add_argument("--poll-s", type=float, default=POLL_S)
     ap.add_argument("--queue", action="store_true",

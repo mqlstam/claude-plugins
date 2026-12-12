@@ -83,7 +83,9 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
      Never land a head no verdict covers.
 
 4. **Which landing path.** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode`
-   reads main's active rules on GitHub:
+   reads main's active rules on GitHub. It prints `repo=<REPO>`: every
+   `wait-mergeable.py`, `await` and `dequeue` below takes `--repo <REPO>`, so it reads
+   the PR's own repository and never gh's default one:
    - `0` `merge_queue=required` → land through the queue: "Land through the merge
      queue" below replaces steps 4 to 6, then continue at (7).
    - `1` `merge_queue=none` → land directly, steps 4 to 6 as they stand.
@@ -93,7 +95,7 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
    recomputes mergeability after every push; a merge in that window was answered
    "merge conflicts" for a branch without any, and push-to-merge reached a p90 of
    26.6 min. With `run_in_background: true`:
-   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/wait-mergeable.py <PR> --head <SHA>`
+   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/wait-mergeable.py <PR> --head <SHA> --repo <REPO>`
    and act on its completion notification (do not poll it, do not `sleep`; its
    completion wakes you even after the turn ended, so carry on from it). It
    counts a state only once `headRefOid` is `<SHA>`, and stops at 180 s (six of
@@ -198,7 +200,7 @@ were the PR's own fault or such a clash).
 
 a. **Settle**, in the background (`run_in_background: true`), acting on its
    completion notification (its completion wakes you; carry on from it in that turn):
-   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/wait-mergeable.py <PR> --head <SHA> --queue`.
+   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/wait-mergeable.py <PR> --head <SHA> --queue --repo <REPO>`.
    - `0` `CLEAN` / `HAS_HOOKS` / `BEHIND` → enqueue (b).
    - `3` `DIRTY` → conflicts, which the queue cannot build: "Integrate main" below,
      push as open-for-review step 4 does, set `<SHA>`, `review-covers <PR>` again,
@@ -219,7 +221,7 @@ b. **Enqueue:** `gh pr merge <PR> --squash --match-head-commit <SHA>`, the same
 c. **The turn may end once the PR is queued.** Report it queued (7). The queue's
    verdict comes from a background command (`run_in_background: true`), never a
    foreground wait; its completion wakes you, so carry on from it in that turn:
-   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py await <PR> --head <SHA> --slice-min 9`.
+   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py await <PR> --head <SHA> --slice-min 9 --repo <REPO>`.
    Its bound is derived from the queue: each group ahead and this PR's own may run
    to the queue's check timeout once. Its last line and exit:
    - `0` `merged=<M>` → the queue landed it; `<M>` is the commit on main. Read the
@@ -229,7 +231,9 @@ c. **The turn may end once the PR is queued.** Report it queued (7). The queue's
      with `--until <E>`, until another exit.
    - `3` `removed` → the PR left the queue without merging. It names the failing
      merge-group run (`merge_group_run=<url>`): read it (`release-run.py reason
-     <run-id>`). When the failure is this PR's, fix it on the branch, VERIFY the
+     <run-id>`). `merge_group_runs=running` (the group's runs had not finished) or
+     `unread` → no cause is known yet: read the group's runs once they end
+     (`gh run list --event merge_group -R <REPO>`) before deciding whose failure it is. When the failure is this PR's, fix it on the branch, VERIFY the
      fix as VERIFY step 4 says, open for review again, and land again from step 3
      under the approval in force, which the removal did not spend; an approving
      GitHub review of the old head does not cover the fix's new head, so with no other approval that
@@ -240,19 +244,22 @@ c. **The turn may end once the PR is queued.** Report it queued (7). The queue's
    - `4` `head_moved` → someone pushed to the branch. Its auto-merge may still
      be on, and the PR-side check passes at once, so the unreviewed head could
      enter the queue and merge after you stop: first
-     `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py dequeue <PR>`, then STOP
+     `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py dequeue <PR> --repo <REPO>`, then STOP
      and report, as for an unreviewed head. A `dequeue` that exits `2` is run
      again once; a second `2` → the report says first that the unreviewed head
-     may still land, and names `dequeue <PR>` as the owner's step.
-   - `5` `NOT MERGED` → report the entry's state and position it names, and STOP:
-     the PR is still queued and nothing is done.
-   - `2` → GitHub could not be read: run the same command again (with the
-     `--until <E>` it printed, if any). When it answers `2` again, report it and
-     STOP: the PR is queued and its approval charged until it merges or leaves.
+     may still land, and names `dequeue <PR> --repo <REPO>` as the owner's step.
+   - `5` `merge not observed` → report the entry's state and position it names (as
+     last read), and STOP: the bound passed without a read that saw the merge, and
+     nothing is done.
+   - `2` `unread` → GitHub did not answer (every read of the PR in the slice, or the
+     queue's configuration at the first call), so nothing about the PR is known: run
+     the same command again (with the `--until <E>` it printed, if any). When it
+     answers `2` again, report it and STOP: the PR's state is unknown (queued, merged
+     or removed), and its approval stays charged until someone reads it.
 
 **Never push to a branch while its PR is queued**: a push evicts it from the queue
 (and a later merge would carry an unreviewed head). First
-`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py dequeue <PR>`, which takes it
+`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py dequeue <PR> --repo <REPO>`, which takes it
 out and turns its auto-merge off; then push, and land again from step 3.
 
 ## Integrate main

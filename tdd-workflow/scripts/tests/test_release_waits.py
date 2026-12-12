@@ -56,7 +56,7 @@ class WaitMergeableTest(unittest.TestCase):
         old = wm.read
         wm.read = answers(seq)
         try:
-            return wm.wait("12", HEAD, None, deadline, poll, clock=clock.now, sleep=clock.sleep), clock.t
+            return wm.wait("12", HEAD, "o/r", deadline, poll, clock=clock.now, sleep=clock.sleep), clock.t
         finally:
             wm.read = old
 

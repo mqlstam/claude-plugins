@@ -10,10 +10,13 @@ import importlib.util
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -182,7 +185,7 @@ class RunTest(Base):
 
     def test_git_push_uses_the_credential_helper_over_https(self):
         argv, env = self.planned("git", "push", "-u", "origin", "t3/feature")
-        self.assertEqual(argv, ["git", "push", "-u", "origin", "t3/feature"])
+        self.assertEqual(argv, ["git", "push", "--no-follow-tags", "-u", "origin", "t3/feature"])
         pairs = [(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"]) for i in range(int(env["GIT_CONFIG_COUNT"]))]
         helpers = [v for k, v in pairs if k == "credential.https://github.com.helper"]
         # An empty value first resets the user's own helpers (git-config(1), credential.helper).
@@ -225,6 +228,282 @@ class RunTest(Base):
         self.assertEqual(out.stdout.strip(), "gh ran as the user")
         status = subprocess.run([sys.executable, str(SCRIPT), "status"], env=env, capture_output=True, text=True)
         self.assertIn("no agent App", status.stdout)
+
+
+class Fixes1223Test(Base):
+    """1.22.3: the wrapper's child and its openssl are bounded; its push carries no tag."""
+
+    def fake_on_path(self, name, body):
+        bindir = Path(self.tmp.name) / "bin"
+        bindir.mkdir(exist_ok=True)
+        fake = bindir / name
+        fake.write_text(f"#!{sys.executable}\n{body}\n")
+        fake.chmod(0o755)
+        return {"PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"}
+
+    def test_a_hung_child_is_stopped_at_the_bound(self):
+        env = self.fake_on_path("gh", "import time\ntime.sleep(20)")
+        env[tok.agent_app.CONFIG_ENV] = str(Path(self.tmp.name) / "absent.json")
+        start = time.monotonic()
+        with unittest.mock.patch.dict(os.environ, env), \
+                unittest.mock.patch.object(tok, "RUN_TIMEOUT_S", 1, create=True), \
+                unittest.mock.patch("sys.stdout", io.StringIO()), \
+                unittest.mock.patch("sys.stderr", io.StringIO()) as err:
+            code = tok.main(["run", "gh", "pr", "view", "12"])
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertEqual(code, 124)
+        self.assertIn("did not finish within 1 s", err.getvalue())
+
+    def cli(self, env, *argv, **kwargs):
+        env = {**os.environ, **env, tok.agent_app.CONFIG_ENV: str(Path(self.tmp.name) / "absent.json")}
+        return subprocess.Popen([sys.executable, str(SCRIPT), "run", *argv], env=env, **kwargs)
+
+    def test_the_child_has_the_callers_stdin_stdout_and_exit(self):
+        # `gh pr edit 12 --body-file -` reads the body from stdin; output passes as bytes.
+        env = self.fake_on_path("gh", "import sys\nbody = sys.stdin.buffer.read()\n"
+                                      "sys.stdout.buffer.write(b'got ' + body + b'\\xff')\n"
+                                      "print('err', file=sys.stderr)\nsys.exit(3)")
+        child = self.cli(env, "gh", "pr", "edit", "12", "--body-file", "-", stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        out, err = child.communicate(b"the body", timeout=30)
+        self.assertEqual((child.returncode, out, err), (3, b"got the body\xff", b"err\n"))
+
+    def pid_after(self, path, deadline=10):
+        end = time.monotonic() + deadline
+        while time.monotonic() < end:
+            if path.exists() and path.read_text().strip():
+                return int(path.read_text())
+            time.sleep(0.05)
+        self.fail("the child never started")
+
+    @staticmethod
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        # A zombie still answers kill(0): read its state where the system shows it.
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1]
+        except OSError:  # it ended while being read, or there is no /proc
+            return not sys.platform.startswith("linux")  # gone on Linux; no /proc elsewhere
+        return not state.startswith("Z")
+
+    def gone(self, *pids):
+        end = time.monotonic() + 5
+        while any(self.alive(p) for p in pids) and time.monotonic() < end:
+            time.sleep(0.05)
+        return not any(self.alive(p) for p in pids)
+
+    def hook_like(self, pids):
+        """A fake gh that starts a grandchild (a hook, git's ssh) and waits on it."""
+        return self.fake_on_path("gh", "import os, subprocess, sys, time\n"
+                                       "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                                       f"open({str(pids)!r}, 'w').write(f'{{os.getpid()}} {{g.pid}}')\n"
+                                       "time.sleep(30)")
+
+    def pids_after(self, path):
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            if path.exists() and len(path.read_text().split()) == 2:
+                return [int(p) for p in path.read_text().split()]
+            time.sleep(0.05)
+        self.fail("the child never started")
+
+    def test_a_cancelled_command_group_takes_the_whole_tree(self):
+        # The Bash tool cancels a command by killing its process group: the wrapper's
+        # child and what that child started are in it.
+        pids = Path(self.tmp.name) / "pids"
+        wrapper = self.cli(self.hook_like(pids), "gh", "pr", "view", "12", start_new_session=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        tree = self.pids_after(pids)
+        os.killpg(wrapper.pid, signal.SIGKILL)
+        wrapper.wait(timeout=10)
+        self.assertTrue(self.gone(*tree), "a process the command started outlived its group's cancellation")
+
+    def test_the_bound_ends_the_childs_whole_tree(self):
+        pids = Path(self.tmp.name) / "pids"
+        env = self.hook_like(pids)
+        script = (f"import sys\nsys.path.insert(0, {str(SCRIPT.parent)!r})\nimport bounded\n"
+                  "sys.exit(bounded.run_attached(['gh'], 2))\n")
+        wrapper = subprocess.Popen([sys.executable, "-c", script], env={**os.environ, **env},
+                                   stderr=subprocess.DEVNULL)
+        tree = self.pids_after(pids)
+        self.assertEqual(wrapper.wait(timeout=20), 124)
+        self.assertTrue(self.gone(*tree), "a process the command started outlived the bound")
+
+    @unittest.skipUnless(os.path.isdir("/proc/self"), "the tree is read from /proc where there is one")
+    def test_the_bound_ends_the_tree_without_ps(self):
+        # A minimal Linux has no `ps`: a grandchild (git's ssh) holding the caller's pipe
+        # must still end at the bound, or the caller waits on it.
+        pids = Path(self.tmp.name) / "pids"
+        env = self.hook_like(pids)
+        env["PATH"] = env["PATH"].split(os.pathsep)[0]  # the fake gh's directory only: no ps
+        script = (f"import sys\nsys.path.insert(0, {str(SCRIPT.parent)!r})\nimport bounded\n"
+                  "sys.exit(bounded.run_attached(['gh'], 1))\n")
+        start = time.monotonic()
+        wrapper = subprocess.Popen([sys.executable, "-c", script], env={**os.environ, **env},
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        wrapper.communicate(timeout=40)  # returns at EOF: when the last holder of the pipe is gone
+        self.assertEqual(wrapper.returncode, 124)
+        self.assertLess(time.monotonic() - start, 10, "a grandchild held the caller's pipe past the bound")
+
+    def test_a_prompt_killed_at_the_bound_leaves_the_terminal_as_it_was(self):
+        import fcntl
+        import pty
+        import termios
+        env = self.fake_on_path("gh", "import os, termios, time\nfd = os.open('/dev/tty', os.O_RDWR)\n"
+                                      "a = termios.tcgetattr(fd)\na[3] &= ~termios.ECHO\n"
+                                      "termios.tcsetattr(fd, termios.TCSANOW, a)\ntime.sleep(30)")
+        leader, follower = pty.openpty()
+
+        def take_terminal():
+            os.setsid()
+            fcntl.ioctl(follower, termios.TIOCSCTTY, 0)
+
+        script = (f"import sys\nsys.path.insert(0, {str(SCRIPT.parent)!r})\nimport bounded\n"
+                  "sys.exit(bounded.run_attached(['gh'], 2))\n")
+        wrapper = subprocess.Popen([sys.executable, "-c", script], env={**os.environ, **env}, stdin=follower,
+                                   stdout=follower, stderr=follower, preexec_fn=take_terminal)
+        try:
+            self.assertEqual(wrapper.wait(timeout=20), 124)
+            self.assertTrue(termios.tcgetattr(follower)[3] & termios.ECHO, "echo was left off")
+        finally:
+            os.close(follower)
+            os.close(leader)
+
+    def test_a_background_job_at_the_bound_is_not_stopped_by_its_terminal(self):
+        import fcntl
+        import pty
+        import termios
+        env = self.fake_on_path("gh", "import time\ntime.sleep(30)")
+        inner = (f"import sys\nsys.path.insert(0, {str(SCRIPT.parent)!r})\nimport bounded\n"
+                 "sys.exit(bounded.run_attached(['gh'], 1))\n")
+        # The session leader keeps the terminal's foreground; the wrapper runs as a
+        # background job (`… &` in a shell).
+        leader_script = ("import os, subprocess, sys\n"
+                         f"job = subprocess.Popen([sys.executable, '-c', {inner!r}], preexec_fn=lambda: os.setpgid(0, 0))\n"
+                         "try:\n    print(job.wait(timeout=15), flush=True)\n"
+                         "except subprocess.TimeoutExpired:\n    job.kill()\n    print('stopped', flush=True)\n")
+        leader, follower = pty.openpty()
+
+        def take_terminal():
+            os.setsid()
+            fcntl.ioctl(follower, termios.TIOCSCTTY, 0)
+
+        result = Path(self.tmp.name) / "result"
+        with open(result, "w") as out:
+            shell = subprocess.Popen([sys.executable, "-c", leader_script], env={**os.environ, **env},
+                                     stdin=follower, stdout=out, stderr=subprocess.DEVNULL,
+                                     preexec_fn=take_terminal)
+            try:
+                shell.wait(timeout=30)
+            finally:
+                os.close(follower)
+                os.close(leader)
+        self.assertEqual(result.read_text().strip(), "124")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "PR_SET_PDEATHSIG is Linux's")
+    def test_on_linux_a_wrapper_killed_alone_takes_its_child(self):
+        pids = Path(self.tmp.name) / "pids"
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            pids.unlink(missing_ok=True)
+            wrapper = self.cli(self.hook_like(pids), "gh", "pr", "view", "12", stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+            child, _grandchild = self.pids_after(pids)
+            wrapper.send_signal(sig)
+            wrapper.wait(timeout=10)
+            self.assertTrue(self.gone(child), f"the child outlived a {sig.name} of the wrapper alone")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "PR_SET_PDEATHSIG is Linux's")
+    def test_a_child_whose_parent_died_before_the_death_signal_never_runs(self):
+        root = Path(self.tmp.name)
+        pidfile, ran = root / "child.pid", root / "ran"
+        script = (f"import os, sys, time\nsys.path.insert(0, {str(SCRIPT.parent)!r})\n"
+                  "import bounded\nreal = bounded._tie_to\n"
+                  "def slow(*args):\n"
+                  f"    open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n    time.sleep(1)\n"
+                  "    real(*args)\n"
+                  "bounded._tie_to = slow\n"
+                  f"bounded.run_attached(['touch', {str(ran)!r}], 60)\n")
+        wrapper = subprocess.Popen([sys.executable, "-c", script])
+        pid = self.pid_after(pidfile)
+        wrapper.kill()
+        wrapper.wait(timeout=10)
+        self.gone(pid)
+        self.assertFalse(ran.exists(), "the command ran after its wrapper was killed")
+
+    def test_ctrl_c_at_a_terminal_reaches_the_child_and_the_callers_handling(self):
+        # A terminal sends Ctrl-C to its foreground process group.
+        root = Path(self.tmp.name)
+        pidfile = root / "child.pid"
+        script = (f"import sys\nsys.path.insert(0, {str(SCRIPT.parent)!r})\nimport bounded\n"
+                  "try:\n"
+                  f"    bounded.run_attached([sys.executable, '-c', \"import os, time; open({str(pidfile)!r}, 'w')"
+                  ".write(str(os.getpid())); time.sleep(30)\"], 60)\n"
+                  "except KeyboardInterrupt:\n    print('caught', flush=True)\n"
+                  "finally:\n    print('finally', flush=True)\n")
+        caller = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True,
+                                  start_new_session=True)
+        pid = self.pid_after(pidfile)
+        os.killpg(caller.pid, signal.SIGINT)
+        out, _ = caller.communicate(timeout=20)
+        self.assertEqual((caller.returncode, out), (0, "caught\nfinally\n"))
+        self.assertTrue(self.gone(pid), "the child outlived the Ctrl-C")
+
+    def test_the_child_keeps_the_callers_terminal(self):
+        # git's SSH passphrase prompt opens /dev/tty: the child must still have it.
+        import pty
+        import termios
+        import fcntl
+        root = Path(self.tmp.name)
+        marker = root / "tty"
+        env = self.fake_on_path("gh", "try:\n    open('/dev/tty', 'w').close()\n    r = 'tty'\n"
+                                      "except OSError as e:\n    r = f'no tty: {e}'\n"
+                                      f"open({str(marker)!r}, 'w').write(r)")
+        env[tok.agent_app.CONFIG_ENV] = str(root / "absent.json")
+        leader, follower = pty.openpty()
+
+        def take_terminal():
+            os.setsid()
+            fcntl.ioctl(follower, termios.TIOCSCTTY, 0)
+
+        wrapper = subprocess.Popen([sys.executable, str(SCRIPT), "run", "gh", "pr", "view", "12"],
+                                   env={**os.environ, **env}, stdin=follower, stdout=follower, stderr=follower,
+                                   preexec_fn=take_terminal)
+        try:
+            self.assertEqual(wrapper.wait(timeout=20), 0)
+        finally:
+            os.close(follower)
+            os.close(leader)
+        self.assertEqual(marker.read_text(), "tty")
+
+    def test_a_hung_openssl_is_stopped_at_its_bound(self):
+        env = self.fake_on_path("openssl", "import time\ntime.sleep(20)")
+        start = time.monotonic()
+        with unittest.mock.patch.dict(os.environ, env), \
+                unittest.mock.patch.object(tok, "OPENSSL_TIMEOUT_S", 1, create=True):
+            with self.assertRaises(tok.TokenError):
+                tok.app_jwt(self.config, NOW)
+        self.assertLess(time.monotonic() - start, 10)
+
+    def test_a_branch_push_carries_no_tag_under_push_follow_tags(self):
+        root = Path(self.tmp.name)
+        remote, work = root / "remote.git", root / "work"
+        git = lambda *a, cwd=work: subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True)  # noqa: E731
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+        subprocess.run(["git", "init", "-q", "-b", "t3/feature", str(work)], check=True)
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "tag", "-a", "deploy-20261213", "-m", "t")
+        git("config", "push.followTags", "true")
+        git("remote", "add", "origin", str(remote))
+        env = {**os.environ, tok.agent_app.CONFIG_ENV: str(root / "absent.json")}
+        out = subprocess.run([sys.executable, str(SCRIPT), "run", "git", "push", "-q", "origin", "t3/feature"],
+                             cwd=work, env=env, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        refs = subprocess.run(["git", "for-each-ref", "--format=%(refname)"], cwd=remote, check=True,
+                              capture_output=True, text=True).stdout.split()
+        self.assertEqual(refs, ["refs/heads/t3/feature"])
 
 
 if __name__ == "__main__":
