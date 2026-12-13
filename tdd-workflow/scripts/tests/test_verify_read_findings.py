@@ -25,7 +25,7 @@ sys.path.insert(0, str(HERE))
 from test_verify_publish import _FakeHTTPResponse, _run_world, vs, vv  # noqa: E402
 import bounded  # noqa: E402  (the scripts directory, put on the path by the line above)
 from server import NotFound as HarnessNotFound, Unread as HarnessUnread  # noqa: E402
-from world import World, commit as hcommit  # noqa: E402
+from world import World, commit as hcommit, edit as hedit  # noqa: E402
 from server import git as hgit, tree as htree  # noqa: E402
 
 
@@ -748,13 +748,14 @@ class CureTest(unittest.TestCase):
             w.review(fix, after=full)  # the plain delta: it continues the review from before the merge
             reason = refused(w, fix)
             self.assertTrue(reason.endswith(
-                f"the review that would be accepted: `review-start --delta --from {merge}` "
+                f"the review that would be accepted: `review-start --delta --from {merge} --commit {fix}` "
                 "(the nearest covered commit under it)"), reason)
 
         def an_uncovered_head(w: World):
             head = w.change(w.base, "H", {"f": "unread"})
             reason = refused(w, head)
-            self.assertTrue(reason.endswith("the review that would be accepted: `review-start --full`"), reason)
+            self.assertTrue(reason.endswith(
+                f"the review that would be accepted: `review-start --full --commit {head}`"), reason)
 
         def a_behind_clone(w: World):
             # History A of the first read: main moves L -> M; the feature is built on M in a
@@ -765,10 +766,101 @@ class CureTest(unittest.TestCase):
             w.review(head)
             reason = refused(w, head)
             self.assertTrue(reason.endswith(
-                "the review that would be accepted: `git fetch origin`, then `review-start --full` "
+                f"the review that would be accepted: `git fetch origin`, then `review-start --full --commit {head}` "
                 f"(this clone's origin/HEAD gives base {w.base[:12]}, the server's is {m[:12]})"), reason)
 
         for flow in (a_chain_below_a_covered_merge, an_uncovered_head, a_behind_clone):
+            with self.subTest(flow.__name__):
+                _run_world(flow)
+
+    def test_the_named_review_makes_the_same_publish_publish(self):
+        """D2 and D3 of the delta read: the cure is the cheapest review the rule accepts (an
+        open NEEDS_FIX's delta, the integration review of an edited merge, a delta from the
+        nearest covered commit, a full review), it names `--commit <H>` when `publish` was
+        given a commit, and following it through the real `review-start` and `review-end`
+        makes the same `publish` publish (§4 "A refusal names the cure", INTERFACE "The cure
+        holds")."""
+        script = str(HERE.parent / "verify-state.py")
+
+        def state(w, *args):
+            return subprocess.run([sys.executable, script, *args], cwd=w.dev, capture_output=True, text=True)
+
+        def publish(w, head):
+            return vv.publish_cli(str(w.dev), head, server=w.server, repo="o/r")
+
+        def refused(w, head):
+            code, lines = publish(w, head)
+            self.assertEqual(code, 3, lines)
+            return lines[0].split("the review that would be accepted: ", 1)[1]
+
+        def follow(w, head, cure):
+            for command in re.findall(r"`((?:review-start|git) [^`]*)`", cure):
+                argv = command.split()
+                if argv[0] == "git":
+                    hgit(w.dev, *argv[1:])
+                    continue
+                started = state(w, *argv)
+                self.assertEqual(started.returncode, 0, started.stdout)
+                rid = re.search(r"^review ([0-9a-f]{16}) ", started.stdout, re.M).group(1)
+                ended = state(w, "review-end", rid, "READY", "--reviewer", "native")
+                self.assertEqual(ended.returncode, 0, ended.stdout)
+            code, lines = publish(w, head)
+            self.assertEqual(code, 0, lines)
+
+        def here(w: World):
+            # Receipts the real `review-end` writes state this machine's real identifier.
+            w.machines[w.dev] = vv.read_machine_id()
+
+        def a_fetched_head_not_checked_out(w: World):
+            here(w)
+            head = w.change(w.base, "H", {"f": "pr-head"})
+            w.send(head, branch="their-branch")
+            cure = refused(w, head)
+            self.assertEqual(cure, f"`review-start --full --commit {head}`")
+            follow(w, head, cure)
+
+        def an_open_needs_fix_after_its_fix(w: World):
+            here(w)
+            a = w.change(w.base, "A", {"f": "v1"})
+            full = w.review(a, "NEEDS_FIX")
+            b = w.change(a, "B", {"f": "v2"})
+            w.send(b, branch="feat")
+            cure = refused(w, b)
+            self.assertEqual(
+                cure, f"`review-start --delta {full} --commit {b}` (it continues review {full}, which ended NEEDS_FIX)")
+            follow(w, b, cure)
+
+        def an_edited_merge_of_main(w: World):
+            here(w)
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            tip = w.on_main({"m": "main-m"})
+            clean = w.clean(a, tip)
+            merge = hcommit(w.dev, "merge edited", hedit(w.dev, clean, {"g": "hand-edit"}), a, tip)
+            w.send(merge, branch="feat")
+            cure = refused(w, merge)
+            self.assertEqual(
+                cure, f"`review-start --integration --commit {merge}` (git's own merge of its parents differs from it)")
+            follow(w, merge, cure)
+
+        def a_rebase_takes_a_full_review(w: World):
+            here(w)
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            tip = w.on_main({"m": "main-m"})
+            # The same change made again on the moved main: a rebase after its review.
+            moved = w.change(tip, "A rebased", {"f": "v1-onto-m"})
+            w.send(moved, branch="feat")
+            cure = refused(w, moved)
+            self.assertEqual(cure, f"`review-start --full --commit {moved}`")
+            follow(w, moved, cure)
+
+        for flow in (
+            a_fetched_head_not_checked_out,
+            an_open_needs_fix_after_its_fix,
+            an_edited_merge_of_main,
+            a_rebase_takes_a_full_review,
+        ):
             with self.subTest(flow.__name__):
                 _run_world(flow)
 

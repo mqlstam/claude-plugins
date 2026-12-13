@@ -1528,6 +1528,92 @@ def _evaluate_covers(
     return _covers_at(sandbox, receipts, commit, base, MERGE_DEPTH, {}, set(), {})
 
 
+def _covered_if_ready(
+    sandbox: _Sandbox, receipts: dict[str, _Receipt], request: dict, commit: str, base: str
+) -> _Coverage:
+    """The rule asked about a review not yet read (§4): is `commit` covered at `base` if the
+    review `request` describes, in review-start's shape, ended READY? review-start asks it of
+    its own review, and a refusal of each review it could name."""
+    # Named so, not by an id: no receipt of it exists, and the reason may name it.
+    this_review = _receipt_of("(this review)", request, {"tree": request.get("tree"), "verdict": "READY"})
+    if this_review is None:
+        return _not_covered("this review's request is not one the rule reads")
+    return _evaluate_covers(sandbox, {**receipts, this_review.id: this_review}, commit, base)
+
+
+def _cure_candidates(
+    sandbox: _Sandbox, receipts: dict[str, _Receipt], head: str, base: str, flag: str
+):
+    """The reviews a refusal of `head` at `base` could name, cheapest first (§4, "A refusal
+    names the cure"), each as (review-start's request, its command, why it is that one).
+    A generator: a later candidate is computed only when the rule refused every earlier one."""
+    tree = sandbox.tree_of(head)
+    base_tree = sandbox.tree_of(base)
+    ok, line = sandbox.ancestors_between(base, head)
+    line = line if ok else []
+
+    # A delta continuing the newest NEEDS_FIX on head's line that no review settled: one a
+    # READY review continues as the read chain reads it (a delta, or a re-read) is settled.
+    on_line = {anc_tree for _anc, anc_tree in line}
+    settled: set[str] = set()
+    for r in receipts.values():
+        if r.verdict == "READY" and not r.withdrawn:
+            link = receipts.get(r.predecessor or "")
+            if link is not None and _can_follow(link, r):
+                settled.add(link.id)
+            settled.update(_reread_lineage(receipts, r)[:-1])
+    open_links = [
+        r
+        for r in receipts.values()
+        if r.verdict == "NEEDS_FIX"
+        and r.kind in ("full", "delta")
+        and not r.withdrawn
+        and r.tree in on_line
+        and r.id not in settled
+    ]
+    if open_links:
+        link = max(open_links, key=lambda r: (r.ended, r.id))
+        # review-start makes it a re-read when nothing changed since the link.
+        start = link.base if link.tree == tree else link.tree
+        yield (
+            {"kind": "delta", "tree": tree, "base": start, "predecessor": link.id},
+            f"review-start --delta {link.id}{flag}",
+            f"it continues review {link.id}, which ended NEEDS_FIX",
+        )
+
+    # The integration review of a merge that is not git's own clean merge of its parents.
+    parents = sandbox.parents_of(head)
+    if parents is not None and len(parents) == 2:
+        ok_m, clean, merged = sandbox.merge_two_parents(*parents)
+        if ok_m and merged is not None and not (clean and merged == tree):
+            yield (
+                {"kind": "integration", "tree": tree, "base": merged, "merge": head, "parents": list(parents)},
+                f"review-start --integration{flag}",
+                "git's own merge of its parents differs from it",
+            )
+
+    # A delta from the nearest commit under head that rule 1b could start from.
+    memo: dict[tuple[str, str], _Coverage] = {}
+    in_progress: set[tuple[str, str]] = set()
+    chain_cache: dict[tuple[str, str], list[str] | None] = {}
+    for anc_commit, anc_tree in reversed(line):
+        if anc_commit == head:
+            continue
+        anc_mb = sandbox.unique_merge_base(anc_commit, base)
+        if anc_mb is None or sandbox.tree_of(anc_mb) != base_tree:
+            continue
+        cov = _covers_at(sandbox, receipts, anc_commit, anc_mb, MERGE_DEPTH, memo, in_progress, chain_cache)
+        if cov.covered:
+            yield (
+                {"kind": "delta", "tree": tree, "base": anc_tree},
+                f"review-start --delta --from {anc_commit}{flag}",
+                "the nearest covered commit under it",
+            )
+            break
+
+    yield ({"kind": "full", "tree": tree, "base": base_tree}, f"review-start --full{flag}", None)
+
+
 def _cure(
     sandbox: _Sandbox,
     receipts: dict[str, _Receipt],
@@ -1536,36 +1622,41 @@ def _cure(
     *,
     full_base: str | None,
     tracking_ref: str | None,
+    named_commit: str | None,
 ) -> str:
-    """The review that would be accepted for `head` at `base`, from what the rule finds (§4).
+    """What a refusal of `head` at `base` says to do (§4, "A refusal names the cure"): the
+    first of `_cure_candidates` the rule accepts, or why it accepts none.
 
-    The nearest commit under `head` that rule 1b could start from (its base's tree is
-    `base`'s, and it is covered) names a delta from it; none names a full review, with
-    `git fetch origin` first when the base a full review takes here (`full_base`) is not
-    `base`.
+    The command carries `--commit <named_commit>` when review-start would otherwise read
+    another commit. `git fetch origin` comes first when the merge base review-start asks at
+    here (`full_base`) is not `base`, and with `git remote set-head` when the clone tracks
+    no main.
     """
-    base_tree = sandbox.tree_of(base)
-    memo: dict[tuple[str, str], _Coverage] = {}
-    in_progress: set[tuple[str, str]] = set()
-    chain_cache: dict[tuple[str, str], list[str] | None] = {}
-    ok, ancestors = sandbox.ancestors_between(base, head)
-    for anc_commit, _anc_tree in reversed(ancestors if ok else []):
-        if anc_commit == head:
-            continue
-        anc_mb = sandbox.unique_merge_base(anc_commit, base)
-        if anc_mb is None or sandbox.tree_of(anc_mb) != base_tree:
-            continue
-        cov = _covers_at(sandbox, receipts, anc_commit, anc_mb, MERGE_DEPTH, memo, in_progress, chain_cache)
+    flag = f" --commit {named_commit}" if named_commit else ""
+    steps, why = "", None
+    if full_base != base:
+        steps = "`git fetch origin`, then "
+        if tracking_ref is None:
+            steps = "`git fetch origin`, `git remote set-head origin --auto`, then "
+            why = f"this clone tracks no main (`origin/HEAD` or `origin/main`), the server's base is {base[:12]}"
+        elif full_base is None:
+            why = (
+                f"this clone's {tracking_ref.removeprefix('refs/remotes/')} shares more than one merge "
+                f"base with it, the server's is {base[:12]}"
+            )
+        else:
+            why = (
+                f"this clone's {tracking_ref.removeprefix('refs/remotes/')} gives base {full_base[:12]}, "
+                f"the server's is {base[:12]}"
+            )
+    cov = _not_covered("no review was asked about")
+    for request, command, note in _cure_candidates(sandbox, receipts, head, base, flag):
+        cov = _covered_if_ready(sandbox, receipts, request, head, base)
         if cov.covered:
-            return f"`review-start --delta --from {anc_commit}` (the nearest covered commit under it)"
-    if full_base == base:
-        return "`review-start --full`"
-    tracked = (
-        f"this clone's {tracking_ref.removeprefix('refs/remotes/')} gives base {full_base[:12]}"
-        if tracking_ref and full_base
-        else "this clone tracks no main (`origin/HEAD` or `origin/main`) it shares one merge base with"
-    )
-    return f"`git fetch origin`, then `review-start --full` ({tracked}, the server's is {base[:12]})"
+            notes = "; ".join(n for n in (note, why) if n)
+            return f"the review that would be accepted: {steps}`{command}`" + (f" ({notes})" if notes else "")
+    # The last candidate is the full review: its reason is why no review is named.
+    return f"no review would be accepted here ({cov.reason})"
 
 
 def refusal_before_review(
@@ -1581,9 +1672,9 @@ def refusal_before_review(
     tracking_ref, tip = GitPort.tracking_tip(clone)
     if tip is None:
         return (
-            "this clone tracks no main (`origin/HEAD` or `origin/main`), so a review has no base "
-            "`publish` accepts: `git fetch origin`, `git remote set-head origin --auto`, then "
-            "`review-start --full`"
+            "this clone tracks no main (`origin/HEAD` or `origin/main`), so the rule cannot be asked "
+            "about this review at the base `publish` takes: `git fetch origin`, "
+            "`git remote set-head origin --auto`, then the same `review-start` again"
         )
     tree = request.get("tree")
     commit = head if sandbox.tree_of(head) == tree else sandbox.make_commit(str(tree), [head])
@@ -1599,17 +1690,21 @@ def refusal_before_review(
             "commit with more than one; merge the tracked main in first"
         )
     receipts = _load_receipts(sandbox.common_dir, machine=machine)
-    # Named so, not by its id: no receipt of it exists, and the refusal's reason may name it.
-    this_review = _receipt_of("(this review)", request, {"tree": tree, "verdict": "READY"})
-    if this_review is None:
-        return "this review's request is not one the rule reads"
-    cov = _evaluate_covers(sandbox, {**receipts, this_review.id: this_review}, commit, bases[0])
+    cov = _covered_if_ready(sandbox, receipts, request, commit, bases[0])
     if cov.covered:
         return None
-    cure = _cure(sandbox, receipts, commit, bases[0], full_base=bases[0], tracking_ref=tracking_ref)
+    cure = _cure(
+        sandbox,
+        receipts,
+        commit,
+        bases[0],
+        full_base=bases[0],
+        tracking_ref=tracking_ref,
+        named_commit=request.get("commitSnapshot"),
+    )
     return (
         f"a commit of this tree on {head[:12]} would not be covered if this review ended READY "
-        f"({cov.reason}); the review that would be accepted: {cure}"
+        f"({cov.reason}); {cure}"
     )
 
 
@@ -2090,9 +2185,15 @@ def _publish_core(
             tracking_ref, tip = GitPort.tracking_tip(clone)
             full_base = sandbox.unique_merge_base(head, tip) if tip else None
             cure = _cure(
-                sandbox, receipts, head, base_res.base, full_base=full_base, tracking_ref=tracking_ref
+                sandbox,
+                receipts,
+                head,
+                base_res.base,
+                full_base=full_base,
+                tracking_ref=tracking_ref,
+                named_commit=head if commit else None,
             )
-            msg = f"{msg}; the review that would be accepted: {cure}"
+            msg = f"{msg}; {cure}"
             nearest_id, nearest_paths = _nearest_receipt_diff(sandbox, receipts, sandbox.tree_of(head))
             return _PublishResult(
                 outcome="refused",
