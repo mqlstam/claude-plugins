@@ -67,6 +67,32 @@ def _clean_env() -> dict[str, str]:
     return env
 
 
+def _attach_branch_heads_if_absent(w: World) -> None:
+    """Until proof/harness/server.py gains branch_heads (owned by the suite writer), derive
+    branch heads from the bare server's refs/heads and non-fork open PRs so existing tests run."""
+    if hasattr(w.server, "branch_heads"):
+        return
+
+    def _branch_heads(commit_id: str) -> list[str]:
+        w.server.request("branch_heads")
+        out = hgit(w.remote, "for-each-ref", "--format=%(objectname) %(refname:short)", "refs/heads")
+        names = [
+            name
+            for line in out.splitlines()
+            if line
+            for oid, name in [line.split(" ", 1)]
+            if oid == commit_id
+        ]
+        if names:
+            return names
+        # Existing proof/harness/world.py pushes non-fork PR heads to refs/world/<sha>.
+        if any(pr.get("head") == commit_id and pr.get("head_in_repo") for pr in w.server.prs):
+            return [f"pr-{commit_id[:8]}"]
+        return []
+
+    w.server.branch_heads = _branch_heads
+
+
 def _run_world(builder, *, rule=vs, mutation=None, seed=0):
     saved = os.environ.copy()
     with tempfile.TemporaryDirectory(prefix="named-world-", dir="/tmp") as root:
@@ -76,6 +102,7 @@ def _run_world(builder, *, rule=vs, mutation=None, seed=0):
             os.environ.clear()
             os.environ.update(env)
             w = World(Path(root), seed, rule, mutation)
+            _attach_branch_heads_if_absent(w)
             builder(w)
             return w
         finally:
@@ -127,16 +154,26 @@ class RealMachineIdTest(unittest.TestCase):
 
 
 class AstPortBoundaryTest(unittest.TestCase):
-    """AST check (§11): only designated ports touch bounded/urllib/time; no raw subprocess or sleep;
-    sandbox git verbs are strictly from the plumbing allowlist; clone git calls are strictly the locating ones."""
+    """AST check (§4, §11): only designated ports touch bounded/urllib/time; no raw subprocess or
+    sleep; sandbox git verbs are strictly from the plumbing allowlist; the clone itself is asked
+    exactly the five locating things named in landing-v2.md §4 (held closed)."""
 
     PORT_OWNERS = {"read_machine_id", "GitPort", "_Sandbox", "TokenPort", "GitHubServer"}
     FORBIDDEN_ROOTS = {"subprocess", "urllib", "time", "bounded"}
-    ALLOWED_CLONE_VERBS = {"rev-parse", "config", "remote"}
+    EXPECTED_GITPORT_METHODS = {
+        "common_git_dir": ["git", "-c", "safe.directory=*", "rev-parse", "--git-common-dir"],
+        "resolve_head": ["git", "-c", "safe.directory=*", "rev-parse", "--verify", "HEAD^{commit}"],
+        "resolve_commit": ["git", "-c", "safe.directory=*", "rev-parse", "--verify"],
+        "origin_url": ["git", "-c", "safe.directory=*", "config", "--get", "remote.origin.url"],
+        "push_url": ["git", "-c", "safe.directory=*", "remote", "get-url", "--push", "origin"],
+    }
 
     def test_ports_and_git_verb_boundaries(self):
         source = (SCRIPTS / "verify_verdict.py").read_text(encoding="utf-8")
         tree = ast.parse(source, filename="verify_verdict.py")
+
+        # No string-sniffed "(404)" decisions anywhere in verify_verdict.py.
+        self.assertNotIn('"(404)"', source)
 
         # No `import subprocess` or `from subprocess import ...` anywhere in verify_verdict.py.
         for node in ast.walk(tree):
@@ -147,10 +184,52 @@ class AstPortBoundaryTest(unittest.TestCase):
                 self.assertNotEqual(node.module, "subprocess")
 
         # Check every top-level function and class.
+        gitport_methods_seen: set[str] = set()
+        config_readers: list[str] = []
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 owner = node.name
+
+                # Hold GitPort's method set and exact clone commands closed (§4 five things).
+                if owner == "GitPort" and isinstance(node, ast.ClassDef):
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            gitport_methods_seen.add(item.name)
+                            self.assertIn(
+                                item.name,
+                                self.EXPECTED_GITPORT_METHODS,
+                                f"unexpected GitPort method {item.name!r} widens clone calls",
+                            )
+                            expected_prefix = self.EXPECTED_GITPORT_METHODS[item.name]
+                            found_call = False
+                            for sub in ast.walk(item):
+                                if (
+                                    isinstance(sub, ast.Call)
+                                    and self._root_name(sub.func) == "bounded"
+                                    and sub.args
+                                    and isinstance(sub.args[0], ast.List)
+                                ):
+                                    elems = [
+                                        e.value for e in sub.args[0].elts
+                                        if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                                    ]
+                                    self.assertEqual(
+                                        elems[: len(expected_prefix)],
+                                        expected_prefix,
+                                        f"GitPort.{item.name} command drifted: {elems!r}",
+                                    )
+                                    found_call = True
+                            self.assertTrue(found_call, f"GitPort.{item.name} missing bounded.run call")
+
+                # Track every method/function that accesses `<dir> / "config"`.
                 for sub in ast.walk(node):
+                    if (
+                        isinstance(sub, ast.BinOp)
+                        and isinstance(sub.op, ast.Div)
+                        and isinstance(sub.right, ast.Constant)
+                        and sub.right.value == "config"
+                    ):
+                        config_readers.append(owner)
                     if isinstance(sub, ast.Call):
                         # Never call sleep anywhere in verify_verdict.py.
                         if isinstance(sub.func, ast.Attribute) and sub.func.attr == "sleep":
@@ -163,21 +242,20 @@ class AstPortBoundaryTest(unittest.TestCase):
                         if owner not in self.PORT_OWNERS and root in self.FORBIDDEN_ROOTS:
                             self.fail(f"non-port {owner} calls {root} at line {sub.lineno}")
 
-                        # Inside _Sandbox, every `self.git("<verb>", ...)` uses an allowed verb.
+                        # Inside _Sandbox, every `self.git("<verb>", ...)` uses an allowed verb,
+                        # and no bounded.run passes cwd=clone.
                         if owner == "_Sandbox" and isinstance(sub.func, ast.Attribute) and sub.func.attr == "git":
                             if sub.args and isinstance(sub.args[0], ast.Constant) and isinstance(sub.args[0].value, str):
                                 self.assertIn(sub.args[0].value, vv.SANDBOX_GIT_VERBS, f"line {sub.lineno}")
+                        if owner == "_Sandbox" and root == "bounded":
+                            for kw in sub.keywords:
+                                if kw.arg == "cwd" and isinstance(kw.value, ast.Name):
+                                    self.assertNotEqual(kw.value.id, "clone")
 
-                        # Inside GitPort, every `bounded.run(["git", ...])` uses only locating verbs.
-                        if owner == "GitPort" and root == "bounded" and sub.args and isinstance(sub.args[0], ast.List):
-                            elems = [
-                                e.value for e in sub.args[0].elts
-                                if isinstance(e, ast.Constant) and isinstance(e.value, str)
-                            ]
-                            self.assertGreaterEqual(len(elems), 2)
-                            self.assertEqual(elems[0], "git")
-                            verb = next((e for e in elems[1:] if not e.startswith("-") and "=" not in e), None)
-                            self.assertIn(verb, self.ALLOWED_CLONE_VERBS, f"GitPort verb {verb!r} at line {sub.lineno}")
+        self.assertEqual(gitport_methods_seen, set(self.EXPECTED_GITPORT_METHODS))
+        # The 4th thing asked of the clone is reading common_dir / "config" for objectformat,
+        # and only _Sandbox does it.
+        self.assertEqual(config_readers, ["_Sandbox"])
 
     @staticmethod
     def _root_name(expr: ast.AST) -> str | None:
@@ -487,6 +565,7 @@ class NamedTestsSection11Test(unittest.TestCase):
                 os.environ.clear()
                 os.environ.update(env)
                 w1 = World(Path(root_td), 7, vs, None, reader_shift=1)
+                _attach_branch_heads_if_absent(w1)
                 flow(w1)
             finally:
                 os.environ.clear()
@@ -548,12 +627,154 @@ class NamedTestsSection11Test(unittest.TestCase):
 
     def test_fork_head(self):
         def flow(w: World):
+            # 1. Fork PR head: compare answers, pulls is empty (S6), branch_heads is empty -> refused, no POST.
             a = w.change(w.base, "A", {"f": "v1"})
             w.review(a)
-            ans = w.publish(a, fork=True)
+            w.send(a)  # refs/world/<a> only (not under refs/heads/)
+            orig_pulls = w.server.pulls
+            w.server.pulls = lambda _c: []
+            w.server.branch_heads = lambda _c: []
+            ans = vs.publish(str(w.dev), a, w.server, machine="desktop")
             self.assertEqual(ans["outcome"], "refused")
             self.assertFalse(ans["posted"])
-            self.assertIn("fork", ans["reason"])
+            self.assertIn("not the head of a branch of R", ans["reason"])
+            self.assertIn("push the branch to R, then `publish` again", ans["reason"])
+            self.assertIsNone(w.server.verdict(a))
+            w.server.pulls = orig_pulls
+
+            # 2. Commit strictly under a branch's head: branch moved on -> branch_heads is empty -> refused, no POST.
+            b = w.change(a, "B", {"f": "v2"})
+            w.send(b, branch="feature")
+            w.server.branch_heads = lambda c: ["feature"] if c == b else []
+            ans2 = vs.publish(str(w.dev), a, w.server, machine="desktop")
+            self.assertEqual(ans2["outcome"], "refused")
+            self.assertFalse(ans2["posted"])
+            self.assertIn("not the head of a branch of R", ans2["reason"])
+            self.assertIsNone(w.server.verdict(a))
+
+        w = _run_world(flow)
+        self.assertEqual(w.problems, [])
+
+    def test_withdraw_again_completes(self):
+        # §8 & §11: a withdraw cut off after writing marks (open_heads fails) is completed by
+        # the next withdraw in that clone — both of the same commit and of another commit.
+        def flow_same_commit(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            ra = w.review(a)
+            w.publish(a)
+            m = w.on_main({"m": "m1"})
+            cm = w.clean(a, m)
+            w.publish(cm)
+
+            # First withdraw writes mark, then open_heads fails -> unread, cm still green.
+            w.server.fail_next = "open_heads"
+            ans1 = vs.withdraw(str(w.dev), a, "defect", w.server, machine="desktop")
+            self.assertEqual(ans1["outcome"], "unread")
+            self.assertEqual(ans1["marked"], [ra])
+            self.assertEqual(w.server.verdict(a), "failure")
+            self.assertEqual(w.server.verdict(cm), "success")
+
+            # Second withdraw of the SAME commit completes the reach step over all marks on disk.
+            ans2 = vs.withdraw(str(w.dev), a, "defect", w.server, machine="desktop")
+            self.assertEqual(ans2["outcome"], "withdrawn")
+            self.assertEqual(ans2["marked"], [])
+            self.assertIn(cm, ans2["failed"])
+            self.assertEqual(w.server.verdict(cm), "failure")
+
+        def flow_other_commit(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            ra = w.review(a)
+            w.publish(a)
+            m = w.on_main({"m": "m1"})
+            cm = w.clean(a, m)
+            w.publish(cm)
+
+            b = w.change(m, "B", {"b": "b1"})
+            w.review(b)
+            w.publish(b)
+            # Also a third unrelated green head that must stay green (kept).
+            c = w.change(m, "C", {"c": "c1"})
+            w.review(c)
+            w.publish(c)
+
+            w.server.fail_next = "open_heads"
+            ans1 = vs.withdraw(str(w.dev), a, "defect-a", w.server, machine="desktop")
+            self.assertEqual(ans1["outcome"], "unread")
+            self.assertEqual(ans1["marked"], [ra])
+            self.assertEqual(w.server.verdict(cm), "success")
+
+            # Second withdraw of ANOTHER commit (b) in the same clone must fail both b and cm, keeping c.
+            ans2 = vs.withdraw(str(w.dev), b, "defect-b", w.server, machine="desktop")
+            self.assertEqual(ans2["outcome"], "withdrawn")
+            self.assertEqual(ans2["failed"][0], b)
+            self.assertIn(cm, ans2["failed"])
+            self.assertIn(c, ans2["kept"])
+            self.assertEqual(w.server.verdict(b), "failure")
+            self.assertEqual(w.server.verdict(cm), "failure")
+            self.assertEqual(w.server.verdict(c), "success")
+
+        def flow_cut_between_posts(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            w.publish(a)
+            m = w.on_main({"m": "m1"})
+            h1 = w.clean(a, m)
+            w.publish(h1)
+            h2 = hcommit(w.dev, "same-tree", htree(w.dev, a), w.base)
+            w.publish(h2)
+
+            # Cut off post_status on the 3rd post (named commit a + h1 succeed; h2 fails).
+            orig_post = w.server.post_status
+            post_count = {"n": 0}
+
+            def flaky_post(cid, state, desc):
+                post_count["n"] += 1
+                if post_count["n"] == 3:
+                    raise HarnessUnread("cut between posts")
+                return orig_post(cid, state, desc)
+
+            w.server.post_status = flaky_post
+            ans1 = vs.withdraw(str(w.dev), a, "defect", w.server, machine="desktop")
+            self.assertEqual(ans1["outcome"], "unread")
+            self.assertEqual(len(ans1["failed"]), 2)
+            # Retry uncut: finishes remaining green head so end state matches uncut run.
+            w.server.post_status = orig_post
+            ans2 = vs.withdraw(str(w.dev), a, "defect", w.server, machine="desktop")
+            self.assertEqual(ans2["outcome"], "withdrawn")
+            for cid in (a, h1, h2):
+                self.assertEqual(w.server.verdict(cid), "failure")
+
+        for fn in (flow_same_commit, flow_other_commit, flow_cut_between_posts):
+            w = _run_world(fn)
+            self.assertEqual(w.problems, [])
+
+    def test_publish_cut_after_post_before_readback_reaches_uncut_end_state(self):
+        def flow(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            w.send(a, branch="feat-a")
+            w.server.add_pull(a)
+
+            orig_statuses = w.server.statuses
+            calls = {"n": 0}
+
+            def fail_readback(cid):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise HarnessUnread("readback cut")
+                return orig_statuses(cid)
+
+            w.server.statuses = fail_readback
+            ans1 = vs.publish(str(w.dev), a, w.server, machine="desktop")
+            self.assertEqual(ans1["outcome"], "unconfirmed")
+            self.assertTrue(ans1["posted"])
+            self.assertEqual(w.server.verdict(a), "success")
+
+            w.server.statuses = orig_statuses
+            ans2 = vs.publish(str(w.dev), a, w.server, machine="desktop")
+            self.assertEqual(ans2["outcome"], "published")
+            self.assertFalse(ans2["posted"])
+            self.assertEqual(w.server.verdict(a), "success")
 
         w = _run_world(flow)
         self.assertEqual(w.problems, [])
@@ -787,11 +1008,39 @@ class GitHubHttpPortAndCliTest(unittest.TestCase):
             # No cache file created in tmp.
             self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["verdict-app.json", "verdict.pem"])
 
+    def test_branch_heads_http_port_and_pagination(self):
+        calls = []
+
+        def fake_urlopen(req, timeout=30):
+            calls.append(req.full_url)
+            if len(calls) == 1:
+                return _FakeHTTPResponse(
+                    [{"name": "feat-a"}],
+                    headers={"Link": '<https://api.github.com/repos/o/r/commits/aaa/branches-where-head?page=2>; rel="next"'},
+                )
+            return _FakeHTTPResponse([{"name": "feat-b"}])
+
+        srv = vv.GitHubServer("o/r", "tok", identity_override="u", urlopen=fake_urlopen)
+        self.assertEqual(srv.branch_heads("a" * 40), ["feat-a", "feat-b"])
+        self.assertIn("/repos/o/r/commits/" + "a" * 40 + "/branches-where-head", calls[0])
+
+    def test_publish_cli_404_prints_push_url_via_typed_result(self):
+        def flow(w: World):
+            unpushed = w.change(w.base, "unpushed", {"u": "only-local"})
+            w.review(unpushed)
+            code, lines = vv.publish_cli(
+                str(w.dev), unpushed, server=w.server, repo="EndoxiaBV/Endoxia", machine="desktop"
+            )
+            self.assertEqual(code, 3)
+            self.assertTrue(any(line.startswith("push_url=") for line in lines), lines)
+
+        _run_world(flow)
+
     def test_publish_cli_step7_reports_base_queue_required_and_merge_line_and_handles_step7_unread(self):
         def flow(w: World):
             a = w.change(w.base, "A", {"f": "v1"})
             w.review(a)
-            w.send(a)
+            w.send(a, branch="feat-a")
             w.server.add_pull(a, base="main")
             w.server.add_pull(a, base="release")
 
@@ -829,7 +1078,7 @@ class GitHubHttpPortAndCliTest(unittest.TestCase):
             rec["reviewer"] = "reader:acme:future-9:coord-9"
             rec["origin"]["machine"] = vv.read_machine_id()
             rec_path.write_text(json.dumps(rec))
-            w.send(b)
+            w.send(b, branch="feat-b")
             w.server.branch_rules = lambda _b: []
             code3, _ = vv.publish_cli(str(w.dev), b, server=w.server, repo="EndoxiaBV/Endoxia", machine=None)
             self.assertEqual(code3, 0)
