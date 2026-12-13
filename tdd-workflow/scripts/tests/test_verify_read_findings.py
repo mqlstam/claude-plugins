@@ -244,6 +244,9 @@ class _ForgeOverHttp:
 
     def __init__(self, server, repo="o/r"):
         self.server, self.repo, self.refuse = server, repo, lambda state: None
+        # The commit GitHub lists last for a pull request (`commits(last:1)`): its head
+        # when S10 holds; a test may name another commit of it.
+        self.listed = lambda pr: pr.get("commit", pr["head"])
         self.prefix = f"{vv.API_BASE}/repos/{repo}"
 
     @staticmethod
@@ -256,11 +259,13 @@ class _ForgeOverHttp:
         s = self.server
         try:
             if method == "POST" and url == f"{vv.API_BASE}/graphql":
-                nodes = [{"number": h["number"], "headRefOid": h["head"],
-                          "commits": {"nodes": [{"commit": {
-                              "oid": h.get("commit", h["head"]),
-                              "status": {"context": {"state": h["verdict"].upper()}} if h["verdict"] else None,
-                          }}]}} for h in s.open_heads()]
+                nodes = []
+                for pr in s.open_heads():
+                    listed = self.listed(pr)
+                    state = s.verdict(listed)
+                    nodes.append({"number": pr["number"], "headRefOid": pr["head"], "commits": {"nodes": [{
+                        "commit": {"oid": listed,
+                                   "status": {"context": {"state": state.upper()}} if state else None}}]}})
                 return _FakeHTTPResponse({"data": {"repository": {"pullRequests": {
                     "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}})
             if method == "POST" and url.startswith(f"{self.prefix}/statuses/"):
@@ -297,6 +302,72 @@ class _ForgeOverHttp:
         except HarnessUnread:
             raise urllib.error.URLError("the forge did not answer") from None
         raise AssertionError(f"request outside the port's shapes: {method} {req.full_url}")
+
+
+class OpenHeadsTest(unittest.TestCase):
+    def test_open_heads_are_read_by_their_own_commit(self):
+        """F3: `withdraw` reads each open pull request's verdict from the commit GitHub lists
+        last for it. When that is another commit than the head (a pull request past GitHub's
+        commit list), the head's own statuses decide: a green head losing its review is
+        failed, never passed over as "not green". An answer without the listed commit is
+        unread (INTERFACE §4 `open_heads`, S10)."""
+
+        def setting(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            first = w.review(a)
+            h = w.change(a, "H", {"g": "v2"})
+            w.review(h, after=first)
+            w.open_pull(h)
+            w.publish(h)
+            self.assertEqual(w.server.verdict(h), "success")
+            return a, h, _ForgeOverHttp(w.server)
+
+        def listed_is_another_commit(w: World):
+            a, h, forge = setting(w)
+            forge.listed = lambda pr: a  # the head's parent, which holds no verdict
+            answer = vs.withdraw(str(w.dev), a, "defect", vv.GitHubServer("o/r", "tok", urlopen=forge),
+                                 machine="desktop")
+            self.assertEqual(answer["outcome"], "withdrawn", answer)
+            self.assertIn(h, answer["failed"])
+            self.assertEqual(w.server.verdict(h), "failure")
+
+        def listed_commit_missing(w: World):
+            a, h, _forge = setting(w)
+
+            class Answer:
+                def __init__(self, server):
+                    self.server = server
+
+                def __getattr__(self, name):
+                    return getattr(self.server, name)
+
+                def open_heads(self):
+                    return [{key: value for key, value in pr.items() if key != "commit"}
+                            for pr in self.server.open_heads()]
+
+            answer = vs.withdraw(str(w.dev), a, "defect", Answer(w.server), machine="desktop")
+            self.assertEqual(answer["outcome"], "unread", answer)
+            self.assertIn("without its head or the commit its verdict was read from", answer["reason"])
+            self.assertEqual(w.server.verdict(h), "success")
+
+        for flow in (listed_is_another_commit, listed_commit_missing):
+            with self.subTest(flow=flow.__name__):
+                _run_world(flow)
+
+    def test_the_query_asks_for_the_listed_commit(self):
+        body = {"data": {"repository": {"pullRequests": {
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [{"number": 7, "headRefOid": "a" * 40, "commits": {"nodes": [{"commit": {
+                "oid": "b" * 40, "status": {"context": {"state": "SUCCESS"}}}}]}}]}}}}
+        sent = []
+
+        def urlopen(req, timeout=30):
+            sent.append(json.loads(req.data)["query"])
+            return _FakeHTTPResponse(body)
+
+        heads = vv.GitHubServer("o/r", "tok", urlopen=urlopen).open_heads()
+        self.assertEqual(heads, [{"number": 7, "head": "a" * 40, "commit": "b" * 40, "verdict": "success"}])
+        self.assertIn("commit{oid ", sent[0])
 
 
 class RefusedPostTest(unittest.TestCase):

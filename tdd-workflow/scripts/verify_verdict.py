@@ -141,7 +141,7 @@ _OPEN_HEADS_QUERY = (
     "repository(owner:$owner,name:$name){"
     "pullRequests(states:OPEN,first:100,after:$after){"
     "pageInfo{hasNextPage endCursor}"
-    "nodes{number headRefOid commits(last:1){nodes{commit{status{"
+    "nodes{number headRefOid commits(last:1){nodes{commit{oid status{"
     'context(name:"verify/verdict"){state}}}}}}}}}'
 )
 
@@ -1017,9 +1017,12 @@ class GitHubServer:
                 head_oid = node.get("headRefOid")
                 num = node.get("number")
                 commits_nodes = ((node.get("commits") or {}).get("nodes")) or []
+                listed: str | None = None
                 verdict: str | None = None
                 if commits_nodes and isinstance(commits_nodes[0], dict):
                     commit_obj = commits_nodes[0].get("commit") or {}
+                    listed_oid = commit_obj.get("oid")
+                    listed = listed_oid if isinstance(listed_oid, str) else None
                     status_obj = commit_obj.get("status") or {}
                     ctx_obj = status_obj.get("context") or {}
                     raw_state = ctx_obj.get("state")
@@ -1027,12 +1030,13 @@ class GitHubServer:
                         lowered = raw_state.lower()
                         if lowered in ("success", "failure"):
                             verdict = lowered
-                if isinstance(head_oid, str) and head_oid:
-                    out.append({
-                        "number": int(num) if isinstance(num, int) else 0,
-                        "head": head_oid,
-                        "verdict": verdict,
-                    })
+                # The rule decides what an answer without a head or a listed commit means.
+                out.append({
+                    "number": int(num) if isinstance(num, int) else 0,
+                    "head": head_oid if isinstance(head_oid, str) else None,
+                    "commit": listed,
+                    "verdict": verdict,
+                })
             page_info = prs.get("pageInfo") or {}
             if not page_info.get("hasNextPage"):
                 return out
@@ -2622,12 +2626,40 @@ def withdraw(
                 green_heads: list[str] = []
                 seen_heads: set[str] = {commit}
                 for entry in open_prs:
-                    head_oid = entry.get("head")
-                    if (
-                        entry.get("verdict") == "success"
-                        and isinstance(head_oid, str)
-                        and head_oid not in seen_heads
-                    ):
+                    head_oid, listed = entry.get("head"), entry.get("commit")
+                    if not (_is_full_oid(head_oid) and _is_full_oid(listed)):
+                        return reply(
+                            "unread",
+                            marked=marked_written,
+                            failed=failed,
+                            msg=(
+                                f"open_heads answered pull request #{entry.get('number')} without its "
+                                "head or the commit its verdict was read from"
+                            ),
+                        )
+                    if head_oid in seen_heads:
+                        continue
+                    verdict = entry.get("verdict")
+                    if listed != head_oid:
+                        # The verdict was read from another commit of the pull request (S10
+                        # broken): the head's own statuses decide, never "not green".
+                        try:
+                            newest = _newest_verdict_status(server.statuses(head_oid))
+                        except Exception as exc:
+                            if _is_error(exc, "NotFound"):
+                                not_judged.append(head_oid)
+                                seen_heads.add(head_oid)
+                                continue
+                            if _is_error(exc, "Unread"):
+                                return reply(
+                                    "unread",
+                                    marked=marked_written,
+                                    failed=failed,
+                                    msg=f"statuses failed for open head {head_oid[:12]}: {exc}",
+                                )
+                            raise
+                        verdict = newest.get("state") if newest is not None else None
+                    if verdict == "success":
                         seen_heads.add(head_oid)
                         green_heads.append(head_oid)
 
