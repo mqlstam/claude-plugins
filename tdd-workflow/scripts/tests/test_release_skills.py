@@ -50,7 +50,9 @@ class ReleaseSkillsTest(unittest.TestCase):
         for name in RELEASE_SKILLS:
             for path in skill_files(name):
                 for cmd in commands(read(path)):
-                    self.assertIsNone(guard.decide({"tool_input": {"command": cmd}}), f"{path}: {cmd}")
+                    # A hook payload always carries the session's directory; a lane's worktree here.
+                    payload = {"tool_input": {"command": cmd}, "cwd": "/home/lane/wt/feature"}
+                    self.assertIsNone(guard.decide(payload), f"{path}: {cmd}")
 
     def test_no_merge_deletes_the_branch_through_gh(self):
         # `gh pr merge --delete-branch` fails in a worktree AFTER a successful merge.
