@@ -1114,18 +1114,47 @@ def _can_follow(prev: _Receipt, nxt: _Receipt) -> bool:
     return nxt.base == prev.tree
 
 
+def _reread_lineage(receipts: dict[str, _Receipt], r: _Receipt) -> list[str]:
+    """`r` and the NEEDS_FIX links it re-reads, oldest first (§4, the read chain).
+
+    A re-read continues a NEEDS_FIX link (the pointer selects it) and was shown that link's
+    own diff: the same first and the same last tree (the trees decide). It stands in the
+    link's place in the chain, and the link stays in the evidence. A review that continues
+    a NEEDS_FIX and was shown another diff is no re-read: a delta, or nothing.
+    """
+    lineage = [r.id]
+    cur = r
+    while cur.kind == "delta" and cur.predecessor in receipts and cur.predecessor not in lineage:
+        link = receipts[cur.predecessor]
+        if not (
+            link.kind in ("full", "delta")
+            and link.verdict == "NEEDS_FIX"
+            and link.base == cur.base
+            and link.tree == cur.tree
+        ):
+            break
+        lineage.insert(0, link.id)
+        cur = link
+    return lineage
+
+
 def _find_read_chain(
     receipts: dict[str, _Receipt], start_tree: str, target_tree: str
 ) -> list[str] | None:
-    """Shortest valid read chain of receipt IDs from start_tree to target_tree, or None."""
+    """Shortest valid read chain of receipt IDs from start_tree to target_tree, or None.
+
+    Each node is a receipt; a re-read joins where the link it re-reads joins, and the
+    chain names both (`_reread_lineage`).
+    """
     if start_tree == target_tree:
         return []
+    lineages = {rid: _reread_lineage(receipts, r) for rid, r in receipts.items()}
     queue: deque[tuple[str, list[str]]] = deque()
     visited: set[str] = set()
     for rid, r in receipts.items():
         if r.kind in ("full", "delta") and r.base == start_tree:
             visited.add(rid)
-            queue.append((rid, [rid]))
+            queue.append((rid, lineages[rid]))
     while queue:
         prev_id, path = queue.popleft()
         prev = receipts[prev_id]
@@ -1134,9 +1163,9 @@ def _find_read_chain(
         for rid, nxt in receipts.items():
             if rid in visited:
                 continue
-            if _can_follow(prev, nxt):
+            if any(_can_follow(prev, receipts[link]) for link in lineages[rid]):
                 visited.add(rid)
-                queue.append((rid, path + [rid]))
+                queue.append((rid, _dedup_preserve(path + lineages[rid])))
     return None
 
 

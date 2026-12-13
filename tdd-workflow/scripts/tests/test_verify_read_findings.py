@@ -1,0 +1,116 @@
+"""The full read of step 1 (READ-RULE findings F1 to F7 and its doubts), each held by a
+named test on the real rule: real git in a scratch world under /tmp and the property
+suite's server model, never GitHub."""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from test_verify_publish import _run_world, vs  # noqa: E402
+from world import World  # noqa: E402
+
+
+def _marks(w: World) -> set[str]:
+    return {p.name[: -len(".withdrawn.json")] for p in (w.dev / ".git" / "verify-reviews").glob("*.withdrawn.json")}
+
+
+class RereadTest(unittest.TestCase):
+    def test_reread_settles_a_second_needs_fix(self):
+        """F1: a re-read of a NEEDS_FIX joins the chain where that review joined, at any
+        place in the course; it is one only by its trees, settles the one review it
+        continues, and both stay in the evidence (§4 the read chain, INTERFACE "Ended")."""
+
+        def covered(w, head):
+            return vs.covers(str(w.dev), head, w.base, machine="desktop")
+
+        def course_full_delta_reread(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            full = w.review(a, "NEEDS_FIX")
+            b = w.change(a, "B", {"f": "v2"})
+            delta = w.review(b, "NEEDS_FIX", after=full)
+            reread = w.review(b, "READY", after=delta, reread=True)
+            cov = covered(w, b)
+            self.assertTrue(cov["covered"], cov["reason"])
+            # (c) nothing leaves the evidence: the rejected review and its re-read, in order.
+            self.assertEqual(cov["receipts"], [full, delta, reread])
+            w.publish(b)
+            self.assertEqual(w.server.verdict(b), "success")
+            # (c) a withdrawal marks both.
+            answer = w.withdraw(b)
+            self.assertEqual(answer["outcome"], "withdrawn")
+            self.assertEqual(set(answer["marked"]), {full, delta, reread})
+            self.assertEqual(_marks(w), {full, delta, reread})
+
+        def course_reread_needs_fix_then_reread_ready(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            full = w.review(a, "NEEDS_FIX")
+            b = w.change(a, "B", {"f": "v2"})
+            delta = w.review(b, "NEEDS_FIX", after=full)
+            first = w.review(b, "NEEDS_FIX", after=delta, reread=True)
+            second = w.review(b, "READY", after=first, reread=True)
+            cov = covered(w, b)
+            self.assertTrue(cov["covered"], cov["reason"])
+            self.assertEqual(cov["receipts"], [full, delta, first, second])
+
+        def course_reread_of_the_first_link(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            full = w.review(a, "NEEDS_FIX")
+            reread = w.review(a, "READY", after=full, reread=True)
+            cov = covered(w, a)
+            self.assertTrue(cov["covered"], cov["reason"])
+            self.assertEqual(cov["receipts"], [full, reread])
+
+        def ready_with_those_trees_that_does_not_continue_it(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            full = w.review(a, "NEEDS_FIX")
+            b = w.change(a, "B", {"f": "v2"})
+            w.review(b, "NEEDS_FIX", after=full)
+            other = w.change(w.base, "O", {"o": "o1"})
+            unrelated = w.review(other)
+            # The same first and last tree as the delta's, but it continues no review, or
+            # another one: it settles nothing.
+            w.review(b, "READY", start=a)
+            w.review(b, "READY", start=a, after=unrelated)
+            cov = covered(w, b)
+            self.assertFalse(cov["covered"], cov["receipts"])
+
+        def limit_a_another_diff_is_no_reread(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            full = w.review(a, "NEEDS_FIX")
+            b = w.change(a, "B", {"f": "v2"})
+            delta = w.review(b, "NEEDS_FIX", after=full)
+            # Continues the delta and starts where it started, but ends on another tree.
+            c = w.change(a, "C", {"f": "v3"})
+            w.review(c, "READY", after=delta, start=a)
+            self.assertFalse(covered(w, c)["covered"])
+            self.assertFalse(covered(w, b)["covered"])
+
+        def limit_b_an_earlier_needs_fix_stays_open(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a, "NEEDS_FIX")
+            b = w.change(a, "B", {"f": "v2"})
+            # A delta from the commit, not continuing the full review, then its re-read.
+            loose = w.review(b, "NEEDS_FIX", start=a)
+            w.review(b, "READY", after=loose, reread=True)
+            cov = covered(w, b)
+            self.assertFalse(cov["covered"], cov["receipts"])
+
+        for flow in (
+            course_full_delta_reread,
+            course_reread_needs_fix_then_reread_ready,
+            course_reread_of_the_first_link,
+            ready_with_those_trees_that_does_not_continue_it,
+            limit_a_another_diff_is_no_reread,
+            limit_b_an_earlier_needs_fix_stays_open,
+        ):
+            with self.subTest(flow=flow.__name__):
+                w = _run_world(flow, rule=vs)
+                self.assertEqual([why for exc, why in w.problems if not exc], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

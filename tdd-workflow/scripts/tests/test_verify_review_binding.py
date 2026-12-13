@@ -142,6 +142,26 @@ class Binding(unittest.TestCase):
         head = self.commit("feat: reread")
         self.assertTrue(vs.covers(str(self.root), head, self.base)["covered"])
 
+    def test_reread_settles_a_second_needs_fix_through_review_start(self):
+        # F1, as 04-verify's "you reject the finding" course runs it: full NEEDS_FIX, a fix
+        # read as a delta that ends NEEDS_FIX, the finding rejected and nothing changed.
+        full, _ = start(self.run_)
+        end(self.run_, full, "NEEDS_FIX")
+        (self.root / "app.py").write_text("a = 'fixed'\n")
+        # Each continued review is named: receipts ended within one second tie on `ended`.
+        delta, _ = start(self.run_, "--delta", full)
+        end(self.run_, delta, "NEEDS_FIX")
+        first, out = start(self.run_, "--delta", delta)
+        self.assertIn("re-reads its findings", out)
+        end(self.run_, first, "NEEDS_FIX")
+        second, out = start(self.run_, "--delta", first)
+        self.assertIn("re-reads its findings", out)
+        end(self.run_, second, "READY")
+        head = self.commit("fix: findings answered")
+        cov = vs.covers(str(self.root), head, self.base)
+        self.assertTrue(cov["covered"], cov["reason"])
+        self.assertEqual(cov["receipts"], [full, delta, first, second])
+
     def test_a_hidden_gitlink_is_no_reread_and_shows_in_overflow(self):
         review_id, _ = start(self.run_)
         end(self.run_, review_id, "NEEDS_FIX")
