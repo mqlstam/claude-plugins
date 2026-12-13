@@ -6,17 +6,22 @@ from __future__ import annotations
 import http.server
 import io
 import json
+import os
 import sys
+import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from test_verify_publish import _FakeHTTPResponse, _run_world, vs, vv  # noqa: E402
+import bounded  # noqa: E402  (the scripts directory, put on the path by the line above)
 from server import NotFound as HarnessNotFound, Unread as HarnessUnread  # noqa: E402
 from world import World, commit as hcommit  # noqa: E402
 from server import tree as htree  # noqa: E402
@@ -448,6 +453,41 @@ class RedirectTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as caught:
             handler.redirect_request(post, io.BytesIO(b""), 307, "Moved", {}, moved)
         caught.exception.close()
+
+
+class TokenThroughPipeTest(unittest.TestCase):
+    def test_the_token_never_passes_through_a_file(self):
+        """F6: `gh auth token` and the App's signing step hand their output over a pipe. The
+        stand-ins on PATH answer only when their stdout (and openssl's stdin) is a pipe; a
+        temporary file there, even an unlinked one, is refused."""
+        with tempfile.TemporaryDirectory(prefix="token-pipe-", dir="/tmp") as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "gh").write_text(
+                "#!/bin/sh\n"
+                "[ -p /dev/stdout ] || { echo 'stdout is not a pipe' >&2; exit 3; }\n"
+                "printf 'gho_standin\\n'\n")
+            (bin_dir / "openssl").write_text(
+                "#!/bin/sh\n"
+                "[ -p /dev/stdin ] && [ -p /dev/stdout ] || { echo 'not a pipe' >&2; exit 3; }\n"
+                "cat >/dev/null\nprintf 'signature'\n")
+            for name in ("gh", "openssl"):
+                (bin_dir / name).chmod(0o755)
+            key = Path(tmp) / "key.pem"
+            key.write_text("not read by the stand-in\n")
+            config = vv.VerdictAppConfig(issuer="1", installation_id="2", private_key_path=str(key),
+                                         repositories=frozenset({"o/r"}))
+            with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}):
+                self.assertEqual(vv.TokenPort.gh_auth_token(), "gho_standin")
+                jwt = vv.TokenPort.app_jwt(config, now_fn=lambda: 1_000_000)
+            self.assertEqual(jwt.rsplit(".", 1)[1], vv.TokenPort._b64(b"signature"))
+
+    def test_the_piped_run_keeps_its_bound(self):
+        started = time.monotonic()
+        res = bounded.run_secret([sys.executable, "-c", "import time; time.sleep(30)"], 1)
+        self.assertTrue(res.timed_out)
+        self.assertEqual(res.returncode, bounded.TIMED_OUT)
+        self.assertLess(time.monotonic() - started, 20)
 
 
 if __name__ == "__main__":

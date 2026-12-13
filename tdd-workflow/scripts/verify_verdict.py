@@ -653,11 +653,10 @@ class TokenPort:
         header = cls._b64(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
         claims = {"iat": now - JWT_BACKDATE_S, "exp": now + JWT_LIFETIME_S, "iss": config.issuer}
         payload = cls._b64(json.dumps(claims, separators=(",", ":")).encode())
-        signed = bounded.run(
+        signed = bounded.run_secret(
             ["openssl", "dgst", "-sha256", "-sign", config.private_key_path],
             OPENSSL_TIMEOUT_S,
             input=f"{header}.{payload}".encode("ascii"),
-            text=False,
         )
         if signed.returncode != 0 or not signed.stdout:
             raise Unread(f"openssl could not sign with {config.private_key_path}")
@@ -729,14 +728,15 @@ class TokenPort:
     @staticmethod
     def gh_auth_token() -> str:
         env = {k: v for k, v in os.environ.items() if k != "GH_HOST"}
-        res = bounded.run(
+        res = bounded.run_secret(
             ["gh", "auth", "token", "--hostname", "github.com"],
             GH_TOKEN_TIMEOUT_S,
             env=env,
         )
-        if res.returncode != 0 or not res.stdout.strip():
+        token = res.stdout.decode("utf-8", errors="replace").strip()
+        if res.returncode != 0 or not token:
             raise Unread("`gh auth token --hostname github.com` failed")
-        return res.stdout.strip()
+        return token
 
     @classmethod
     def resolve(
