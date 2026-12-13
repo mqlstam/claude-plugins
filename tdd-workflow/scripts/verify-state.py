@@ -560,8 +560,9 @@ def review_start(root, kind, after=None):
 
 
 # `attested:` then the provider instance, then the model and request id; each part a
-# word T3 gives (letters, digits, `._-`, and in a model `/@+` too).
-REVIEWER_PATTERN = r"native|attested:[A-Za-z0-9][\w.-]*:[\w.@/+-]+(?::[\w.@/+:-]+)?"
+# non-empty word T3 gives (letters, digits, `._-`, and `/@+` too), a model id may hold a
+# `:` of its own.
+REVIEWER_PATTERN = r"native|attested:[A-Za-z0-9][\w.-]*(?::[\w.@/+-]+)+"
 
 
 def review_end(root, review_id, verdict, reviewer):

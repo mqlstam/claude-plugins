@@ -259,7 +259,9 @@ class Binding(unittest.TestCase):
                 self.assertEqual(self.code("review-end", review_id, "READY", "--reviewer", reader), 0)
 
     def test_an_identity_without_its_parts_is_refused(self):
-        for reader in ("attested:", "attested:codex", "attested::verify-r1", "attested:codex:a b", "nativex"):
+        for reader in ("attested:", "attested:codex", "attested::verify-r1", "attested:codex:a b", "nativex",
+                       "attested:codex:gpt-6.3-astra::", "attested:codex:gpt-6.3-astra::verify-r1",
+                       "attested:openrouter:deepseek/r1:free:"):
             with self.subTest(reader=reader):
                 review_id, _ = start(self.run_)
                 self.refused("review-end", review_id, "READY", "--reviewer", reader,

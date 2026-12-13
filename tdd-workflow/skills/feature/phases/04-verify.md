@@ -126,7 +126,8 @@ carries on, and the summary names each flow NOT RUN with that reason.
   ```
 
   `isolation: "shared"` because the reviewer must see uncommitted work. Add a
-  `clientRequestId` unique to this round and a title such as
+  `clientRequestId` unique to this attempt (T3 keys a task by it: a second reader in the
+  same round gets a new one) and a title such as
   `VERIFY review <slice> r1`. The task text is the body of
   `${CLAUDE_PLUGIN_ROOT}/agents/correctness-reviewer.md` without its frontmatter,
   followed by the review request, the review context, and its identity for
@@ -137,7 +138,7 @@ carries on, and the summary names each flow NOT RUN with that reason.
   returned `taskId`.
   - **A reader that cannot run** (the task fails to start, or ends at once for a
     reason of its account or provider: a usage limit, a quota, a disabled provider)
-    is followed by the next candidate, never by the builder's own family while a
+    is followed by the next candidate, under a new `clientRequestId`, never by the builder's own family while a
     candidate of another family can run.
 - **Only when no candidate of another family can run**, or outside T3 Code: the
   `correctness-reviewer` agent with `model: "opus"`, the review request and the review
