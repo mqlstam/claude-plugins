@@ -2,6 +2,7 @@
 
 import os
 import shutil
+from pathlib import Path
 
 from server import blobs, git, merge, tree
 from world import commit, edit, review_dir
@@ -542,6 +543,167 @@ FOURTH_PASS = {
 }
 
 
+def lane_publish(w):
+    """Section 2, Clones: a review made through the main checkout is published through a
+    linked worktree, on the worktree's own HEAD; work continued in the worktree is
+    reviewed and published through it."""
+    a = w.change(w.base, "lane work", {"lane": "lane-work"})
+    first = w.review(a)
+    lane = w.worktree(w.dev, a)
+    w.mark("worktree")
+    w.publish(w.head(lane), repo=lane)
+    h = w.checkout(lane, w.change(a, "lane continued", {"more": "lane-more"}, repo=lane))
+    w.review(h, after=first, repo=lane)
+    if w.rand.choice([True, False]):
+        main = w.on_main({"elsewhere": "lane-elsewhere"}, "elsewhere")
+        h = w.checkout(lane, w.clean(h, main, repo=lane))
+        w.mark("lane-clean-merge")
+    w.publish(w.head(lane), repo=lane)
+    # The main checkout sees the same receipts and the same status.
+    w.publish(h, pull=False)
+
+
+def lane_withdraw(w):
+    """Section 2, Clones: a review made through a linked worktree is withdrawn through the
+    main checkout, which marks it and fails every head that rested on it; a head with a
+    review of its own stays green. And the other way: made and built on through the main
+    checkout, withdrawn through the worktree."""
+    a = w.change(w.base, "lane work", {"topic": "lane-topic"})
+    lane = w.worktree(w.dev, a)
+    w.mark("worktree")
+    rid = w.review(a, repo=lane)
+    w.publish(w.head(lane), repo=lane)
+    b = w.checkout(lane, w.change(a, "lane follow", {"later": "lane-later"}, repo=lane))
+    w.review(b, after=rid, repo=lane)
+    w.publish(b, repo=lane)
+    m = w.clean(a, w.on_main({"update": "lane-update"}, "update"))
+    w.publish(m)
+    same = commit(w.dev, "same tree", tree(w.dev, a), w.base)
+    w.publish(same)
+    z = w.change(w.base, "independent", {"own": "lane-own"}, repo=lane)
+    w.review(z, repo=lane)
+    w.publish(z, repo=lane)
+    y = w.change(w.base, "in the checkout", {"checkout": "lane-checkout"})
+    yid = w.review(y)
+    w.publish(y)
+    f = w.change(y, "checkout follow", {"follow": "lane-follow"})
+    w.review(f, after=yid)
+    w.publish(f)
+    w.withdraw(a, rid)
+    w.withdraw(y, yid, repo=lane)
+
+
+def lane_copies(w):
+    """Copies of a clone that has a linked worktree. The clone's directory copied elsewhere
+    is another place, though it carries the worktree's bookkeeping. The worktree's own
+    directory copied elsewhere still names the clone's common git directory in its `.git`
+    file, so git and the rule reach the clone through it: the same place. The clone and its
+    worktree read on another machine are another place."""
+    a = w.change(w.base, "lane work", {"first": "lane-first"})
+    lane = w.worktree(w.dev, a)
+    w.mark("worktree")
+    rid = w.review(a, repo=lane)
+    w.publish(a, repo=lane)
+    # The clone's directory copied elsewhere.
+    duplicate = w.register(shutil.copytree(w.dev, w.root / "duplicate", symlinks=True))
+    w.mark("copy-clone")
+    h = w.change(a, "continued in the copy", {"later": "lane-later"}, repo=duplicate)
+    w.review(h, after=rid, repo=duplicate)
+    w.publish(h, repo=duplicate, refusal_kind="copy-clone")
+    own = w.change(w.base, "fresh in the copy", {"own": "lane-own"}, repo=duplicate)
+    w.review(own, repo=duplicate)
+    w.publish(own, repo=duplicate)
+    # The worktree's directory copied elsewhere.
+    moved = w.enter(Path(shutil.copytree(lane, w.root / "lane-copy", symlinks=True)),
+                    w.dev, "worktree-copy")
+    w.mark("worktree-copy")
+    g = w.change(a, "continued in the copied lane", {"copied": "lane-copied"}, repo=moved)
+    w.review(g, after=rid, repo=moved)
+    w.publish(g, repo=moved)
+    # The clone, with its worktree, read on another machine at the same paths.
+    original = w.root / "original"
+    w.dev.rename(original)
+    shutil.copytree(original, w.dev, symlinks=True)
+    w.machines[w.dev] = "laptop"
+    w.mark("copy-machine")
+    k = w.change(a, "continued on the laptop", {"laptop": "lane-laptop"}, repo=lane)
+    w.review(k, after=rid, repo=lane)
+    w.publish(k, repo=lane, refusal_kind="copy-machine")
+    fresh = w.change(w.base, "fresh on the laptop", {"away": "lane-away"}, repo=lane)
+    w.review(fresh, repo=lane)
+    w.publish(fresh)
+    w.dev.rename(w.root / "laptop-disk")
+    original.rename(w.dev)
+    w.machines[w.dev] = "desktop"
+    w.withdraw(a, rid, repo=lane)
+
+
+def symlink_place(w):
+    """Section 2, Clones: a symbolic link to a clone's directory, or to its linked
+    worktree, is that clone. Made through one path, published and withdrawn through the
+    other."""
+    link = w.link(w.dev)
+    w.mark("symlink")
+    a = w.change(w.base, "through the link", {"linked": "link-a"}, repo=link)
+    first = w.review(a, repo=link)
+    w.publish(a)
+    m = w.clean(a, w.on_main({"update": "link-update"}, "update"))
+    w.publish(m, repo=link)
+    b = w.change(w.base, "through the directory", {"direct": "link-b"})
+    second = w.review(b)
+    w.publish(b, repo=link)
+    c = w.change(b, "follow", {"follow": "link-c"})
+    w.review(c, after=second, repo=link)
+    w.publish(c)
+    lane = w.worktree(w.dev, w.base)
+    lane_link = w.link(lane)
+    d = w.checkout(lane, w.change(w.base, "lane behind a link", {"lane": "link-d"}, repo=lane))
+    third = w.review(d, repo=lane_link)
+    w.publish(d, repo=lane)
+    w.withdraw(a, first)
+    w.withdraw(b, second, repo=link)
+    w.withdraw(d, third, repo=lane_link)
+
+
+def bare_place(w):
+    """Section 2, Clones: a bare repository passed as `clone` is that clone. A bare clone
+    with a linked worktree, and an ordinary clone's git directory: made through one shape,
+    published and withdrawn through the other."""
+    bare = w.clone_bare()
+    lane = w.worktree(bare)
+    w.mark("bare-clone", "worktree")
+    a = w.change(w.base, "in the bare clone", {"bare": "bare-a"}, repo=bare)
+    first = w.review(a, repo=bare)
+    w.publish(a, repo=lane)
+    b = w.checkout(lane, w.change(w.base, "in its worktree", {"lane": "bare-b"}, repo=lane))
+    second = w.review(b, repo=lane)
+    w.publish(b, repo=bare)
+    main = w.on_main({"update": "bare-update"}, "update")
+    w.track(bare)
+    m = w.clean(a, main, repo=bare)
+    w.publish(m, repo=lane)
+    w.withdraw(a, first, repo=lane)
+    w.withdraw(b, second, repo=bare)
+    view = w.bare_view(w.dev)
+    w.mark("git-dir")
+    c = w.change(w.base, "in the checkout", {"checkout": "bare-c"})
+    third = w.review(c)
+    w.publish(c, repo=view)
+    d = w.change(c, "through the git directory", {"view": "bare-d"}, repo=view)
+    w.review(d, after=third, repo=view)
+    w.publish(d)
+    w.withdraw(c, third, repo=view)
+
+
+FIFTH_PASS = {
+    "lane-publish": lane_publish,
+    "lane-withdraw": lane_withdraw,
+    "lane-copies": lane_copies,
+    "symlink-place": symlink_place,
+    "bare-place": bare_place,
+}
+
+
 CASES = {
     "A": linear, "B": own_squash, "intbase": shallow_integration, "legacy": legacy,
     "move": movement, "movedirect": lambda w: movement(w, True), "multi": multi,
@@ -549,5 +711,5 @@ CASES = {
     "withdraw": withdraw, "read-A": linear, "read-B": own_squash, "read-C": compact,
     "copy-review": lambda w: retract(w, "other-clone"),
     "clone-driver": lambda w: conflict(w, driver=True),
-    **ADDITIONS, **THIRD_PASS, **FOURTH_PASS,
+    **ADDITIONS, **THIRD_PASS, **FOURTH_PASS, **FIFTH_PASS,
 }

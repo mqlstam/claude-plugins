@@ -77,6 +77,18 @@ A publish that was cut off is judged on its rerun, not by the race rule.
 still rest on them; a new publication may not. The next `withdrawn` call in that
 place owes them too: after it, no open green head may need any of them.
 
+**One place, several shapes.** A review's place is its machine label and the real
+path of the common git directory of the clone the generator made it in. A linked
+worktree of that clone, a symbolic link to the clone or to such a worktree, and the
+clone's git directory passed as a bare repository are all that place: a receipt made
+through one shape is believed through every other, and a withdrawal said through one
+owes the reviews made through another. A copy of a worktree's directory is still that
+place, because its `.git` file names the same common directory; a copy of the clone's
+own directory is not, nor the same directory under another machine label. From seed 491
+every clone gets a linked worktree and, by draws of their own, a link and a git
+directory view; each call on a clone goes through one of its shapes, drawn from a
+generator kept apart from the world's, so seeds 0-490 build the histories they built.
+
 **Answers say what was written.** `marked` holds every marker the call wrote and
 nothing absent from disk. `failed` holds every commit given `failure` whose post
 was answered. A `publish` that got an answer for a post says `posted` and not

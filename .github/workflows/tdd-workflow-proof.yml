@@ -1,0 +1,80 @@
+# The property suite's whole seed range (tdd-workflow/scripts/tests/proof) against the
+# publish rule, when the rule, the script that writes the receipts it reads, the suite or
+# this file changes; tdd-workflow-tests.yml runs on every change, on both systems, and
+# judges the fixed cases and every mutation's pinned worlds. A file of its own so that
+# GitHub's own path filter decides when it runs. Not a required check: a run the filter
+# skips never reports, so a required one would hold every other pull request; making it
+# required means one workflow that always runs and skips its shards with `if:` instead.
+# No secrets; read-only token.
+name: tdd-workflow proof range
+
+on:
+  pull_request:
+    paths:
+      - tdd-workflow/scripts/verify_verdict.py
+      - tdd-workflow/scripts/verify-state.py
+      - tdd-workflow/scripts/tests/proof/**
+      - .github/workflows/tdd-workflow-proof.yml
+  push:
+    branches: [main]
+    paths:
+      - tdd-workflow/scripts/verify_verdict.py
+      - tdd-workflow/scripts/verify-state.py
+      - tdd-workflow/scripts/tests/proof/**
+      - .github/workflows/tdd-workflow-proof.yml
+
+permissions:
+  contents: read
+
+env:
+  # 0-490 as the generator has always built them; 491-573 every clone in several shapes:
+  # four worlds of each fifth-pass history, then every family once.
+  SEEDS: 0-573
+  # The time sits in 405-432 (21 cut-off worlds): its shard takes four and a half minutes
+  # on a laptop, the others one to two; no count under twenty splits it further.
+  SHARDS: 6
+  RUNNER: tdd-workflow/scripts/tests/proof/harness/run.py
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    # Splitting a range takes a second; five minutes ends a hung runner.
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      # GitHub's own checkout, pinned to the commit of v7.0.1.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Shards that cover the range exactly
+        id: plan
+        run: |
+          shards=$(python3 "$RUNNER" --seeds "$SEEDS" --plan "$SHARDS")
+          echo "$shards"
+          echo "shards=$shards" >> "$GITHUB_OUTPUT"
+
+  seeds:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    runs-on: ubuntu-latest
+    # The slowest shard takes four and a half minutes on a laptop; fifteen leaves three
+    # times that for a slow runner and ends a hung world instead of GitHub's six hours.
+    timeout-minutes: 15
+    steps:
+      # GitHub's own checkout, pinned to the commit of v7.0.1.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # Red when a seed is red or a world errors, or when the seeds judged are not the
+      # shard named; exceptional reds and honest refusals are counted, not red.
+      - name: Seeds ${{ matrix.shard }}
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          python3 --version
+          git --version
+          python3 "$RUNNER" --seeds "$SHARD" --no-cases --summary "$GITHUB_STEP_SUMMARY"

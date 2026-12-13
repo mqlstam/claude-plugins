@@ -4,6 +4,7 @@ It writes no file in the tree: every world lives in its own directory under /tmp
 
 import argparse
 import hashlib
+import json
 import os
 import sys
 import tempfile
@@ -20,6 +21,7 @@ from mutations import MUTATIONS, RULE, WITNESSES, DoesNotApply, load, source
 from world import World
 
 HERE = Path(__file__).resolve().parent
+REPOSITORY = HERE.parents[4]
 COMMAND = "~/.endoxia-ops/heavy-slot.sh --line light python3 harness/run.py"
 # Counts of shapes and honest refusals are by distinct world, even when a world publishes
 # several heads. Exceptional reds need a direct push or merge on main and cannot witness a
@@ -46,6 +48,13 @@ def isolate():
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seeds", help="inclusive ranges e.g. 0-299 or 0-7,23,62, plus fixed cases")
+    parser.add_argument("--no-cases", action="store_true",
+                        help="with --seeds, judge the seeds alone (the unit run judges the cases)")
+    parser.add_argument("--plan", type=int, metavar="N",
+                        help="print N contiguous shards covering the one range of --seeds, as JSON")
+    parser.add_argument("--summary", metavar="FILE",
+                        help="also append the counts as Markdown to FILE, outside the repository "
+                             "(a CI job's $GITHUB_STEP_SUMMARY)")
     parser.add_argument("--case", choices=CASES, help="run this fixed case alone")
     parser.add_argument("--mutation", choices=(*MUTATIONS, "all"),
                         help="run one mutation, or repeat the selection for all mutations")
@@ -59,6 +68,11 @@ def arguments():
         parser.error("--regressions takes --mutation NAME or all and selects its own worlds")
     if args.first and not args.mutation:
         parser.error("--first searches for a mutation's witness: give --mutation")
+    if args.no_cases and (args.case or not args.seeds):
+        parser.error("--no-cases takes --seeds")
+    if args.summary and Path(args.summary).resolve().is_relative_to(REPOSITORY):
+        parser.error("the runner writes no file in the repository: "
+                     "give --summary a path outside it")
     args.selections = []
     if args.seeds:
         try:
@@ -70,7 +84,20 @@ def arguments():
                 args.selections.append(range(lo, hi + 1))
         except ValueError:
             parser.error("use increasing, disjoint ranges of nonnegative seeds")
+    if args.plan is not None and (len(args.selections) != 1 or args.mutation or args.case
+                                  or not 1 <= args.plan <= len(args.selections[0])):
+        parser.error("--plan N takes one range of at least N seeds and nothing else")
     return args
+
+
+def shards(seeds, count):
+    """`count` contiguous ranges, as even as whole seeds allow, that together are `seeds`
+    exactly: every seed in one shard, none twice, none missing (checked here)."""
+    edges = [seeds.start + len(seeds) * k // count for k in range(count + 1)]
+    parts = [range(low, high) for low, high in zip(edges, edges[1:])]
+    if [seed for part in parts for seed in part] != list(seeds) or not all(parts):
+        raise AssertionError(f"shards {parts} do not cover {seeds} exactly")
+    return [f"{part[0]}-{part[-1]}" for part in parts]
 
 
 def counts(values):
@@ -100,6 +127,9 @@ class Report:
         self.witnesses = {"Seeds": [], "Cases": []}
         # Worlds red under the mutation and green on the rule, in run order.
         self.caught = []
+        # Seeds judged, in run order: a range that shrinks shows here.
+        self.judged = []
+        self.named = args.seeds
         self.mutation = args.mutation
         self.errors = 0
         # The cut-off class: per command, how many worlds were cut at each request.
@@ -112,6 +142,8 @@ class Report:
         label = "Cases" if fixed else "Seeds"
         stats = self.stats[label]
         stats["run"] += 1
+        if not fixed:
+            self.judged.append(name)
         if not fixed and world:
             self.shapes.update(world.shapes)
         replay = COMMAND + self.option + (f" --case {name}" if fixed else f" --seeds {name}-{name}")
@@ -180,6 +212,34 @@ class Report:
             lines.extend(["", "Red, exceptional red and errors, in run order:", "",
                           *self.failures])
         print("\n".join(lines), flush=True)
+
+    def markdown(self, state, expected):
+        """The counts a CI job shows: the seeds named and judged, each outcome, the honest
+        refusals by kind, and every red seed or error with the command that rebuilds it."""
+        seeds, cases = self.stats["Seeds"], self.stats["Cases"]
+        lines = [f"### Property suite: {self.title}", "",
+                 f"{state}. Seeds named `{self.named}` ({len(expected)}), judged "
+                 f"{len(self.judged)}" + ("." if self.judged == expected
+                                          else ": **not the seeds named**."), "",
+                 "| | run | green | red | exceptional red | error | honest refusal |",
+                 "|---|---|---|---|---|---|---|"]
+        for label, totals in (("Seeds", seeds), ("Cases", cases)):
+            if totals["run"]:
+                lines.append(f"| {label} | " + " | ".join(
+                    str(totals[f]) for f in ("run", "green", "red", "exceptional red", "error",
+                                             "honest refusal")) + " |")
+        lines.extend(["", "Honest refusals by kind, in worlds: "
+                      + (", ".join(f"{k} {v}" for k, v in sorted(
+                          (self.kinds["Seeds"] + self.kinds["Cases"]).items())) or "none")
+                      + " (a world can hold more than one kind, and counts under its outcome"
+                        " too).",
+                      "", *(f"- {line}" for line in self.coverage()), "",
+                      f"Run time {time.monotonic() - self.started:.0f} s."])
+        reds = [f for f in self.failures if " red" in f.split("`")[0] or " ERROR" in f]
+        ordinary = [f for f in reds if " exceptional red" not in f.split("`")[0]]
+        if ordinary:
+            lines.extend(["", "Red and errors:", "", *ordinary])
+        return "\n".join(lines) + "\n"
 
 
 def exercise(name, build, rule, reader_shift=0, cut=None):
@@ -262,8 +322,19 @@ def run(args, jobs, rule, digest):
         # Show progress without streaming a line per passing seed.
         if report.stats["Seeds"]["run"] and report.stats["Seeds"]["run"] % 25 == 0:
             print("Seeds", counts(report.stats["Seeds"]), flush=True)
-    report.save("Stopped on error" if report.errors else "Complete")
-    return (2 if report.errors else int(bool(report.first))), report.caught
+    state = "Stopped on error" if report.errors else "Complete"
+    report.save(state)
+    status = 2 if report.errors else int(bool(report.first))
+    if not args.mutation and not args.case:
+        # Every seed named is judged, once, in order: a range that shrinks is an error.
+        expected = [seed for group in args.selections for seed in group]
+        if report.judged != expected:
+            print(f"Judged {len(report.judged)} of the {len(expected)} seeds named.", flush=True)
+            status = 2
+        if args.summary:
+            with open(args.summary, "a", encoding="utf-8") as out:
+                out.write(report.markdown(state, expected))
+    return status, report.caught
 
 
 def world_of(name):
@@ -273,8 +344,12 @@ def world_of(name):
 
 def main():
     args = arguments()
+    if args.plan is not None:
+        print(json.dumps(shards(args.selections[0], args.plan)))
+        return 0
     isolate()
-    jobs = [(name, CASES[name]) for name in ([args.case] if args.case else CASES)]
+    jobs = [] if args.no_cases else [
+        (name, CASES[name]) for name in ([args.case] if args.case else CASES)]
     if not args.case and args.selections:
         jobs.extend((n, generate) for group in args.selections for n in group)
     if not args.mutation:

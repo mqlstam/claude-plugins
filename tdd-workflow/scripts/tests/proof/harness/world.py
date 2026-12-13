@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 from oracle import (Review, answered_posts, contested, explain, final, landing, pointed,
                     published_where)
-from server import NotFound, Server, Unread, blobs, exists, git, merge, tree
+from server import NotFound, Server, Unread, blobs, exists, git, invoke, merge, tree
 
 
 def commit(repo, subject, oid, *parents):
@@ -59,8 +59,14 @@ def cuts(methods):
     return result
 
 
-def review_dir(repo):
-    return repo / ".git" / "verify-reviews"
+def git_dir(clone):
+    """A clone's common git directory: `.git` in a checkout, the clone itself when bare."""
+    dot = clone / ".git"
+    return dot if dot.is_dir() else clone
+
+
+def review_dir(clone):
+    return git_dir(clone) / "verify-reviews"
 
 
 class World:
@@ -94,7 +100,18 @@ class World:
         self.refusals = set()
         self.events = []
         self.exceptional = False
+        # Clones hold receipts. Every path the rule can be called through reaches one
+        # clone (section 2, Clones): the clone itself, a linked worktree of it, a symbolic
+        # link to either, or its git directory read as a bare repository. `doors` lists a
+        # clone's paths, `home` gives each path its clone and `door_kind` says which shape
+        # it is. With doors open (`open_doors`) every clone gets more shapes and a call on
+        # a clone goes through any of them, drawn from a generator of their own.
         self.clones = []
+        self.home = {}
+        self.doors = {}
+        self.door_kind = {}
+        self.door_rand = None
+        self.lanes = 0
         self.tokens = set()
 
         self.remote = root / "server.git"
@@ -116,11 +133,99 @@ class World:
     def register(self, repo, machine="desktop"):
         self.clones.append(repo)
         self.machines[repo] = machine
+        self.home[repo] = repo
+        self.doors[repo] = [repo]
+        self.door_kind[repo] = "clone"
+        if self.door_rand:
+            self.furnish(repo)
         return repo
 
+    def clone_bare(self):
+        """A bare clone of R (`git clone --bare`), tracking R's main like any clone."""
+        dest = self.root / f"reader{len(self.clones)}.git"
+        git(self.root, "clone", "-q", "--bare", "--no-local", "--no-tags",
+            str(self.remote), str(dest))
+        self.register(dest)
+        self.track(dest)
+        return dest
+
+    def enter(self, path, repo, kind):
+        """Another shape of the clone `repo` reaches: calls through `path` are calls on it."""
+        clone = self.home[repo]
+        self.home[path] = clone
+        self.doors[clone].append(path)
+        self.door_kind[path] = kind
+        return path
+
+    def worktree(self, repo, head="HEAD"):
+        """A linked worktree of the clone (`git worktree add`): a checkout and a HEAD of
+        its own, on a branch of its own, sharing the clone's common git directory. A
+        partial clone's worktree is not checked out (no blob may be fetched)."""
+        clone = self.home[repo]
+        self.lanes += 1
+        path = self.root / f"lane{self.lanes}"
+        partial = invoke(clone, "config", "--get", "remote.origin.promisor",
+                         codes=(0, 1)).stdout.strip() == "true"
+        git(clone, "worktree", "add", "-q", *(["--no-checkout"] if partial else []),
+            "-b", f"lane{self.lanes}", str(path), head)
+        return self.enter(path, clone, "worktree")
+
+    def link(self, repo):
+        """A symbolic link to a clone's directory or to one of its worktrees."""
+        path = self.root / f"link{len(self.door_kind)}"
+        path.symlink_to(repo, target_is_directory=True)
+        return self.enter(path, repo, "link")
+
+    def bare_view(self, repo):
+        """The clone's git directory passed as `clone`: a bare repository of the clone."""
+        clone = self.home[repo]
+        assert git_dir(clone) != clone, "a bare clone is already its own git directory"
+        return self.enter(git_dir(clone), clone, "git-dir")
+
+    def checkout(self, entry, head):
+        """Move a worktree's HEAD (its own branch) to head, with its files."""
+        git(entry, "update-ref", "HEAD", head)
+        if (entry / ".git").exists() and invoke(
+                entry, "config", "--get", "remote.origin.promisor",
+                codes=(0, 1)).stdout.strip() != "true":
+            git(entry, "read-tree", "--reset", "-u", head)
+        return head
+
+    def head(self, entry):
+        """The commit a path's own HEAD names."""
+        return git(entry, "rev-parse", "HEAD")
+
+    def open_doors(self):
+        """From here on every clone has a linked worktree, and maybe a symbolic link and
+        its git directory as a bare repository, and a call on a clone goes through any of
+        its shapes (section 2: they are one place)."""
+        self.door_rand = random.Random(f"doors/{self.seed}")
+        for clone in list(self.clones):
+            self.furnish(clone)
+
+    def furnish(self, clone):
+        lane = self.worktree(clone)
+        if self.door_rand.random() < 0.5:
+            self.link(self.door_rand.choice([clone, lane]))
+        if self.door_rand.random() < 0.5 and git_dir(clone) != clone:
+            self.bare_view(clone)
+
+    def door(self, repo):
+        """The path a call on `repo` goes through. A path a history names is kept; a call
+        on a clone goes through any of its shapes once doors are open."""
+        if self.door_rand is None or self.home[repo] != repo:
+            entry = repo
+        else:
+            entry = self.door_rand.choice(self.doors[repo])
+        if self.door_kind[entry] != "clone":
+            self.mark("through-" + self.door_kind[entry])
+        return entry
+
     def place(self, repo):
-        # All generated clones are ordinary checkouts, including the directory copies.
-        return self.machines[repo], str((repo / ".git").resolve())
+        """The place of a receipt made or read through this path (section 2): the machine
+        of the clone it reaches and the real path of that clone's common git directory."""
+        clone = self.home[repo]
+        return self.machines[clone], str(git_dir(clone).resolve())
 
     @contextmanager
     def caller(self):
@@ -199,7 +304,7 @@ class World:
 
     def review(self, head, verdict="READY", *, after=None, start=None,
                integration=None, repo=None, reread=False, old_format=False):
-        repo = repo or self.dev
+        repo = self.door(repo or self.dev)
         target = tree(repo, head)
         # Section 2 uses 16 hex digits. Vary prefixes as real review IDs do.
         rid = hashlib.sha256(f"{self.seed}/{len(self.reviews)}".encode()).hexdigest()[:16]
@@ -246,13 +351,13 @@ class World:
         machine, git_dir = self.made[rid]
         if not old_format:
             receipt["origin"] = dict(machine=machine, git_dir=git_dir)
-        directory = review_dir(repo)
+        directory = review_dir(self.home[repo])
         directory.mkdir(exist_ok=True)
         for suffix, obj in ((".json", request), (".receipt.json", receipt)):
             (directory / (rid + suffix)).write_text(json.dumps(obj) + "\n")
         git(repo, "update-ref", "refs/verify-reviews/" + rid, target)
         self.mark(kind, verdict)
-        if repo != self.dev:
+        if self.home[repo] != self.dev:
             self.mark("second-clone-review")
         return rid
 
@@ -302,7 +407,7 @@ class World:
                 refusal_kind=None, pull=True):
         """Publish from a clone. `pull=False` publishes a commit R already holds without
         opening a pull request for it (its pull request exists, or it is under one)."""
-        repo = repo or self.dev
+        repo = self.door(repo or self.dev)
         if not missing:
             self.send(head, repo)
             if pull:
@@ -358,10 +463,10 @@ class World:
 
     def markers(self, repo):
         return {json.loads(marker.read_text())["id"]
-                for marker in review_dir(repo).glob("*.withdrawn.json")}
+                for marker in review_dir(self.home[repo]).glob("*.withdrawn.json")}
 
     def withdraw(self, head, *targets, repo=None):
-        repo = repo or self.dev
+        repo = self.door(repo or self.dev)
         place = self.place(repo)
         held = exists(self.remote, head)
         unread = self.server.unread

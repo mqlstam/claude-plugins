@@ -18,9 +18,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    # The suite takes under three minutes on a laptop (half of it the property suite's
-    # fixed cases and mutation witnesses; its seed range runs by hand); ten leaves room
-    # for a slow runner and ends a hung test instead of GitHub's six hours.
+    # The suite takes under three minutes on a laptop (over half of it the property suite's
+    # fixed cases and mutation witnesses; its seed range runs in tdd-workflow-proof.yml);
+    # ten leaves room for a slow runner and ends a hung test instead of GitHub's six hours.
     timeout-minutes: 10
     steps:
       # GitHub's own checkout, pinned to the commit of v7.0.1.

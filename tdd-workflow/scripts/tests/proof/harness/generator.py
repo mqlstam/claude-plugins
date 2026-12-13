@@ -1,7 +1,7 @@
 """Stratify by history shape, then vary edits, timing and review choices by seed."""
 
-from cases import (ADDITIONS, FOURTH_PASS, THIRD_PASS, compact, conflict, legacy, linear,
-                   movement, multi, ours, own_squash, partial, retract, shallow,
+from cases import (ADDITIONS, FIFTH_PASS, FOURTH_PASS, THIRD_PASS, compact, conflict, legacy,
+                   linear, movement, multi, ours, own_squash, partial, retract, shallow,
                    shallow_integration, withdraw)
 from server import blobs, git, merge, tree
 from world import commit
@@ -233,7 +233,7 @@ def generate(w):
         # The third run pins seven worlds of each of its four histories.
         latest = list(THIRD_PASS.values())
         family = latest[(w.seed - 377) % len(latest)]
-    else:
+    elif w.seed < 491:
         # Give each fourth-pass history seven worlds before mixing all families.
         fourth = list(FOURTH_PASS.values())
         offset = w.seed - 405
@@ -242,6 +242,20 @@ def generate(w):
         else:
             cycle = FAMILIES + list(ADDITIONS.values()) + list(THIRD_PASS.values()) + fourth
             family = cycle[(offset - 7 * len(fourth)) % len(cycle)]
+    else:
+        # From 491 every clone also has a linked worktree, and maybe a symbolic link and its
+        # git directory as a bare repository, and calls on a clone go through any of them:
+        # one place in many shapes is the ordinary case. Four worlds of each fifth-pass
+        # history first, then every family in turn.
+        w.open_doors()
+        fifth = list(FIFTH_PASS.values())
+        offset = w.seed - 491
+        if offset < 4 * len(fifth):
+            family = fifth[offset % len(fifth)]
+        else:
+            cycle = (FAMILIES + list(ADDITIONS.values()) + list(THIRD_PASS.values())
+                     + list(FOURTH_PASS.values()) + fifth)
+            family = cycle[(offset - 4 * len(fifth)) % len(cycle)]
     if w.rand.choice([True, False]):
         w.base = w.on_main({"initial": f"initial-{w.seed}"}, "starting-point")
         w.mark("main-before-work")

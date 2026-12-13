@@ -81,11 +81,18 @@ Terms the sentence rests on (the product's, not the rule's):
   by a label of its own choosing (the product reads an identifier from the machine; here
   one disk stands for several machines). The same directory read under another label
   stands for a faithful copy of it at the same path on another machine.
+  One clone can be reached in more than one shape, and each is the same place: through a
+  linked worktree of it (`git worktree add`: a checkout and a HEAD of its own, the same
+  common git directory, so the same receipts), through a symbolic link to its directory,
+  and as a bare repository passed as `clone`. A receipt made through one shape is believed
+  through the others, and a `withdraw` said through one marks what was made through
+  another. (Linked worktrees are the daily case: every check checkout and every lane's
+  checkout on the machines this is built for is one.)
 - **The user's configuration**: the harness may set `HOME` (and with it `~/.gitconfig`
   and `~/.config/git/attributes`) and any `GIT_*` variable in the environment it calls the
   rule from, as a user's shell would have them. The rule must not be reached by them.
-- **Receipts**, in `<clone's common git dir>/verify-reviews/`, in 1.22.1's file format
-  (`verify-state-1.22.py` beside this file is that version, for reference and for use):
+- **Receipts**, in `<clone's common git dir>/verify-reviews/`, in 1.22.1's file format, with 1.23.0's `origin`
+  (the harness writes them itself; the fixed case `receipt-1.22.1` writes one without it):
   - `<id>.json`, the request: `id` (16 hex), `kind` (`full` | `delta` | `integration`),
     `base` (tree id: where the shown diff starts), `tree` (tree id: where it ends),
     `predecessor` (the review a delta continues, else null), and for an integration
@@ -129,7 +136,7 @@ takes that from git, and with one-token files it never happens.
 own line, separated by enough fixed lines that changes to different slots merge cleanly
 and changes to one slot conflict. The unit of "a change" becomes (path, slot). If the
 oracle cannot be made exact for it (for instance for marker regions that span slots),
-leave mode 2 out and say so in `FINDINGS.md`; do not approximate.
+leave mode 2 out and say so in `ORACLE.md`; do not approximate.
 
 ## 4. What the harness hands the rule, and what it answers
 
