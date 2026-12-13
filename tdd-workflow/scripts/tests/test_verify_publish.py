@@ -482,23 +482,36 @@ class NamedTestsSection11Test(unittest.TestCase):
         self.assertIsNone(pattern_1224.fullmatch(gemini_reader))
         self.assertIsNone(pattern_1224.fullmatch(unknown_reader))
 
-        # 2. 1.23.0: one pattern in one place checks shape, never a provider list.
+        # 2. 1.23.0: one pattern in one place checks shape (1.22.5's shape extended by `reader`), never a provider list.
         self.assertIs(vs.REVIEWER_PATTERN, vv.REVIEWER_PATTERN)
-        for valid in ("native", gemini_reader, unknown_reader, merging_reader):
+        colon_model_reader = "attested:openrouter:deepseek/r1:free:verify-r1"
+        slash_at_reader = "attested:zephyr-labs:quill/9-max@2:verify-r1"
+        for valid in (
+            "native",
+            gemini_reader,
+            unknown_reader,
+            merging_reader,
+            colon_model_reader,
+            slash_at_reader,
+            "attested:codex:verify-r1",  # earlier pre-1.22.5 form stays valid
+        ):
             self.assertIsNotNone(vv.REVIEWER_PATTERN.fullmatch(valid), valid)
         for invalid in (
             "",
             "arbitrary",
-            "attested:codex:missing-model",
-            "reader:missing-family-and-model",
-            "attested::m:t",
-            "attested:f::t",
-            "attested:f:m:",
+            "attested:",
+            "attested:codex",
+            "reader:",
+            "reader:onlyone",
+            "attested::verify-r1",
+            "attested:codex:gpt-6.3-astra::",
+            "attested:codex:gpt-6.3-astra::verify-r1",
+            "attested:openrouter:deepseek/r1:free:",
             "attested:f:m:has space",
         ):
             self.assertIsNone(vv.REVIEWER_PATTERN.fullmatch(invalid), invalid)
 
-        # 3. review-end CLI records unknown family/model as given, refuses bad shapes without naming providers.
+        # 3. review-end CLI records unknown provider/model as given, refuses bad shapes without naming providers.
         def run_cli(cwd: Path, *args: str):
             return subprocess.run(
                 [sys.executable, str(SCRIPTS / "verify-state.py"), *args],
@@ -523,7 +536,7 @@ class NamedTestsSection11Test(unittest.TestCase):
             self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
             rid = _re.search(r"review (\w+)", started.stdout).group(1)
 
-            bad = run_cli(root, "review-end", rid, "READY", "--reviewer", "attested:codex:no-model")
+            bad = run_cli(root, "review-end", rid, "READY", "--reviewer", "attested:codex")
             self.assertEqual(bad.returncode, 1)
             for provider in ("codex", "claude", "gemini", "openai", "anthropic"):
                 self.assertNotIn(provider, bad.stdout.lower(), bad.stdout)
@@ -534,13 +547,16 @@ class NamedTestsSection11Test(unittest.TestCase):
             receipt = json.loads((common / "verify-reviews" / f"{rid}.receipt.json").read_text())
             self.assertEqual(receipt["reviewer"], unknown_reader)
 
-            # Description carries form:family:model without the task id.
+            # Description carries form:provider:model without the task/session id (preserving colons in model ids).
             self.assertEqual(vv._reviewer_kind("native"), "native")
             self.assertEqual(vv._reviewer_kind(gemini_reader), "attested:gemini:gemini-4-neon")
             self.assertEqual(vv._reviewer_kind(unknown_reader), "attested:acme:future-9")
             self.assertEqual(vv._reviewer_kind(merging_reader), "reader:acme:future-9")
+            self.assertEqual(vv._reviewer_kind(colon_model_reader), "attested:openrouter:deepseek/r1:free")
+            self.assertEqual(vv._reviewer_kind(slash_at_reader), "attested:zephyr-labs:quill/9-max@2")
             self.assertNotIn("task-42", vv._reviewer_kind(gemini_reader))
             self.assertNotIn("sess-7", vv._reviewer_kind(merging_reader))
+            self.assertNotIn("verify-r1", vv._reviewer_kind(colon_model_reader))
 
         # 4. covers, publish, and withdraw answer identically when every reader is renamed.
         def flow(w: World):

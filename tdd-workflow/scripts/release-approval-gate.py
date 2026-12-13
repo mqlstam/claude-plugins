@@ -3190,8 +3190,10 @@ def review_end_problem(cmd: str, payload: dict) -> str | None:
     """`verify-state.py review-end` writes the reviewer's receipt that a VERIFY verdict is
     made from (plugin 1.22.0). A subagent may end a review only as the correctness-reviewer
     (the payload's `agent_type`, measured 2026-12-12 as
-    `claude-tdd-workflow:correctness-reviewer`); a main session only in the `attested:<family>:<model>:<task>`
-    form a delegated reviewer uses or the `reader:<family>:<model>:<session>` form a merging session uses.
+    `claude-tdd-workflow:correctness-reviewer`); a main session only in the attested form a reviewer
+    delegated through T3 uses (its shape is verify-state.py's to check; which model may read is
+    skills/feature/phases/04-verify.md, step 2a), or the `reader:<provider>:<model>:<session>` form
+    a merging session uses, which no hook can check and the verdict labels.
     The mistake this stops is an author ending its own review: until 1.22.0 an author's
     `record` was the verdict, and 185 of 238 records after a refusal on endoxia-worker-1
     (2026-11-12..12-12) had no reviewer run in between."""
@@ -3228,11 +3230,11 @@ def review_end_problem(cmd: str, payload: dict) -> str | None:
                     f"Nothing was used.")
         return None
     if not (reviewer.startswith("attested:") or reviewer.startswith("reader:")):
-        return ("Refused: the main conversation does not end a VERIFY review as `native`. The reviewer "
-                f"ends it: a {REVIEWER_AGENT} subagent as `native`, a delegated reviewer as "
-                "`attested:<family>:<model>:<task>`, or a merging session reading a PR as "
-                "`reader:<family>:<model>:<session>`. The author starts the review (`review-start`) and runs `publish` "
-                "after it ended. Nothing was used.")
+        return ("Refused: the main conversation does not end a VERIFY review. The reviewer ends it: a "
+                f"{REVIEWER_AGENT} subagent as `native`, a delegated reviewer as "
+                "`attested:<provider>:<model>:<clientRequestId>`, or a merging session reading a PR as "
+                "`reader:<provider>:<model>:<session>`. The author starts the review "
+                "(`review-start`) and runs `publish` after it ended. Nothing was used.")
     return None
 
 

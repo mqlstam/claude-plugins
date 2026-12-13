@@ -100,9 +100,12 @@ SANDBOX_GIT_VERBS = frozenset({
 })
 
 _OID_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
-# One reviewer pattern in one place (landing-v2.md §4): checked by shape, never against a list of providers.
+# One reviewer pattern in one place (1.22.5 shape extended by `reader`, landing-v2.md §4):
+# `native`, or `attested:`/`reader:` then `<provider>:<model>:<clientRequestId>` (or `<session>`);
+# each part a non-empty word T3 gives (letters, digits, `._-`, and `/@+` too), a model id may hold
+# a `:` of its own. Earlier `attested:<provider>:<clientRequestId>` receipts stay valid.
 REVIEWER_PATTERN = re.compile(
-    r"^(?:native|(?:attested|reader):[A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9][A-Za-z0-9._-]*:[\w.:-]+)$"
+    r"^(?:native|(?:attested|reader):[A-Za-z0-9][\w.-]*(?::[\w.@/+-]+)+)$"
 )
 _IOPLATFORM_UUID_RE = re.compile(r'"IOPlatformUUID"\s*=\s*"([^"]+)"')
 _LINK_NEXT_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
@@ -1462,12 +1465,12 @@ def _prior_publish_description(statuses: list[dict]) -> str | None:
 
 
 def _reviewer_kind(reviewer: str) -> str:
-    """Form with family and model, without the task/session id (landing-v2.md §5 step 5)."""
+    """Form with provider and model, without the trailing clientRequestId/session id (§5 step 5)."""
     if reviewer == "native":
         return "native"
-    parts = reviewer.split(":", 3)
+    parts = reviewer.split(":")
     if len(parts) >= 3 and parts[0] in ("attested", "reader"):
-        return f"{parts[0]}:{parts[1]}:{parts[2]}"
+        return ":".join(parts[:-1])
     return reviewer or "unknown"
 
 
