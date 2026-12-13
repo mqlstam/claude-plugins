@@ -229,9 +229,16 @@ class PrimaryCheckoutTest(Checkouts):
         self.refused(f"env -i git -C {self.primary} stash pop", cwd=self.other)
         self.allowed(f"cd {self.lane} && git checkout main", cwd=self.primary)
 
-    def test_a_directory_computed_at_runtime_passes(self):
-        self.allowed('cd "$WT" && git checkout main', cwd=self.primary)
-        self.allowed('git -C "$WT" reset --hard', cwd=self.primary)
+    def test_a_guarded_verb_in_a_directory_computed_at_runtime_is_refused(self):
+        # The reader cannot place it, so it is refused rather than guessed; the message
+        # names the form that is always readable.
+        self.refused('cd "$WT" && git checkout main', cwd=self.lane, word="git -C <absolute path> checkout")
+        self.refused('git -C "$WT" reset --hard', cwd=self.lane, word="computed path")
+        self.refused('cd "$WT" && rm -rf lane', cwd=self.lane, word="rm -r <absolute path>")
+        # Without a guarded verb an unreadable directory is never a refusal.
+        for command in ('cd "$WT" && git status', 'git -C "$WT" log -1', 'cd "$WT" && git commit -m x',
+                        'cd "$WT" && rm -f x.log', 'popd && git fetch', 'rm -rf "$T"'):
+            self.allowed(command, cwd=self.lane)
 
     def test_text_handed_to_a_shell_is_read_and_a_remote_host_is_not(self):
         self.refused("bash -c 'git stash && git pull'", cwd=self.primary)
