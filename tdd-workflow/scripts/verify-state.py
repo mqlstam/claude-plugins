@@ -15,6 +15,14 @@ Landing v2 (plugin 1.23.0):
   and the commit graph judged against the merge base GitHub computes for the default
   branch. `.claude/.verify-state.json`, `record`, `check`, `integrate`, `review-marker`
   and `review-covers` are gone.
+- `review-end` writes the receipt once. `--reviewer` names the run: `native` for a
+  correctness-reviewer subagent (the release gate's hook allows it only from that agent
+  type; a subagent cannot know its own id), `attested:<provider>:<model>:<clientRequestId>`
+  for a reviewer delegated through T3, or `reader:<provider>:<model>:<session>` for a
+  session reading another author's branch (never on an integration review). Its shape is
+  checked, never a list of providers or models: any model T3 offers can read (the rule for
+  which is `skills/feature/phases/04-verify.md`, step 2a). Receipts in the earlier form
+  `attested:<provider>:<clientRequestId>` stay valid.
 - `publish` computes coverage in an isolated empty bare repository borrowing only the
   clone's objects (no clone config, attributes, replace refs, shallow file or promisor
   remote), posts the `verify/verdict` commit status over HTTPS, reads it back, and prints
@@ -681,14 +689,16 @@ def review_end(root: Path, review_id: str, verdict: str, reviewer: str) -> int:
         return 1
     if not REVIEWER_PATTERN.fullmatch(reviewer or ""):
         print(
-            "refused: --reviewer names the run that read the change and must have the shape "
-            "`native`, `attested:<family>:<model>:<task>`, or `reader:<family>:<model>:<session>`"
+            "refused: --reviewer names the run that read the change: `native` for a "
+            "correctness-reviewer subagent, `attested:<provider>:<model>:<clientRequestId>` for "
+            "a reviewer delegated through T3, or `reader:<provider>:<model>:<session>` for a "
+            "session reading another author's branch, naming the provider and model that read"
         )
         return 1
     if request.get("kind") == "integration" and reviewer.startswith("reader:"):
         print(
             "refused: an integration review cannot be ended as `reader`; the session that resolved "
-            "the conflict is its author, so it needs `native` or `attested:<family>:<model>:<task>`"
+            "the conflict is its author, so it needs `native` or `attested:<provider>:<model>:<clientRequestId>`"
         )
         return 1
     machine_id = read_machine_id()

@@ -1,6 +1,6 @@
 ---
 name: correctness-reviewer
-description: Independent, read-only correctness review of a finished diff against the slice's stated requirements. Reports only defects with a concrete failure scenario. VERIFY runs this brief on another model family (Codex through T3 Code) when it can, and launches this agent when it cannot.
+description: Independent, read-only correctness review of a finished diff against the slice's stated requirements. Reports only defects with a concrete failure scenario. VERIFY runs this brief on a model of another family than the builder's, delegated through T3 Code, when one can run, and launches this agent only when none can (skills/feature/phases/04-verify.md, step 2a).
 tools: Read, Grep, Glob, Bash
 model: opus
 ---
@@ -172,8 +172,8 @@ python3 <verify-state.py path from the request> review-end <review id> READY|NEE
 
 - As this plugin's subagent: `native`. The release gate lets only the
   correctness-reviewer agent end a review that way.
-- As a delegated task: `attested:<family>:<model>:<request id>`, with the real family
-  and real model of the run and the request id the brief names.
+- As a delegated task through T3: `attested:<provider>:<model>:<request id>`, the
+  provider instance and model you run on and the request id, as the brief names them.
 
 One plain command, nothing appended. It writes a receipt once. Without a review id in
 the brief, say so in the report and end nothing.

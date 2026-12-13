@@ -61,6 +61,16 @@ class ReviewEndGateTest(unittest.TestCase):
                       agent_id="a1b2", agent_type="correctness-reviewer")
         self.assertIn("--reviewer native", reason)
 
+    def test_any_delegated_reader_ends_under_its_real_name(self):
+        for reader in ("attested:antigravity:gemini-4-neon:verify-r1", "attested:cursor:grok-4.7:verify-r1",
+                       "attested:zephyr-labs:quill/9-max@2:verify-r1"):
+            self.assertIsNone(hook(f"{VS} review-end 0123456789abcdef READY --reviewer {reader}"), reader)
+
+    def test_the_refusal_names_the_identity_by_its_parts_not_by_two_providers(self):
+        reason = hook(f"{VS} review-end 0123456789abcdef READY --reviewer native")
+        self.assertIn("attested:<provider>:<model>:<clientRequestId>", reason)
+        self.assertNotIn("codex|claude", reason)
+
     def test_review_end_is_one_plain_command(self):
         reason = hook(f"{VS} review-end 0123456789abcdef READY --reviewer attested:acme:m1:x && echo done")
         self.assertIn("one plain command", reason)

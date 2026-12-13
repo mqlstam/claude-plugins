@@ -171,6 +171,39 @@ class Binding(unittest.TestCase):
         rec_path.write_text(json.dumps(rec))
         self.refused("review-start", "--delta", review_id, says=("predates 1.23.0", "full review"))
 
+    def test_any_reader_t3_offers_is_recorded_under_its_real_provider_and_model(self):
+        # 2026-12-13: Codex's quota ran out and a Gemini read could only be recorded as
+        # `attested:codex:gemini-...`. The identity's shape is checked, never a list.
+        common = Path(os.path.realpath(git(self.root, "rev-parse", "--path-format=absolute", "--git-common-dir")))
+        for reader in ("attested:antigravity:gemini-4-neon:verify-r1", "attested:cursor:grok-4.7:verify-r1",
+                       "attested:zephyr-labs:quill/9-max@2:verify-r1",
+                       "reader:zephyr-labs:quill/9-max@2:session-1"):
+            with self.subTest(reader=reader):
+                (self.root / "app.py").write_text(f"reader = {reader!r}\n")  # contents of its own
+                review_id, _ = start(self.run_)
+                self.assertEqual(self.code("review-end", review_id, "READY", "--reviewer", reader), 0)
+                receipt = json.loads((common / "verify-reviews" / f"{review_id}.receipt.json").read_text())
+                self.assertEqual(receipt["reviewer"], reader)
+
+    def test_the_earlier_identities_stay_valid(self):
+        # The forms written before 1.22.5, tonight's workaround included, are not refused.
+        for reader in ("native", "attested:codex:verify-r1", "attested:claude:verify-r1",
+                       "attested:codex:gemini-4-neon.verify-r1"):
+            with self.subTest(reader=reader):
+                review_id, _ = start(self.run_)
+                self.assertEqual(self.code("review-end", review_id, "READY", "--reviewer", reader), 0)
+
+    def test_an_identity_without_its_parts_is_refused(self):
+        for reader in ("attested:", "attested:codex", "attested::verify-r1", "attested:codex:a b", "nativex",
+                       "attested:codex:gpt-6.3-astra::", "attested:codex:gpt-6.3-astra::verify-r1",
+                       "attested:openrouter:deepseek/r1:free:", "reader:", "reader:codex"):
+            with self.subTest(reader=reader):
+                review_id, _ = start(self.run_)
+                self.refused("review-end", review_id, "READY", "--reviewer", reader,
+                             says=("attested:<provider>:<model>:<clientRequestId>",))
+
+    # --- integration of main ---------------------------------------------------------
+
     def main_moves(self, content):
         git(self.root, "checkout", "-q", "main")
         (self.root / "shared.py").write_text(content)

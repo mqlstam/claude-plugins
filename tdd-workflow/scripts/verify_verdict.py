@@ -9,9 +9,12 @@ Ports boundary (§11):
 - Every sandbox git call runs in an isolated empty bare repository with objects borrowed
   from the clone via `GIT_ALTERNATE_OBJECT_DIRECTORIES`, clean environment, and verbs
   restricted to `SANDBOX_GIT_VERBS`.
-- Exactly three locating calls run against the clone (`rev-parse --git-common-dir`,
-  `rev-parse --verify HEAD^{commit}`, `config --get remote.origin.url`), plus
-  `remote get-url --push origin` for a 404 refusal message.
+- The clone itself is asked five things that locate and decide nothing (§4, §11):
+  1. common git directory (`rev-parse --git-common-dir`),
+  2. commit a name stands for (`rev-parse --verify HEAD^{commit}` or `<rev>^{commit}`),
+  3. `remote.origin.url` (`config --get remote.origin.url`),
+  4. object format (read from `<common_dir>/config`),
+  5. push URL for a 404 refusal (`remote get-url --push origin`).
 """
 from __future__ import annotations
 
@@ -97,9 +100,12 @@ SANDBOX_GIT_VERBS = frozenset({
 })
 
 _OID_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
-# One reviewer pattern in one place (landing-v2.md §4): checked by shape, never against a list of providers.
+# One reviewer pattern in one place (1.22.5 shape extended by `reader`, landing-v2.md §4):
+# `native`, or `attested:`/`reader:` then `<provider>:<model>:<clientRequestId>` (or `<session>`);
+# each part a non-empty word T3 gives (letters, digits, `._-`, and `/@+` too), a model id may hold
+# a `:` of its own. Earlier `attested:<provider>:<clientRequestId>` receipts stay valid.
 REVIEWER_PATTERN = re.compile(
-    r"^(?:native|(?:attested|reader):[A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9][A-Za-z0-9._-]*:[\w.:-]+)$"
+    r"^(?:native|(?:attested|reader):[A-Za-z0-9][\w.-]*(?::[\w.@/+-]+)+)$"
 )
 _IOPLATFORM_UUID_RE = re.compile(r'"IOPlatformUUID"\s*=\s*"([^"]+)"')
 _LINK_NEXT_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
@@ -844,6 +850,14 @@ class GitHubServer:
             raise Unread("compare answer lacked merge_base_commit.sha or ahead_by")
         return {"merge_base": mb, "ahead_by": ahead}
 
+    def branch_heads(self, commit: str) -> list[str]:
+        rows = self._get_paginated(f"/repos/{self.repo}/commits/{commit}/branches-where-head")
+        return [
+            row["name"]
+            for row in rows
+            if isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"]
+        ]
+
     def pulls(self, commit: str) -> list[dict]:
         rows = self._get_paginated(f"/repos/{self.repo}/commits/{commit}/pulls")
         out: list[dict] = []
@@ -998,8 +1012,9 @@ def _load_receipts(
     machine: str,
     exclude_ids: set[str] | None = None,
     skipped_origins: list[str] | None = None,
+    include_withdrawn: bool = False,
 ) -> dict[str, _Receipt]:
-    """Load ended, non-withdrawn receipts made in this clone on this machine (§4 belief 2)."""
+    """Load ended receipts made in this clone on this machine (§4 belief 2)."""
     reviews_dir = common_dir / "verify-reviews"
     if not reviews_dir.is_dir():
         return {}
@@ -1010,7 +1025,7 @@ def _load_receipts(
         rid = receipt_path.name[: -len(".receipt.json")]
         if not rid or rid in excluded:
             continue
-        if (reviews_dir / f"{rid}.withdrawn.json").exists():
+        if not include_withdrawn and (reviews_dir / f"{rid}.withdrawn.json").exists():
             continue
         receipt = _read_json(receipt_path)
         request = _read_json(reviews_dir / f"{rid}.json")
@@ -1450,12 +1465,12 @@ def _prior_publish_description(statuses: list[dict]) -> str | None:
 
 
 def _reviewer_kind(reviewer: str) -> str:
-    """Form with family and model, without the task/session id (landing-v2.md §5 step 5)."""
+    """Form with provider and model, without the trailing clientRequestId/session id (§5 step 5)."""
     if reviewer == "native":
         return "native"
-    parts = reviewer.split(":", 3)
+    parts = reviewer.split(":")
     if len(parts) >= 3 and parts[0] in ("attested", "reader"):
-        return f"{parts[0]}:{parts[1]}:{parts[2]}"
+        return ":".join(parts[:-1])
     return reviewer or "unknown"
 
 
@@ -1488,44 +1503,87 @@ def _format_publish_description(
     return full[:DESCRIPTION_LIMIT]
 
 
+@dataclass(frozen=True)
+class _BaseResolution:
+    """Result of step 2 base resolution against the server and local sandbox."""
+
+    status: str  # "ok" | "not_found" | "refused" | "unread"
+    base: str | None = None
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class _PublishResult:
+    """Typed outcome of `_publish_core` (steps 1-6) for both INTERFACE.md and CLI."""
+
+    outcome: str  # "published" | "refused" | "withdrawn" | "unconfirmed" | "unread"
+    posted: bool = False
+    how: str | None = None
+    receipts: tuple[str, ...] = ()
+    reason: str = ""
+    head: str | None = None
+    branch: str | None = None
+    open_head_prs: tuple[dict, ...] = ()
+    nearest_receipt_id: str | None = None
+    nearest_diff_paths: tuple[str, ...] = ()
+    not_on_server: bool = False
+
+    def to_answer(self) -> dict:
+        return {
+            "outcome": self.outcome,
+            "posted": self.posted,
+            "how": self.how,
+            "receipts": list(self.receipts),
+            "reason": self.reason,
+        }
+
+
 def _resolve_base_with_server(
     sandbox: _Sandbox, branch: str, commit: str, server
-) -> tuple[str, str | None, str]:
-    """Step 2 base resolution. Returns (status, base_oid, reason)."""
+) -> _BaseResolution:
+    """Step 2 base resolution."""
     try:
         cmp = server.compare(branch, commit)
     except Exception as exc:
         if _is_error(exc, "NotFound"):
-            return "refused", None, f"commit {commit} not found on server (404)"
+            return _BaseResolution(status="not_found", reason=f"commit {commit} not found on server")
         if _is_error(exc, "Unread"):
-            return "unread", None, f"compare failed: {exc}"
+            return _BaseResolution(status="unread", reason=f"compare failed: {exc}")
         raise
 
     base = cmp.get("merge_base") if isinstance(cmp, dict) else None
     ahead_by = cmp.get("ahead_by") if isinstance(cmp, dict) else None
     if not _is_full_oid(base) or not isinstance(ahead_by, int) or ahead_by < 0:
-        return "refused", None, "server compare returned invalid merge_base or ahead_by"
+        return _BaseResolution(
+            status="refused", reason="server compare returned invalid merge_base or ahead_by"
+        )
 
     ok_anc, is_anc = sandbox.is_ancestor(base, commit)
     if not ok_anc:
         msg = f"cannot verify ancestry of {base[:12]} and {commit[:12]} in object store"
         if sandbox.has_shallow_file():
             msg = f"shallow clone ({msg})"
-        return "refused", None, msg
+        return _BaseResolution(status="refused", reason=msg)
     if not is_anc:
-        return "refused", None, f"server merge base {base[:12]} is not an ancestor of {commit[:12]}"
+        return _BaseResolution(
+            status="refused",
+            reason=f"server merge base {base[:12]} is not an ancestor of {commit[:12]}",
+        )
 
     ok_cnt, local_count, err = sandbox.rev_list_count(base, commit)
     if not ok_cnt or local_count is None:
-        return "refused", None, f"failed to count {base[:12]}..{commit[:12]}: {err}"
-    if local_count != ahead_by:
-        return (
-            "refused",
-            None,
-            f"commit count mismatch: local {local_count} != server ahead_by {ahead_by} "
-            "(multiple merge bases or missing objects)",
+        return _BaseResolution(
+            status="refused", reason=f"failed to count {base[:12]}..{commit[:12]}: {err}"
         )
-    return "ok", base, ""
+    if local_count != ahead_by:
+        return _BaseResolution(
+            status="refused",
+            reason=(
+                f"commit count mismatch: local {local_count} != server ahead_by {ahead_by} "
+                "(multiple merge bases or missing objects)"
+            ),
+        )
+    return _BaseResolution(status="ok", base=base)
 
 
 def _publish_core(
@@ -1534,168 +1592,169 @@ def _publish_core(
     server,
     *,
     machine: str | None = None,
-) -> tuple[dict, str | None, str | None, list[dict], tuple[str | None, list[str]], bool]:
-    """Run landing-v2.md §5 steps 1-6.
-
-    Returns (answer_dict, head_oid, default_branch, open_head_prs, nearest_diff, not_found_on_server).
-    """
-
-    def reply(
-        outcome: str,
-        *,
-        posted: bool = False,
-        how: str | None = None,
-        receipts_used: list[str] | None = None,
-        reason: str = "",
-    ) -> dict:
-        return {
-            "outcome": outcome,
-            "posted": posted,
-            "how": how,
-            "receipts": list(receipts_used or []),
-            "reason": reason,
-        }
-
+) -> _PublishResult:
+    """Run landing-v2.md §5 steps 1-6."""
     common_dir = GitPort.common_git_dir(clone)
     if common_dir is None:
-        return reply("unread", reason="clone is not a git repository"), None, None, [], (None, []), False
+        return _PublishResult(outcome="unread", reason="clone is not a git repository")
 
     resolved_machine = _resolve_machine(machine)
     if resolved_machine is None:
-        return (
-            reply(
-                "refused",
-                reason="missing machine identifier (/etc/machine-id or IOPlatformUUID); no receipts read",
-            ),
-            None,
-            None,
-            [],
-            (None, []),
-            False,
+        return _PublishResult(
+            outcome="refused",
+            reason="missing machine identifier (/etc/machine-id or IOPlatformUUID); no receipts read",
         )
 
     head = GitPort.resolve_commit(clone, commit) if commit else GitPort.resolve_head(clone)
     if not head or not _is_full_oid(head):
-        return reply("refused", reason=f"invalid commit id: {commit!r}"), None, None, [], (None, []), False
+        return _PublishResult(outcome="refused", reason=f"invalid commit id: {commit!r}")
 
     # Step 1: default branch from server.
     try:
         branch = server.default_branch()
     except Exception as exc:
         if _is_error(exc, "Unread"):
-            return reply("unread", reason=f"default_branch failed: {exc}"), head, None, [], (None, []), False
+            return _PublishResult(
+                outcome="unread", head=head, reason=f"default_branch failed: {exc}"
+            )
         raise
 
     with _Sandbox(common_dir) as sandbox:
         # Step 2: compare + local base verification.
-        status, base, reason = _resolve_base_with_server(sandbox, branch, head, server)
-        if status != "ok" or base is None:
-            is_404 = status == "refused" and "(404)" in reason
-            return reply(status, reason=reason), head, branch, [], (None, []), is_404
+        base_res = _resolve_base_with_server(sandbox, branch, head, server)
+        if base_res.status != "ok" or base_res.base is None:
+            outcome = "refused" if base_res.status == "not_found" else base_res.status
+            return _PublishResult(
+                outcome=outcome,
+                head=head,
+                branch=branch,
+                reason=base_res.reason,
+                not_on_server=(base_res.status == "not_found"),
+            )
 
         # Step 3: covers(R, H).
         skipped_origins: list[str] = []
         receipts = _load_receipts(
             common_dir, machine=resolved_machine, skipped_origins=skipped_origins
         )
-        cov = _evaluate_covers(sandbox, receipts, head, base)
+        cov = _evaluate_covers(sandbox, receipts, head, base_res.base)
         if not cov.covered:
             msg = cov.reason
             if skipped_origins:
                 msg = f"{msg} (ignored receipts from other places: {', '.join(skipped_origins)})"
-            nearest = _nearest_receipt_diff(sandbox, receipts, sandbox.tree_of(head))
-            return reply("refused", reason=msg), head, branch, [], nearest, False
+            nearest_id, nearest_paths = _nearest_receipt_diff(sandbox, receipts, sandbox.tree_of(head))
+            return _PublishResult(
+                outcome="refused",
+                head=head,
+                branch=branch,
+                reason=msg,
+                nearest_receipt_id=nearest_id,
+                nearest_diff_paths=tuple(nearest_paths),
+            )
 
-    # Step 4: pulls(H), fork check, statuses(H).
+    cov_receipts = tuple(cov.receipts)
+
+    # Step 4: branches-where-head(H), pulls(H) for merge line, statuses(H).
+    try:
+        branch_names = server.branch_heads(head)
+    except Exception as exc:
+        if _is_error(exc, "NotFound"):
+            branch_names = []
+        elif _is_error(exc, "Unread"):
+            return _PublishResult(
+                outcome="unread",
+                how=cov.how,
+                receipts=cov_receipts,
+                head=head,
+                branch=branch,
+                reason=f"branch_heads failed: {exc}",
+            )
+        else:
+            raise
+
+    if not branch_names:
+        return _PublishResult(
+            outcome="refused",
+            how=cov.how,
+            receipts=cov_receipts,
+            head=head,
+            branch=branch,
+            reason="not the head of a branch of R: push the branch to R, then `publish` again",
+        )
+
     try:
         prs = server.pulls(head)
     except Exception as exc:
         if _is_error(exc, "Unread"):
-            return (
-                reply("unread", how=cov.how, receipts_used=cov.receipts, reason=f"pulls failed: {exc}"),
-                head,
-                branch,
-                [],
-                (None, []),
-                False,
+            return _PublishResult(
+                outcome="unread",
+                how=cov.how,
+                receipts=cov_receipts,
+                head=head,
+                branch=branch,
+                reason=f"pulls failed: {exc}",
             )
         raise
 
-    open_head_prs = [pr for pr in prs if pr.get("state") == "open" and pr.get("head") == head]
-    if any(not pr.get("head_in_repo") for pr in open_head_prs):
-        return (
-            reply(
-                "refused",
-                how=cov.how,
-                receipts_used=cov.receipts,
-                reason="the head lives in a fork",
-            ),
-            head,
-            branch,
-            open_head_prs,
-            (None, []),
-            False,
-        )
+    open_head_prs = tuple(
+        pr
+        for pr in prs
+        if pr.get("state") == "open" and pr.get("head") == head and pr.get("head_in_repo")
+    )
 
     try:
         statuses = server.statuses(head)
     except Exception as exc:
         if _is_error(exc, "Unread"):
-            return (
-                reply("unread", how=cov.how, receipts_used=cov.receipts, reason=f"statuses failed: {exc}"),
-                head,
-                branch,
-                open_head_prs,
-                (None, []),
-                False,
+            return _PublishResult(
+                outcome="unread",
+                how=cov.how,
+                receipts=cov_receipts,
+                head=head,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                reason=f"statuses failed: {exc}",
             )
         raise
 
     newest = _newest_verdict_status(statuses)
     if _has_verdict_failure(statuses):
-        return (
-            reply(
-                "withdrawn",
-                posted=False,
-                how=cov.how,
-                receipts_used=cov.receipts,
-                reason="verify/verdict has a failure (withdrawn); final for this commit",
-            ),
-            head,
-            branch,
-            open_head_prs,
-            (None, []),
-            False,
+        return _PublishResult(
+            outcome="withdrawn",
+            posted=False,
+            how=cov.how,
+            receipts=cov_receipts,
+            head=head,
+            branch=branch,
+            open_head_prs=open_head_prs,
+            reason="verify/verdict has a failure (withdrawn); final for this commit",
         )
 
     try:
         me = server.identity()
     except Exception as exc:
         if _is_error(exc, "Unread"):
-            return (
-                reply("unread", how=cov.how, receipts_used=cov.receipts, reason=f"identity failed: {exc}"),
-                head,
-                branch,
-                open_head_prs,
-                (None, []),
-                False,
+            return _PublishResult(
+                outcome="unread",
+                how=cov.how,
+                receipts=cov_receipts,
+                head=head,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                reason=f"identity failed: {exc}",
             )
         raise
 
     if newest is not None and newest.get("state") == "success" and newest.get("creator") == me:
-        return (
-            reply(
-                "published",
-                posted=False,
-                how=cov.how,
-                receipts_used=cov.receipts,
-                reason="already published by current identity",
-            ),
-            head,
-            branch,
-            open_head_prs,
-            (None, []),
-            False,
+        return _PublishResult(
+            outcome="published",
+            posted=False,
+            how=cov.how,
+            receipts=cov_receipts,
+            head=head,
+            branch=branch,
+            open_head_prs=open_head_prs,
+            reason="already published by current identity",
         )
 
     # Step 5: POST status.
@@ -1709,34 +1768,27 @@ def _publish_core(
         server.post_status(head, "success", description)
     except Exception as exc:
         if _is_error(exc, "NotFound"):
-            return (
-                reply(
-                    "refused",
-                    posted=False,
-                    how=cov.how,
-                    receipts_used=cov.receipts,
-                    reason=f"commit {head} not found on server (404)",
-                ),
-                head,
-                branch,
-                open_head_prs,
-                (None, []),
-                True,
+            return _PublishResult(
+                outcome="refused",
+                posted=False,
+                how=cov.how,
+                receipts=cov_receipts,
+                head=head,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                reason=f"commit {head} not found on server",
+                not_on_server=True,
             )
         if _is_error(exc, "Unread"):
-            return (
-                reply(
-                    "unconfirmed",
-                    posted=True,
-                    how=cov.how,
-                    receipts_used=cov.receipts,
-                    reason=f"post_status failed; status may be posted: {exc}",
-                ),
-                head,
-                branch,
-                open_head_prs,
-                (None, []),
-                False,
+            return _PublishResult(
+                outcome="unconfirmed",
+                posted=True,
+                how=cov.how,
+                receipts=cov_receipts,
+                head=head,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                reason=f"post_status failed; status may be posted: {exc}",
             )
         raise
 
@@ -1745,37 +1797,29 @@ def _publish_core(
         after = server.statuses(head)
     except Exception as exc:
         if _is_error(exc, "Unread"):
-            return (
-                reply(
-                    "unconfirmed",
-                    posted=True,
-                    how=cov.how,
-                    receipts_used=cov.receipts,
-                    reason=f"readback statuses failed; status may be posted: {exc}",
-                ),
-                head,
-                branch,
-                open_head_prs,
-                (None, []),
-                False,
+            return _PublishResult(
+                outcome="unconfirmed",
+                posted=True,
+                how=cov.how,
+                receipts=cov_receipts,
+                head=head,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                reason=f"readback statuses failed; status may be posted: {exc}",
             )
         raise
 
     newest_after = _newest_verdict_status(after)
     if newest_after is not None and newest_after.get("state") == "failure":
-        return (
-            reply(
-                "withdrawn",
-                posted=True,
-                how=cov.how,
-                receipts_used=cov.receipts,
-                reason="withdrawal arrived before readback",
-            ),
-            head,
-            branch,
-            open_head_prs,
-            (None, []),
-            False,
+        return _PublishResult(
+            outcome="withdrawn",
+            posted=True,
+            how=cov.how,
+            receipts=cov_receipts,
+            head=head,
+            branch=branch,
+            open_head_prs=open_head_prs,
+            reason="withdrawal arrived before readback",
         )
     if _has_verdict_failure(after):
         prior_fail = _newest_verdict_failure(after)
@@ -1789,69 +1833,53 @@ def _publish_core(
             server.post_status(head, "failure", restore_desc)
         except Exception as exc:
             if _is_error(exc, "NotFound") or _is_error(exc, "Unread"):
-                return (
-                    reply(
-                        "unconfirmed",
-                        posted=True,
-                        how=cov.how,
-                        receipts_used=cov.receipts,
-                        reason=f"withdrawal found under posted success, but restoring failure failed: {exc}",
-                    ),
-                    head,
-                    branch,
-                    open_head_prs,
-                    (None, []),
-                    False,
+                return _PublishResult(
+                    outcome="unconfirmed",
+                    posted=True,
+                    how=cov.how,
+                    receipts=cov_receipts,
+                    head=head,
+                    branch=branch,
+                    open_head_prs=open_head_prs,
+                    reason=f"withdrawal found under posted success, but restoring failure failed: {exc}",
                 )
             raise
         try:
             restored = server.statuses(head)
         except Exception as exc:
             if _is_error(exc, "Unread"):
-                return (
-                    reply(
-                        "unconfirmed",
-                        posted=True,
-                        how=cov.how,
-                        receipts_used=cov.receipts,
-                        reason=f"restored failure after race, but readback failed: {exc}",
-                    ),
-                    head,
-                    branch,
-                    open_head_prs,
-                    (None, []),
-                    False,
+                return _PublishResult(
+                    outcome="unconfirmed",
+                    posted=True,
+                    how=cov.how,
+                    receipts=cov_receipts,
+                    head=head,
+                    branch=branch,
+                    open_head_prs=open_head_prs,
+                    reason=f"restored failure after race, but readback failed: {exc}",
                 )
             raise
         newest_restored = _newest_verdict_status(restored)
         if newest_restored is not None and newest_restored.get("state") == "failure":
-            return (
-                reply(
-                    "withdrawn",
-                    posted=True,
-                    how=cov.how,
-                    receipts_used=cov.receipts,
-                    reason="withdrawal found under posted success; failure restored and confirmed",
-                ),
-                head,
-                branch,
-                open_head_prs,
-                (None, []),
-                False,
-            )
-        return (
-            reply(
-                "unconfirmed",
+            return _PublishResult(
+                outcome="withdrawn",
                 posted=True,
                 how=cov.how,
-                receipts_used=cov.receipts,
-                reason="withdrawal found under posted success, but readback after restoring failure did not show failure",
-            ),
-            head,
-            branch,
-            open_head_prs,
-            (None, []),
-            False,
+                receipts=cov_receipts,
+                head=head,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                reason="withdrawal found under posted success; failure restored and confirmed",
+            )
+        return _PublishResult(
+            outcome="unconfirmed",
+            posted=True,
+            how=cov.how,
+            receipts=cov_receipts,
+            head=head,
+            branch=branch,
+            open_head_prs=open_head_prs,
+            reason="withdrawal found under posted success, but readback after restoring failure did not show failure",
         )
 
     if (
@@ -1859,34 +1887,26 @@ def _publish_core(
         and newest_after.get("state") == "success"
         and newest_after.get("creator") == me
     ):
-        return (
-            reply(
-                "published",
-                posted=True,
-                how=cov.how,
-                receipts_used=cov.receipts,
-                reason="published and confirmed",
-            ),
-            head,
-            branch,
-            open_head_prs,
-            (None, []),
-            False,
-        )
-
-    return (
-        reply(
-            "unconfirmed",
+        return _PublishResult(
+            outcome="published",
             posted=True,
             how=cov.how,
-            receipts_used=cov.receipts,
-            reason="readback did not show success from current identity",
-        ),
-        head,
-        branch,
-        open_head_prs,
-        (None, []),
-        False,
+            receipts=cov_receipts,
+            head=head,
+            branch=branch,
+            open_head_prs=open_head_prs,
+            reason="published and confirmed",
+        )
+
+    return _PublishResult(
+        outcome="unconfirmed",
+        posted=True,
+        how=cov.how,
+        receipts=cov_receipts,
+        head=head,
+        branch=branch,
+        open_head_prs=open_head_prs,
+        reason="readback did not show success from current identity",
     )
 
 
@@ -1901,13 +1921,24 @@ def publish(
     """INTERFACE.md §4 entry point for publish (steps 1-6)."""
     if mutation is not None:
         raise ValueError(f"mutations belong in reference.py, not verify-state.py: {mutation!r}")
-    answer, _head, _branch, _prs, _nearest, _is_404 = _publish_core(
-        clone, commit, server, machine=machine
-    )
-    return answer
+    return _publish_core(clone, commit, server, machine=machine).to_answer()
 
 
 # --- withdraw (§8) ----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _MarkCollection:
+    kind: str  # "marked" | "no_changes" | "uncovered"
+    receipt_ids: tuple[str, ...] = ()
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class _ReadbackResult:
+    error: str | None = None
+    unconfirmed: tuple[str, ...] = ()
+    commit_prior_pointer: str | None = None
 
 
 def _collect_receipts_to_mark(
@@ -1917,7 +1948,7 @@ def _collect_receipts_to_mark(
     base: str,
     *,
     machine: str,
-) -> tuple[str, list[str], str]:
+) -> _MarkCollection:
     """Identify every receipt `commit`'s coverage rests on in this clone (§8)."""
     marked: list[str] = []
     excluded: set[str] = set()
@@ -1934,21 +1965,20 @@ def _collect_receipts_to_mark(
                 detail = f"commit {commit[:12]} has no covering receipt in this clone ({cov.reason})"
                 if first_skipped:
                     detail += f"; ignored receipts from other places: {', '.join(first_skipped)}"
-                return "uncovered", [], detail
-            return "marked", marked, ""
+                return _MarkCollection(kind="uncovered", detail=detail)
+            return _MarkCollection(kind="marked", receipt_ids=tuple(marked))
 
         if not cov.receipts:
             if not marked:
-                return (
-                    "no_changes",
-                    [],
-                    f"commit {commit[:12]} is covered with no receipts (no changes from base)",
+                return _MarkCollection(
+                    kind="no_changes",
+                    detail=f"commit {commit[:12]} is covered with no receipts (no changes from base)",
                 )
-            return "marked", marked, ""
+            return _MarkCollection(kind="marked", receipt_ids=tuple(marked))
 
         new_ids = [rid for rid in cov.receipts if rid not in excluded]
         if not new_ids:
-            return "marked", marked, ""
+            return _MarkCollection(kind="marked", receipt_ids=tuple(marked))
         marked.extend(new_ids)
         excluded.update(new_ids)
 
@@ -1974,7 +2004,7 @@ def _readback_failed(
     named_commit: str,
     fail_desc: str,
     need_prior_pointer: bool,
-) -> tuple[str | None, list[str], str | None]:
+) -> _ReadbackResult:
     """Read back newest verify/verdict on every failed commit, retrying up to WITHDRAW_POST_LIMIT."""
     unconfirmed: list[str] = []
     commit_prior_pointer: str | None = None
@@ -1985,10 +2015,10 @@ def _readback_failed(
                 st_list = server.statuses(head_oid)
             except Exception as exc:
                 if _is_error(exc, "Unread"):
-                    return (
-                        f"readback statuses({head_oid[:12]}) failed: {exc}",
-                        unconfirmed,
-                        commit_prior_pointer,
+                    return _ReadbackResult(
+                        error=f"readback statuses({head_oid[:12]}) failed: {exc}",
+                        unconfirmed=tuple(unconfirmed),
+                        commit_prior_pointer=commit_prior_pointer,
                     )
                 raise
             if head_oid == named_commit and need_prior_pointer and commit_prior_pointer is None:
@@ -2002,17 +2032,21 @@ def _readback_failed(
                     server.post_status(head_oid, "failure", fail_desc)
                 except Exception as exc:
                     if _is_error(exc, "Unread"):
-                        return (
-                            f"retry post_status(failure) failed for {head_oid[:12]}: {exc}",
-                            unconfirmed,
-                            commit_prior_pointer,
+                        return _ReadbackResult(
+                            error=f"retry post_status(failure) failed for {head_oid[:12]}: {exc}",
+                            unconfirmed=tuple(unconfirmed),
+                            commit_prior_pointer=commit_prior_pointer,
                         )
                     if _is_error(exc, "NotFound"):
                         break
                     raise
         if not confirmed:
             unconfirmed.append(head_oid)
-    return None, unconfirmed, commit_prior_pointer
+    return _ReadbackResult(
+        error=None,
+        unconfirmed=tuple(unconfirmed),
+        commit_prior_pointer=commit_prior_pointer,
+    )
 
 
 def withdraw(
@@ -2069,7 +2103,7 @@ def withdraw(
         server.post_status(commit, "failure", fail_desc)
     except Exception as exc:
         if _is_error(exc, "NotFound"):
-            return reply("refused", msg=f"commit {commit} not found on server (404)")
+            return reply("refused", msg=f"commit {commit} not found on server")
         if _is_error(exc, "Unread"):
             return reply("unread", msg=f"post_status(failure) failed for {commit[:12]}: {exc}")
         raise
@@ -2085,6 +2119,7 @@ def withdraw(
         no_mark_detail = "missing machine identifier (/etc/machine-id or IOPlatformUUID); no receipts read"
     else:
         with _Sandbox(common_dir) as sandbox:
+            branch: str | None = None
             if not sandbox.is_commit(commit):
                 no_mark_kind = "uncovered"
                 no_mark_detail = f"commit {commit[:12]} is not in this clone; review is elsewhere"
@@ -2096,85 +2131,105 @@ def withdraw(
                         return reply("unread", failed=failed, msg=f"default_branch failed: {exc}")
                     raise
 
-                status, base, err = _resolve_base_with_server(sandbox, branch, commit, server)
-                if status == "unread":
-                    return reply("unread", failed=failed, msg=err)
-                if status != "ok" or base is None:
+                base_res = _resolve_base_with_server(sandbox, branch, commit, server)
+                if base_res.status == "unread":
+                    return reply("unread", failed=failed, msg=base_res.reason)
+                if base_res.status != "ok" or base_res.base is None:
                     no_mark_kind = "uncovered"
                     no_mark_detail = (
-                        f"cannot judge commit {commit[:12]} in this clone ({err}); review is unmarked"
+                        f"cannot judge commit {commit[:12]} in this clone ({base_res.reason}); "
+                        "review is unmarked"
                     )
                 else:
-                    receipts_before = _load_receipts(common_dir, machine=resolved_machine)
-                    mark_kind, to_mark, mark_detail = _collect_receipts_to_mark(
-                        sandbox, common_dir, commit, base, machine=resolved_machine
+                    mc = _collect_receipts_to_mark(
+                        sandbox, common_dir, commit, base_res.base, machine=resolved_machine
                     )
-                    if mark_kind != "marked" or not to_mark:
-                        no_mark_kind = mark_kind
-                        no_mark_detail = mark_detail
+                    if mc.kind != "marked" or not mc.receipt_ids:
+                        no_mark_kind = mc.kind
+                        no_mark_detail = mc.detail
                     else:
                         timestamp = _now_utc()
-                        for rid in to_mark:
+                        for rid in mc.receipt_ids:
                             _write_json_atomic(
                                 reviews_dir / f"{rid}.withdrawn.json",
                                 {"id": rid, "reason": reason, "at": timestamp},
                             )
                             marked_written.append(rid)
 
-                        # Step 3 (What it reaches): judge every other green open PR head with and without marks.
-                        try:
-                            open_prs = server.open_heads()
-                        except Exception as exc:
-                            if _is_error(exc, "Unread"):
-                                return reply(
-                                    "unread",
-                                    marked=marked_written,
-                                    failed=failed,
-                                    msg=f"open_heads failed: {exc}",
-                                )
-                            raise
-
-                        green_heads: list[str] = []
-                        seen_heads: set[str] = {commit}
-                        for entry in open_prs:
-                            head_oid = entry.get("head")
-                            if (
-                                entry.get("verdict") == "success"
-                                and isinstance(head_oid, str)
-                                and head_oid not in seen_heads
-                            ):
-                                seen_heads.add(head_oid)
-                                green_heads.append(head_oid)
-
-                        receipts_after = _load_receipts(common_dir, machine=resolved_machine)
-                        for head_oid in green_heads:
-                            if not sandbox.is_commit(head_oid):
-                                not_judged.append(head_oid)
-                                continue
-                            h_status, h_base, _h_err = _resolve_base_with_server(
-                                sandbox, branch, head_oid, server
+            # Step 3 (What it reaches, §8): runs whenever this clone holds ANY mark (not only
+            # marks written in this call), comparing every green open head against receipts as if
+            # none were marked vs as they are, so a second withdraw completes an interrupted one.
+            has_any_marks = reviews_dir.is_dir() and any(reviews_dir.glob("*.withdrawn.json"))
+            if has_any_marks:
+                if branch is None:
+                    try:
+                        branch = server.default_branch()
+                    except Exception as exc:
+                        if _is_error(exc, "Unread"):
+                            return reply(
+                                "unread",
+                                marked=marked_written,
+                                failed=failed,
+                                msg=f"default_branch failed: {exc}",
                             )
-                            if h_status == "unread":
-                                return reply(
-                                    "unread",
-                                    marked=marked_written,
-                                    failed=failed,
-                                    kept=kept,
-                                    not_judged=not_judged,
-                                    pointers=pointers,
-                                    msg=f"compare failed for open head {head_oid[:12]}",
-                                )
-                            if h_status != "ok" or h_base is None:
-                                not_judged.append(head_oid)
-                                continue
-                            cov_before = _evaluate_covers(sandbox, receipts_before, head_oid, h_base)
-                            cov_after = _evaluate_covers(sandbox, receipts_after, head_oid, h_base)
-                            if cov_before.covered and not cov_after.covered:
-                                to_fail.append(head_oid)
-                            elif cov_before.covered and cov_after.covered:
-                                kept.append(head_oid)
-                            else:
-                                not_judged.append(head_oid)
+                        raise
+
+                try:
+                    open_prs = server.open_heads()
+                except Exception as exc:
+                    if _is_error(exc, "Unread"):
+                        return reply(
+                            "unread",
+                            marked=marked_written,
+                            failed=failed,
+                            msg=f"open_heads failed: {exc}",
+                        )
+                    raise
+
+                green_heads: list[str] = []
+                seen_heads: set[str] = {commit}
+                for entry in open_prs:
+                    head_oid = entry.get("head")
+                    if (
+                        entry.get("verdict") == "success"
+                        and isinstance(head_oid, str)
+                        and head_oid not in seen_heads
+                    ):
+                        seen_heads.add(head_oid)
+                        green_heads.append(head_oid)
+
+                receipts_unmarked = _load_receipts(
+                    common_dir, machine=resolved_machine, include_withdrawn=True
+                )
+                receipts_current = _load_receipts(
+                    common_dir, machine=resolved_machine, include_withdrawn=False
+                )
+                for head_oid in green_heads:
+                    if not sandbox.is_commit(head_oid):
+                        not_judged.append(head_oid)
+                        continue
+                    h_res = _resolve_base_with_server(sandbox, branch, head_oid, server)
+                    if h_res.status == "unread":
+                        return reply(
+                            "unread",
+                            marked=marked_written,
+                            failed=failed,
+                            kept=kept,
+                            not_judged=not_judged,
+                            pointers=pointers,
+                            msg=f"compare failed for open head {head_oid[:12]}",
+                        )
+                    if h_res.status != "ok" or h_res.base is None:
+                        not_judged.append(head_oid)
+                        continue
+                    cov_unmarked = _evaluate_covers(sandbox, receipts_unmarked, head_oid, h_res.base)
+                    cov_current = _evaluate_covers(sandbox, receipts_current, head_oid, h_res.base)
+                    if cov_unmarked.covered and not cov_current.covered:
+                        to_fail.append(head_oid)
+                    elif cov_current.covered:
+                        kept.append(head_oid)
+                    else:
+                        not_judged.append(head_oid)
 
     for head_oid in to_fail:
         try:
@@ -2209,10 +2264,10 @@ def withdraw(
         )
 
     # Step 4 (What it reads back): verify failure is newest verify/verdict on every commit in `failed`.
-    rb_err, unconfirmed_heads, commit_prior_pointer = _readback_failed(
+    rb = _readback_failed(
         server, failed, commit, fail_desc, need_prior_pointer=(not marked_written)
     )
-    if rb_err is not None:
+    if rb.error is not None:
         return reply(
             "unread",
             marked=marked_written,
@@ -2220,9 +2275,9 @@ def withdraw(
             kept=kept,
             not_judged=not_judged,
             pointers=pointers,
-            msg=rb_err,
+            msg=rb.error,
         )
-    if unconfirmed_heads:
+    if rb.unconfirmed:
         return reply(
             "unconfirmed",
             marked=marked_written,
@@ -2230,13 +2285,15 @@ def withdraw(
             kept=kept,
             not_judged=not_judged,
             pointers=pointers,
-            msg=f"readback did not show failure on: {', '.join(h[:12] for h in unconfirmed_heads)}",
+            msg=f"readback did not show failure on: {', '.join(h[:12] for h in rb.unconfirmed)}",
         )
 
     if not marked_written:
         msg = no_mark_detail
-        if no_mark_kind == "uncovered" and commit_prior_pointer:
-            msg = f"{msg}; review pointer: {commit_prior_pointer}"
+        if no_mark_kind == "uncovered" and rb.commit_prior_pointer:
+            msg = f"{msg}; review pointer: {rb.commit_prior_pointer}"
+        if len(failed) > 1:
+            msg = f"{msg}; completed earlier withdrawal on {len(failed) - 1} open head(s)"
         return reply(
             "withdrawn",
             marked=[],
@@ -2313,22 +2370,19 @@ def publish_cli(
     else:
         repo = repo or getattr(server, "repo", None) or parse_github_repo(GitPort.origin_url(clone)) or "unknown/repo"
 
-    answer, head, branch, open_head_prs, nearest_diff, is_404 = _publish_core(
-        clone, commit or "", server, machine=machine
-    )
-    outcome = answer["outcome"]
+    res = _publish_core(clone, commit or "", server, machine=machine)
 
-    if outcome == "published":
-        assert head is not None
-        how = answer.get("how") or "reviewed"
+    if res.outcome == "published":
+        assert res.head is not None
+        how = res.how or "reviewed"
         lines: list[str] = []
         queue_val = "unread"
         req_val = "unread"
         rules_ok = False
         rules_err = ""
-        if branch and hasattr(server, "branch_rules"):
+        if res.branch and hasattr(server, "branch_rules"):
             try:
-                rules = server.branch_rules(branch)
+                rules = server.branch_rules(res.branch)
                 queue_val, req_val = _classify_branch_rules(rules)
                 rules_ok = True
             except Exception as exc:
@@ -2340,45 +2394,47 @@ def publish_cli(
             rules_err = "branch rules port unavailable"
 
         first = (
-            f"verdict=published repo={repo} commit={head} base={branch or '-'} how={how} "
+            f"verdict=published repo={repo} commit={res.head} base={res.branch or '-'} how={how} "
             f"queue={queue_val} required={req_val}"
         )
         if not rules_ok and rules_err:
             first += f" reason={rules_err}"
         lines.append(first)
-        if rules_ok and branch:
-            for pr in open_head_prs:
-                if pr.get("base") == branch and pr.get("number"):
+        if rules_ok and res.branch:
+            for pr in res.open_head_prs:
+                if pr.get("base") == res.branch and pr.get("number"):
                     lines.append(
-                        f"merge: gh pr merge {pr['number']} -R {repo} --squash --match-head-commit {head}"
+                        f"merge: gh pr merge {pr['number']} -R {repo} --squash --match-head-commit {res.head}"
                     )
         return 0, lines
 
-    if outcome == "refused":
-        lines = [f"verdict=refused repo={repo} commit={head or commit or 'HEAD'} reason={answer['reason']}"]
-        if is_404:
+    if res.outcome == "refused":
+        lines = [f"verdict=refused repo={repo} commit={res.head or commit or 'HEAD'} reason={res.reason}"]
+        if res.not_on_server:
             push_url = GitPort.push_url(clone)
             if push_url:
                 lines.append(f"push_url={push_url}")
-        nearest_id, diff_paths = nearest_diff
-        if nearest_id and diff_paths:
-            lines.append(f"differs from nearest receipt {nearest_id} ({len(diff_paths)} path(s)):")
-            for p in diff_paths[:50]:
+        if res.nearest_receipt_id and res.nearest_diff_paths:
+            lines.append(
+                f"differs from nearest receipt {res.nearest_receipt_id} "
+                f"({len(res.nearest_diff_paths)} path(s)):"
+            )
+            for p in res.nearest_diff_paths[:50]:
                 lines.append(f"  {p}")
-            if len(diff_paths) > 50:
-                lines.append(f"  ... and {len(diff_paths) - 50} more")
+            if len(res.nearest_diff_paths) > 50:
+                lines.append(f"  ... and {len(res.nearest_diff_paths) - 50} more")
         return 3, lines
 
-    if outcome == "withdrawn":
-        return 4, [f"verdict=withdrawn repo={repo} commit={head or commit or 'HEAD'} reason={answer['reason']}"]
+    if res.outcome == "withdrawn":
+        return 4, [f"verdict=withdrawn repo={repo} commit={res.head or commit or 'HEAD'} reason={res.reason}"]
 
-    if outcome == "unconfirmed":
+    if res.outcome == "unconfirmed":
         return 5, [
-            f"verdict=unconfirmed repo={repo} commit={head or commit or 'HEAD'} "
-            f"reason={answer['reason']}; the status may be posted; run `publish` again"
+            f"verdict=unconfirmed repo={repo} commit={res.head or commit or 'HEAD'} "
+            f"reason={res.reason}; the status may be posted; run `publish` again"
         ]
 
-    return 2, [f"verdict=unread repo={repo} commit={head or commit or 'HEAD'} reason={answer['reason']}"]
+    return 2, [f"verdict=unread repo={repo} commit={res.head or commit or 'HEAD'} reason={res.reason}"]
 
 
 def withdraw_cli(

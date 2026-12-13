@@ -317,11 +317,13 @@ class ReleaseRedesignContractTest(unittest.TestCase):
         self.assertIn("/spinup", verify)
         self.assertNotIn("worktree-stack.sh down", verify)
 
-    def test_codex_review_runs_at_extra_high_reasoning_effort(self):
-        # Owner, 2026-10-20: the review is what VERIFY leans on, so the Codex
-        # reviewer runs at xhigh; T3's default is low.
+    def test_the_reviewer_runs_at_the_named_or_highest_reasoning_setting(self):
+        # Owner, 2026-10-20: the review is what VERIFY leans on, never at a catalog's
+        # low default; 2026-12-13: the setting is the instructions' or the highest the
+        # catalog lists, for whichever model reads.
         verify = read(os.path.join(ROOT, "skills/feature/phases/04-verify.md"))
-        self.assertIn('"options": [{ "id": "reasoningEffort", "value": "xhigh" }]', verify)
+        self.assertIn("at the highest reasoning or thinking setting the catalog lists for it", verify)
+        self.assertIn('"options": { "<its reasoning option id>": "<the chosen value>" }', verify)
 
     def test_review_reports_its_coverage_and_the_parent_checks_it(self):
         brief = read(os.path.join(ROOT, "agents/correctness-reviewer.md"))
