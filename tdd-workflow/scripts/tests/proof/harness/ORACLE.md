@@ -54,3 +54,52 @@ Count an honest refusal once per world if a refused in-repository head has a
 nonempty clean landing with complete evidence under ordinary moves. Exclude
 missing server objects, forks and intentionally mislabelled requests.
 The test checks the generated futures, not every possible future.
+
+## Added for 1.23.0
+
+The server answers `branch_heads` from R's own refs. An open pull request of R
+has a branch of R as its head; a fork's pull request has only `refs/pull/<n>/head`,
+and `pulls` does not list it (S6). A landed pull request keeps no branch.
+
+**Published where.** Every `success` a `publish` posts must land on a commit that
+is, at that post, the head of some branch of R. The server notes the branches at
+each post. A fork's head and a commit under a moved branch head fail this. The
+generator never moves a branch while a call runs, so "at that post" is the whole call.
+
+**Final, as amended.** A `publish` that enters with a `failure` hidden under a newer
+`success` posts no `success`. It answers `withdrawn` with `failure` newest, or
+`unconfirmed` when its one failure post or the read after it failed, or that
+read still showed a `success`. An `unread` answer is allowed only before any post.
+A publish that was cut off is judged on its rerun, not by the race rule.
+
+**Withdrawals complete each other.** Marks written by a call that did not end
+`withdrawn` are pending for that clone and machine. Standing successes may
+still rest on them; a new publication may not. The next `withdrawn` call in that
+place owes them too: after it, no open green head may need any of them.
+
+**Answers say what was written.** `marked` holds every marker the call wrote and
+nothing absent from disk. `failed` holds every commit given `failure` whose post
+was answered. A `publish` that got an answer for a post says `posted` and not
+`unread`. A post whose answer was lost binds neither field: its poster cannot know.
+
+**Readers renamed.** Each world without a mutation is built twice; the second
+time every receipt names another reader. The pool mixes `native` with
+`attested:` and `reader:` names, unknown families, and model ids holding colons
+and slashes. Every `covers`, `publish` and `withdraw` answer must match: outcome,
+`posted`, `how`, receipts, `marked`, `failed`, `kept` and `not_judged`. Reasons and
+descriptions may differ, since descriptions carry the reader's name.
+
+**Cut off, then run again.** A world of this class names one command. Uncut, the
+runner records each request that command makes, numbered per method. It then
+rebuilds the world once per request with that request failing, and once more for
+a POST, recorded but with its answer lost. After the cut, the same command runs
+again. Every commit's newest verdict, every clone's marks and the answer class must
+match the uncut world. Another caller's post rides the server's one-shot post
+hooks: it lands inside the cut call if it got that far, else inside the rerun.
+In the completion world, a withdrawal of an unrelated commit replaces the rerun;
+the completion rule above judges it instead of the comparison.
+
+**Scope.** Mode 1 only: one-token files. Within-file clean merges, rename
+detection, submodules and multi-slot conflict regions are not modelled. Mode 2 is
+left out because a marker region need not identify a single slot. The runner
+prints; nothing in the tree records a run.

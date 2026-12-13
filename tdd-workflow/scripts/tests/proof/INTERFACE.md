@@ -1,8 +1,10 @@
 # The property suite for `publish` and `withdraw`: the interface between its two halves
 
-Two writers build apart and meet only here. The **reference** (`reference/reference.py`)
-is the rule, written from the design's text. The **harness** (`harness/`: generator,
-oracle, runner) knows nothing of the rule: it builds worlds, calls the reference, and
+Two writers build apart and meet only here. The **rule** is
+`tdd-workflow/scripts/verify_verdict.py`, the script the plugin ships, written from the
+design's text; there is no second copy of it (the reference script the first three runs
+judged left the repository when the rule landed). The **harness** (`harness/`: generator,
+oracle, runner) knows nothing of the rule: it builds worlds, calls the rule, and
 judges the outcome from what it built. Python 3.9 or later, standard library only, real
 `git` (2.38 or later) as a child process, no network. Both halves are written to land in
 the plugin's `tdd-workflow/scripts/tests/` with step 1; nothing here is scratch.
@@ -45,7 +47,23 @@ Terms the sentence rests on (the product's, not the rule's):
   statuses when the call's reads could see it: a `publish` whose first read of the
   statuses came before a withdrawal and whose post came after it must end with `failure`
   the newest and the outcome `withdrawn`; a `publish` called after someone posted a
-  `success` over a `failure` posts nothing and answers `withdrawn`.
+  `success` over a `failure` (or after an earlier `publish` did and was cut off before its
+  second read) posts no `success`, puts the `failure` back as the newest, and answers
+  `withdrawn`. One exception, which the answer must state as `unconfirmed`: the read after
+  that one post of `failure` still shows a `success` newest, or that post or read failed.
+- *Published where*: a `success` is posted only on a commit that is the head of a branch
+  of R at that moment. A commit that lives only in a fork of R, or under a branch's head,
+  gets none, whatever reviews cover it.
+- *A withdrawal is completed by the next one*: a `withdraw` that ends `unread` after
+  writing marks may leave an open head green on a marked review. The next `withdraw` in
+  that clone that ends `withdrawn`, of any commit, leaves none.
+- *Cut off, then run again*: a `publish` or a `withdraw` in which one request to the
+  server fails (`Unread` at that request, whichever request it is; for a POST, with the
+  status recorded or not, both) and that is then run again with the same arguments leaves
+  the world as the same call leaves it when no request fails: the same newest
+  `verify/verdict` on every commit, the same marks in the clone, the same class of answer.
+  This holds also when another caller's post lands between two requests of the call that
+  was cut off.
 - *Made*: a review is made in one clone on one machine, and its receipt says where. A copy
   of a receipt's files into another clone, or of a whole clone to another path or another
   machine, is an ordinary move of the world, and the copy is the same review (it says the
@@ -113,14 +131,17 @@ and changes to one slot conflict. The unit of "a change" becomes (path, slot). I
 oracle cannot be made exact for it (for instance for marker regions that span slots),
 leave mode 2 out and say so in `FINDINGS.md`; do not approximate.
 
-## 4. What the harness hands the reference, and what it answers
+## 4. What the harness hands the rule, and what it answers
 
 ```python
-# reference/reference.py
-def covers(clone: str, commit: str, base: str, mutation: str | None = None, *, machine: str | None = None) -> dict
-def publish(clone: str, commit: str, server, mutation: str | None = None, *, machine: str | None = None) -> dict
-def withdraw(clone: str, commit: str, reason: str, server, mutation: str | None = None, *, machine: str | None = None) -> dict
+# the rule: tdd-workflow/scripts/verify_verdict.py
+def covers(clone: str, commit: str, base: str, *, machine: str | None = None) -> dict
+def publish(clone: str, commit: str, server, *, machine: str | None = None) -> dict
+def withdraw(clone: str, commit: str, reason: str, server, *, machine: str | None = None) -> dict
 ```
+
+The rule takes no mutation: it has no switch and no argument for one. A mutation (§6) is
+applied by the harness, from outside, to a temporary copy of the rule's file.
 
 `machine` is the label of the machine the call runs on. The harness always passes it.
 `None` is the product's case: the rule reads the identifier from the machine itself
@@ -139,13 +160,14 @@ them may raise `Unread` (the request failed), and the world may change between t
 | `default_branch() -> str` | the branch's name | `GET /repos/R` |
 | `compare(branch: str, head: str) -> {"merge_base": sha, "ahead_by": int}`; raises `NotFound` when R lacks `head` | a merge base of the branch's tip and `head`, and the number of commits `head` has that the tip lacks | `GET /repos/R/compare/<branch>...<head>` |
 | `pulls(commit: str) -> [{"number", "state": "open"\|"closed", "head": sha, "head_in_repo": bool, "base": str}]` | every pull request that contains the commit, as head or not | `GET /repos/R/commits/<sha>/pulls` |
+| `branch_heads(commit: str) -> [branch names]` | the branches of R whose head is the commit; empty for a commit that lives only in a fork | `GET /repos/R/commits/<sha>/branches-where-head` |
 | `statuses(commit: str) -> [{"context", "state", "description", "creator"}]` | newest first | `GET /repos/R/commits/<sha>/statuses` |
 | `post_status(commit: str, state: str, description: str) -> None`; raises `NotFound` when R lacks `commit` | records a `verify/verdict` status as `identity()` | `POST /repos/R/statuses/<sha>` |
 | `open_heads() -> [{"number", "head": sha, "verdict": "success"\|"failure"\|None}]` | the open pull requests with the newest `verify/verdict` on each head | one GraphQL query |
 | `identity() -> str` | who this caller posts as | the token's owner |
 
 `NotFound` and `Unread` are exception classes the harness defines in `harness/server.py`;
-the reference imports nothing from the harness and catches them by class name
+the rule imports nothing from the harness and catches them by class name
 (`type(e).__name__`).
 
 Answers:
@@ -185,21 +207,24 @@ for the heads it does not judge; neither function may decide anything from a des
 |---|---|---|
 | S1 | The default branch moves only forward. Ordinarily by a squash: one new commit whose only parent is the tip and whose tree is git's merge of the tip and a pull request's head. | all 1,783 landings of 30 days |
 | S2 | `compare` gives the merge base R's own git computes and an exact `ahead_by`. | two landed heads, one 259 commits ahead |
-| S3 | With several merge bases `compare` names one of them; which is not known. The model picks one by seed. | not observed |
+| S3 | With several merge bases `compare` names one of them; which is not known. The model picks one by seed. | observed, read-only: one criss-cross pair; GitHub named one base and its `ahead_by` (2) differed from the local count from that base (3) |
 | S4 | `compare` answers `NotFound` for a commit R does not hold. | observed |
 | S5 | `pulls` lists every pull request that contains the commit, merged and closed ones too. | observed |
-| S6 | A pull request's head may live in another repository (`head_in_repo` false). | not observed (0 of 1,783) |
+| S6 | For a commit that is only the head of a fork's pull request, `compare` answers, `pulls` is empty and `branch_heads` is empty. | observed, read-only: three open fork PRs of a public repository (their compare answered 200, no PR and no branch listed), against five of its own PRs, which were listed |
 | S7 | The newest status of a context is the one that counts; a status can be posted by anyone with access. | documented |
-| S8 | A status posted on a commit R does not hold is refused (`NotFound`), and nothing is recorded. | not observed |
+| S8 | A status posted on a commit R does not hold is refused (`NotFound`), and nothing is recorded. | observed: HTTP 422 "No commit found for SHA", under a context of its own |
 
 Moves the model also has, marked as not ordinary: the default branch gains a merge commit,
 or a commit pushed to it directly. A red seed that needs one of these is reported apart.
 
 ## 6. Mutations: the earlier forms of the rule
 
-`mutation=None` is the rule. Each name below makes the reference behave as an earlier
-form did (`chain-by-pointer` and `adjacent-without-continuing`: as a form the rule must never take), and the harness must find a
-seed that turns each one red. In the rule a pointer to the continued review only selects
+Each name below is an earlier form of the rule (`chain-by-pointer` and
+`adjacent-without-continuing`: a form the rule must never take). The harness holds each as
+a named list of exact text replacements, applies it to a temporary copy of the rule's file
+and loads that copy in the rule's place; a replacement whose old text is not found exactly
+once makes that mutation red by its name. The harness must find a seed or fixed case that
+turns each one red and is green on the rule as it is. In the rule a pointer to the continued review only selects
 which delta answers a NEEDS_FIX; whether two links join is decided by their trees.
 
 | Name | The earlier form |
@@ -217,7 +242,10 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `withdraw-needs-receipt` | `withdraw` refuses a commit for which this clone holds no covering receipt, and posts nothing. |
 | `withdraw-own-receipts` | `withdraw` marks only the receipts of the named commit's own tree (the read chain that ends on it, the integration receipt that names it); the reviews of commits under it are not marked. (The rule as it stood at the second run: seeds 304, 315, 326, 337, 348, 359 and 370 were red under it.) |
 | `withdraw-reads-back-once` | `withdraw` reads back once after its posts and answers `unconfirmed` when the newest is not `failure`; it does not post again. (Second run: seeds 307, 318, 329, 340, 351, 362 and 373.) |
+| `fork-by-pr-list` | `publish` recognises a fork's head only by the head repository of the pull requests listed for the commit, and does not ask whether the commit is the head of a branch of R. (Step 1 as first built.) |
+| `withdraw-this-run-only` | `withdraw` compares the open heads only against the marks it wrote in this call, and skips that step when it wrote none. (Step 1 as first built.) |
 | `publish-newest-only` | `publish` looks only at the newest `verify/verdict` of a commit, before its post and after it: a `failure` under a newer `success` is not seen. |
+| `publish-leaves-overwritten` | A `publish` whose first read of the statuses finds a `failure` under a newer `success` answers `withdrawn` and posts nothing: the `success` stays the newest. (The rule as it stood until the cut-off class was specified: a `publish` cut off between its post and its second read, run again, left a withdrawn head green.) |
 
 ## 7. Running
 
@@ -227,7 +255,7 @@ One entry point, seeds reproducible by number:
 ~/.endoxia-ops/heavy-slot.sh --line light python3 harness/run.py --seeds <from>-<to> [--mutation <name>] [--mode 1|2] [--case <name>]
 ```
 
-It prints, and writes to `harness/FINDINGS.md` as it goes: seeds run, green, red (each
+It prints (it writes no file in the tree): seeds run, green, red (each
 red seed with the commands that rebuild its world and the oracle's reason), honest worlds
 refused (counted, not red), per named shape the number of seeds that contained it, and per
 mutation the first seed that turned it red. Every world lives in its own directory under

@@ -1,8 +1,8 @@
 """Stratify by history shape, then vary edits, timing and review choices by seed."""
 
-from cases import (ADDITIONS, THIRD_PASS, compact, conflict, legacy, linear, movement,
-                   multi, ours, own_squash, partial, retract, shallow, shallow_integration,
-                   withdraw)
+from cases import (ADDITIONS, FOURTH_PASS, THIRD_PASS, compact, conflict, legacy, linear,
+                   movement, multi, ours, own_squash, partial, retract, shallow,
+                   shallow_integration, withdraw)
 from server import blobs, git, merge, tree
 from world import commit
 
@@ -229,15 +229,19 @@ def generate(w):
         # The second run pins seven cycles of the original eleven additions.
         additions = list(ADDITIONS.values())
         family = additions[(w.seed - 300) % len(additions)]
-    else:
-        # Give each third-pass history seven worlds before mixing all families.
+    elif w.seed < 405:
+        # The third run pins seven worlds of each of its four histories.
         latest = list(THIRD_PASS.values())
-        offset = w.seed - 377
-        if offset < 7 * len(latest):
-            family = latest[offset % len(latest)]
+        family = latest[(w.seed - 377) % len(latest)]
+    else:
+        # Give each fourth-pass history seven worlds before mixing all families.
+        fourth = list(FOURTH_PASS.values())
+        offset = w.seed - 405
+        if offset < 7 * len(fourth):
+            family = fourth[offset % len(fourth)]
         else:
-            cycle = FAMILIES + list(ADDITIONS.values()) + latest
-            family = cycle[(offset - 7 * len(latest)) % len(cycle)]
+            cycle = FAMILIES + list(ADDITIONS.values()) + list(THIRD_PASS.values()) + fourth
+            family = cycle[(offset - 7 * len(fourth)) % len(cycle)]
     if w.rand.choice([True, False]):
         w.base = w.on_main({"initial": f"initial-{w.seed}"}, "starting-point")
         w.mark("main-before-work")

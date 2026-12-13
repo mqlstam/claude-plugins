@@ -1,12 +1,14 @@
-"""Run local histories and keep a separate result for each reference mutation."""
+"""Run local histories against the rule and print what the oracle finds.
+
+It writes no file in the tree: every world lives in its own directory under /tmp."""
 
 import argparse
-import fcntl
 import hashlib
 import importlib.util
 import os
 import sys
 import tempfile
+import time
 import traceback
 from collections import Counter
 from pathlib import Path
@@ -17,7 +19,6 @@ from cases import CASES
 from world import World
 
 HERE = Path(__file__).resolve().parent
-REPORT = HERE / "FINDINGS.md"
 # Small replay selection from the first two runs and the new histories. The
 # full generator and oracle are shared by all runs, including these replays.
 MUTATIONS = {
@@ -37,22 +38,10 @@ MUTATIONS = {
     "publish-newest-only": (377, 378),
 }
 COMMAND = "~/.endoxia-ops/heavy-slot.sh --line light python3 harness/run.py"
-PASS = "## Third pass on 2026-12-13"
-HEADER = """# Review status property suite
-
-Run the commands below from the proof directory. Each section records the latest
-run of that selection. Counts of shapes and honest refusals are by distinct
-world, even when a world publishes several heads. Exceptional failures require
-a direct push or merge on main. They cannot count as mutation witnesses.
-Exit 1 signals an ordinary red, exit 2 a harness error. An exception-only
-run reports those failures separately and exits 0.
-
-Mode 1 uses one-token files. No within-file clean merges, rename detection
-fixtures, submodules, or multi-slot conflict regions are modeled. Mode 2 is
-omitted because a general marker region need not identify a single slot.
-The suite checks the generated tip sequence, not every possible future.
-See [ORACLE.md](ORACLE.md) for what counts as shown.
-"""
+# Counts of shapes and honest refusals are by distinct world, even when a world publishes
+# several heads. Exceptional reds need a direct push or merge on main and cannot witness a
+# mutation. Exit 1 signals an ordinary red, exit 2 a harness error; a run whose only reds
+# are exceptional exits 0.
 
 
 def isolate():
@@ -135,24 +124,10 @@ class Report:
         self.witnesses = {"Seeds": [], "Cases": []}
         self.mutation = args.mutation
         self.errors = 0
-
-    def write_section(self, section):
-        # A reference run and a stand-in run may share this report. Lock the
-        # directory because replacing the report also changes its inode.
-        directory = os.open(HERE, os.O_RDONLY)
-        try:
-            fcntl.flock(directory, fcntl.LOCK_EX)
-            previous = REPORT.read_text() if REPORT.exists() else HEADER + "\n"
-            initial, _, current = previous.partition(PASS)
-            notes, *runs = current.split("\n### ")
-            prefix = (initial.rstrip() + "\n\n" + PASS + notes).rstrip()
-            sections = [s.rstrip() for s in runs if s.splitlines()[0] != self.title]
-            sections.append(section)
-            temp = REPORT.with_suffix(".tmp")
-            temp.write_text(prefix + "\n\n### " + "\n\n### ".join(sections) + "\n")
-            temp.replace(REPORT)
-        finally:
-            os.close(directory)
+        # The cut-off class: per command, how many worlds were cut at each request.
+        self.cuts = {"publish": Counter(), "withdraw": Counter()}
+        self.cut_worlds = Counter()
+        self.started = time.monotonic()
 
     def add(self, name, world, error, comparison):
         fixed = isinstance(name, str)
@@ -191,6 +166,18 @@ class Report:
             if error or world.problems:
                 print(self.failures[-1], flush=True)
 
+    def coverage(self):
+        lines = []
+        for command, cuts in self.cuts.items():
+            requests = sorted({(method, n) for method, n, _ in cuts})
+            listed = ", ".join(f"{method}#{n}" + (" (unrecorded, lost)" if method == "post_status"
+                                                  else "")
+                               for method, n in requests) or "none"
+            lines.append(f"Cut-off {command}: {len(requests)} distinct requests cut, "
+                         f"{sum(cuts.values())} cuts in {self.cut_worlds[command]} worlds: "
+                         f"{listed}.")
+        return lines
+
     def save(self, state):
         lines = [self.title, "", f"{state}. `{self.command}`", ""]
         fields = ["run", "green", "red", "exceptional red", "honest refusal", "error"]
@@ -207,38 +194,81 @@ class Report:
                       "", "Seed shapes " + counts(self.shapes) + ".",
                       "", "Honest refusals " + (", ".join(self.refusals) or "none") + ".",
                       "Seed refusal kinds " + counts(self.kinds["Seeds"]) + ".",
-                      "Case refusal kinds " + counts(self.kinds["Cases"]) + "."])
-        summary = "\n".join(lines)
-        lines.extend(["", *self.failures])
-        self.write_section("\n".join(lines).rstrip())
-        if state != "Running":
-            print(summary, flush=True)
+                      "Case refusal kinds " + counts(self.kinds["Cases"]) + ".",
+                      "", *self.coverage(),
+                      "", f"Run time {time.monotonic() - self.started:.0f} s."])
+        if self.failures:
+            lines.extend(["", "Red, exceptional red and errors, in run order:", "",
+                          *self.failures])
+        print("\n".join(lines), flush=True)
 
 
-def exercise(name, build, rule, mutation, reader_shift=0):
+def exercise(name, build, rule, mutation, reader_shift=0, cut=None):
     with tempfile.TemporaryDirectory(prefix="review-world-", dir="/tmp") as root:
         # Keep host-level attributes and configuration out of every baseline world.
         os.environ.update(HOME=root, XDG_CONFIG_HOME=str(Path(root) / ".config"))
         seed = name if isinstance(name, int) else 0
-        world = World(Path(root), seed, rule, mutation, reader_shift=reader_shift)
+        world = World(Path(root), seed, rule, mutation, reader_shift=reader_shift, cut=cut)
         build(world)
         return world
 
 
+def differences(uncut, cut):
+    """Section 1, Cut off, then run again: what the rerun left that the uncut call did not."""
+    (first, (verdicts, marks)), (again, (verdicts2, marks2)) = uncut, cut
+    found = []
+    if first != again:
+        found.append(f"answered {again} where the uncut call answered {first}")
+    for commit_id in sorted(verdicts.keys() | verdicts2.keys()):
+        if verdicts.get(commit_id) != verdicts2.get(commit_id):
+            found.append(f"left {verdicts2.get(commit_id)!r} the newest verify/verdict on "
+                         f"{commit_id[:10]}, the uncut call {verdicts.get(commit_id)!r}")
+    for clone in sorted(marks.keys() | marks2.keys()):
+        if marks.get(clone, []) != marks2.get(clone, []):
+            found.append(f"left marks {marks2.get(clone, [])} in {clone}, the uncut call "
+                         f"{marks.get(clone, [])}")
+    return found
+
+
+def judge(name, build, rule, mutation, *, rename, report=None):
+    """One world, its renamed replay, and, for the cut-off class, every cut of it."""
+    world = exercise(name, build, rule, mutation)
+    if rename:
+        renamed = exercise(name, build, rule, mutation, reader_shift=1)
+        if renamed.outcomes != world.outcomes:
+            changed = next(f"{a} became {b}" for a, b in zip(world.outcomes, renamed.outcomes)
+                           if a != b) if len(world.outcomes) == len(renamed.outcomes) else (
+                f"{len(world.outcomes)} answers became {len(renamed.outcomes)}")
+            world.red("renaming readers changed covers/publish/withdraw outcomes: " + changed)
+    for cut in world.trace or ():
+        method, occurrence, mode = cut
+        label = f"cut at {method}#{occurrence}" + ("" if mode == "unanswered" else f" ({mode})")
+        other = exercise(name, build, rule, mutation, cut=cut)
+        common = next((i for i, (a, b) in enumerate(zip(world.events, other.events)) if a != b),
+                      min(len(world.events), len(other.events)))
+        trail = " | then " + " → ".join(other.events[common:]) if other.events[common:] else ""
+        for exceptional, why in other.problems:
+            world.problems.append((exceptional, f"{label}: {why}{trail}"))
+        if world.compare:
+            for found in differences(world.final, other.final):
+                world.red(f"{label}: {found}{trail}")
+        if report:
+            report.cuts[world.subject][cut] += 1
+    if world.trace and report:
+        report.cut_worlds[world.subject] += 1
+    return world
+
+
 def run(args, jobs, rule, digest):
     report = Report(args, digest)
-    report.save("Running")
     for name, build in jobs:
         error = comparison = world = None
         try:
-            world = exercise(name, build, rule, args.mutation)
-            if not args.mutation and not args.stand_in:
-                renamed = exercise(name, build, rule, args.mutation, reader_shift=1)
-                if renamed.outcomes != world.outcomes:
-                    world.red("renaming readers changed covers/publish/withdraw outcomes")
+            world = judge(name, build, rule, args.mutation, report=report,
+                          rename=not args.mutation and not args.stand_in)
             if args.mutation and any(not exceptional for exceptional, _ in world.problems):
                 # Only a green run of the identical history can witness a mutation.
-                baseline = exercise(name, build, rule, None)
+                baseline = judge(name, build, rule, None, rename=False)
                 comparison = "red" if baseline.problems else "green"
         except Exception as exc:
             # Keep the two implementations separate even on an unsupported mutation.
@@ -248,7 +278,6 @@ def run(args, jobs, rule, digest):
                       if Path(frame.f_code.co_filename).parent.resolve() == HERE]
             error = "\n".join([*frames, f"{type(exc).__name__}: {exc}"])
         report.add(name, world, error, comparison)
-        report.save("Running")
         if world is None:
             break
         # Show progress without streaming a line per passing seed.

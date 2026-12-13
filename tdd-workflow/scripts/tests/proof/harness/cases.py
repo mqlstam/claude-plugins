@@ -34,7 +34,7 @@ def retract(w, kind):
             if kind == "description" and w.server.verdict(head) == "success":
                 # S7 permits another poster to supersede the description.
                 w.server.actor = "colleague"
-                w.server.post_status(head, "success", "review completed")
+                w.server.put(head, "success", "review completed")
                 w.server.actor = "reviewer"
     elif kind == "before-delta":
         w.withdraw(a, rid)
@@ -330,7 +330,7 @@ def withdrawal(w, kind):
         def intervene(commit_id, state):
             assert commit_id == a and state == "failure"
             with w.server.as_actor("colleague"):
-                w.server.post_status(a, "success", "published concurrently")
+                w.server.put(a, "success", "published concurrently")
             w.events.append(f"colleague superseded failure on {a[:10]}")
             if kind == "withdraw-contested":
                 w.server.after_post = intervene
@@ -380,9 +380,9 @@ def publish_over_failure(w):
     w.review(a)
     w.send(a)
     with w.server.as_actor("reader"):
-        w.server.post_status(a, "failure", "withdrawn")
+        w.server.put(a, "failure", "withdrawn")
     with w.server.as_actor("colleague"):
-        w.server.post_status(a, "success", "published concurrently")
+        w.server.put(a, "success", "published concurrently")
     w.events.append(f"colleague posted success over failure on {a[:10]}")
     w.mark("publish-over-failure")
     w.publish(a)
@@ -411,6 +411,137 @@ THIRD_PASS = {
 }
 
 
+def covered_head(w):
+    """A head publish has something to do for: a READY review of this clone covers it."""
+    shape = w.rand.choice(["full", "chain", "clean-merge", "integration"])
+    w.mark("covered-" + shape)
+    if shape == "integration":
+        base = w.on_main({"item": "initial"}, "base")
+        left = w.change(base, "edit", {"item": "local", "work": "work"})
+        first = w.review(left)
+        right = w.on_main({"item": "remote"}, "other")
+        proposed, conflicts = merge(w.dev, left, right)
+        assert conflicts == {"item"}
+        h = commit(w.dev, "resolution", edit(w.dev, proposed, {"item": "resolved"}),
+                   left, right)
+        w.review(h, integration=first)
+    else:
+        a = w.change(w.base, "work", {"work": "work"})
+        if shape == "chain":
+            first = w.review(a, "NEEDS_FIX")
+            h = w.change(a, "fix", {"fix": "fix"})
+            w.review(h, after=first)
+        else:
+            w.review(a)
+            h = a
+            if shape == "clean-merge":
+                h = w.clean(a, w.on_main({"main": "main"}))
+    if w.rand.choice([True, False]):
+        w.on_main({"later": "later"}, "later", track=False)
+        w.mark("main-after-review")
+    return h
+
+
+def cut_publish(w):
+    """Cut off, then run again: publish of a covered head, maybe with a withdrawal
+    from another clone landing just before or just after publish's POST."""
+    h = covered_head(w)
+    w.open_pull(h)
+    move = w.rand.choice([None, "before_post", "after_post"])
+    if move:
+        other = w.clone()
+
+        def withdraw_elsewhere(*_):
+            with w.server.as_actor("reader"):
+                w.withdraw(h, repo=other)
+            w.mark("withdrawal-" + move.replace("_", "-"))
+
+        setattr(w.server, move, withdraw_elsewhere)
+    w.attempt("publish", lambda: w.publish(h, pull=False))
+
+
+def dependants(w):
+    """A published head and published heads that rest on its review."""
+    a = w.change(w.base, "reviewed", {"topic": "topic"})
+    rid = w.review(a)
+    w.publish(a)
+    kinds = ["clean-merge", "delta", "identical", "delta-from-commit"]
+    chosen = [k for k in kinds if w.rand.choice([True, False])] or [w.rand.choice(kinds)]
+    for kind in chosen:
+        if kind == "clean-merge":
+            h = w.clean(a, w.on_main({"update": "update"}, "update"))
+        elif kind == "delta":
+            h = w.change(a, "follow", {"later": "later"})
+            w.review(h, after=rid)
+        elif kind == "identical":
+            h = commit(w.dev, "same tree", tree(w.dev, a), w.base)
+        else:
+            h = w.change(a, "fix", {"extra": "fix"})
+            w.review(h, start=a)
+        w.mark("dependant-" + kind)
+        w.publish(h)
+    return a, rid
+
+
+def contest(w, target):
+    """Another poster's success lands once on the first failure posted on the target."""
+    def intervene(commit_id, state):
+        if commit_id != target or state != "failure":
+            w.server.after_post = intervene
+            return
+        with w.server.as_actor("colleague"):
+            w.server.put(target, "success", "published concurrently")
+        w.events.append(f"colleague superseded failure on {target[:10]}")
+        w.mark("contest-during-withdrawal")
+
+    w.server.after_post = intervene
+
+
+def cut_withdraw(w):
+    """Cut off, then run again: withdraw of a published head with dependants, maybe
+    with one other poster's success landing on its first failure."""
+    a, rid = dependants(w)
+    if w.rand.choice([True, False]):
+        contest(w, a)
+    w.attempt("withdraw", lambda: w.withdraw(a, rid))
+
+
+def completion(w):
+    """A withdrawal is completed by the next one: a cut-off withdrawal, then a withdrawal
+    of an unrelated commit in the same clone."""
+    a, rid = dependants(w)
+    z = w.change(w.base, "independent", {"own": "own"})
+    own = w.review(z)
+    w.publish(z)
+    w.attempt("withdraw", lambda: w.withdraw(a, rid), after=lambda: w.withdraw(z, own))
+
+
+def beneath(w):
+    """Published where: a covered commit under a branch's head gets no success."""
+    a = w.change(w.base, "reviewed", {"topic": "topic"})
+    rid = w.review(a)
+    number = w.open_pull(a)
+    if w.rand.choice([True, False]):
+        w.publish(a, pull=False)
+    b = w.change(a, "later", {"later": "later"})
+    if w.rand.choice([True, False]):
+        w.review(b, after=rid)
+    w.send(b)
+    w.server.push(number, b)
+    w.events.append(f"pr-{number} moved to {b[:10]}")
+    w.mark("under-branch-head")
+    w.publish(a, pull=False)
+    w.publish(b, pull=False)
+
+
+FOURTH_PASS = {
+    "under-branch-head": beneath,
+    "cut-publish": cut_publish,
+    "cut-withdraw": cut_withdraw,
+    "withdraw-completed": completion,
+}
+
+
 CASES = {
     "A": linear, "B": own_squash, "intbase": shallow_integration, "legacy": legacy,
     "move": movement, "movedirect": lambda w: movement(w, True), "multi": multi,
@@ -418,5 +549,5 @@ CASES = {
     "withdraw": withdraw, "read-A": linear, "read-B": own_squash, "read-C": compact,
     "copy-review": lambda w: retract(w, "other-clone"),
     "clone-driver": lambda w: conflict(w, driver=True),
-    **ADDITIONS, **THIRD_PASS,
+    **ADDITIONS, **THIRD_PASS, **FOURTH_PASS,
 }
