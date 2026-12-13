@@ -1400,13 +1400,10 @@ def covers(
     clone: str,
     commit: str,
     base: str,
-    mutation: str | None = None,
     *,
     machine: str | None = None,
 ) -> dict:
     """Judge whether `commit` is covered against merge base `base` using receipts in `clone`."""
-    if mutation is not None:
-        raise ValueError(f"mutations belong in reference.py, not verify-state.py: {mutation!r}")
     common_dir = GitPort.common_git_dir(clone)
     if common_dir is None:
         return _not_covered("clone is not a git repository").to_public()
@@ -1586,6 +1583,82 @@ def _resolve_base_with_server(
     return _BaseResolution(status="ok", base=base)
 
 
+def _restore_overwritten_withdrawal(
+    head: str,
+    statuses: list[dict],
+    server,
+    *,
+    how: str | None,
+    receipts: tuple[str, ...],
+    branch: str,
+    open_head_prs: tuple[dict, ...],
+) -> _PublishResult:
+    """Restore an overwritten verify/verdict withdrawal (landing-v2.md §5 steps 4 & 6).
+
+    Called when `statuses` holds a `failure` under a non-`failure` newest status: posts
+    `failure` with the newest failure's own description and reads back once more.
+    """
+    prior_fail = _newest_verdict_failure(statuses)
+    prior_desc = prior_fail.get("description") if prior_fail is not None else ""
+    restore_desc = (
+        prior_desc[:DESCRIPTION_LIMIT]
+        if isinstance(prior_desc, str) and prior_desc
+        else "withdrawn (restored after publish race)"
+    )
+    try:
+        server.post_status(head, "failure", restore_desc)
+    except Exception as exc:
+        if _is_error(exc, "NotFound") or _is_error(exc, "Unread"):
+            return _PublishResult(
+                outcome="unconfirmed",
+                posted=True,
+                how=how,
+                receipts=receipts,
+                head=head,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                reason=f"overwritten withdrawal found, but restoring failure failed: {exc}",
+            )
+        raise
+    try:
+        restored = server.statuses(head)
+    except Exception as exc:
+        if _is_error(exc, "Unread"):
+            return _PublishResult(
+                outcome="unconfirmed",
+                posted=True,
+                how=how,
+                receipts=receipts,
+                head=head,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                reason=f"restored overwritten withdrawal, but readback failed: {exc}",
+            )
+        raise
+    newest_restored = _newest_verdict_status(restored)
+    if newest_restored is not None and newest_restored.get("state") == "failure":
+        return _PublishResult(
+            outcome="withdrawn",
+            posted=True,
+            how=how,
+            receipts=receipts,
+            head=head,
+            branch=branch,
+            open_head_prs=open_head_prs,
+            reason="overwritten withdrawal restored and confirmed",
+        )
+    return _PublishResult(
+        outcome="unconfirmed",
+        posted=True,
+        how=how,
+        receipts=receipts,
+        head=head,
+        branch=branch,
+        open_head_prs=open_head_prs,
+        reason="overwritten withdrawal found, but readback after restoring failure did not show failure",
+    )
+
+
 def _publish_core(
     clone: str,
     commit: str,
@@ -1719,15 +1792,25 @@ def _publish_core(
 
     newest = _newest_verdict_status(statuses)
     if _has_verdict_failure(statuses):
-        return _PublishResult(
-            outcome="withdrawn",
-            posted=False,
+        if newest is not None and newest.get("state") == "failure":
+            return _PublishResult(
+                outcome="withdrawn",
+                posted=False,
+                how=cov.how,
+                receipts=cov_receipts,
+                head=head,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                reason="verify/verdict has a failure (withdrawn); final for this commit",
+            )
+        return _restore_overwritten_withdrawal(
+            head,
+            statuses,
+            server,
             how=cov.how,
             receipts=cov_receipts,
-            head=head,
             branch=branch,
             open_head_prs=open_head_prs,
-            reason="verify/verdict has a failure (withdrawn); final for this commit",
         )
 
     try:
@@ -1822,64 +1905,14 @@ def _publish_core(
             reason="withdrawal arrived before readback",
         )
     if _has_verdict_failure(after):
-        prior_fail = _newest_verdict_failure(after)
-        prior_desc = prior_fail.get("description") if prior_fail is not None else ""
-        restore_desc = (
-            prior_desc[:DESCRIPTION_LIMIT]
-            if isinstance(prior_desc, str) and prior_desc
-            else "withdrawn (restored after publish race)"
-        )
-        try:
-            server.post_status(head, "failure", restore_desc)
-        except Exception as exc:
-            if _is_error(exc, "NotFound") or _is_error(exc, "Unread"):
-                return _PublishResult(
-                    outcome="unconfirmed",
-                    posted=True,
-                    how=cov.how,
-                    receipts=cov_receipts,
-                    head=head,
-                    branch=branch,
-                    open_head_prs=open_head_prs,
-                    reason=f"withdrawal found under posted success, but restoring failure failed: {exc}",
-                )
-            raise
-        try:
-            restored = server.statuses(head)
-        except Exception as exc:
-            if _is_error(exc, "Unread"):
-                return _PublishResult(
-                    outcome="unconfirmed",
-                    posted=True,
-                    how=cov.how,
-                    receipts=cov_receipts,
-                    head=head,
-                    branch=branch,
-                    open_head_prs=open_head_prs,
-                    reason=f"restored failure after race, but readback failed: {exc}",
-                )
-            raise
-        newest_restored = _newest_verdict_status(restored)
-        if newest_restored is not None and newest_restored.get("state") == "failure":
-            return _PublishResult(
-                outcome="withdrawn",
-                posted=True,
-                how=cov.how,
-                receipts=cov_receipts,
-                head=head,
-                branch=branch,
-                open_head_prs=open_head_prs,
-                reason="withdrawal found under posted success; failure restored and confirmed",
-            )
-        return _PublishResult(
-            outcome="unconfirmed",
-            posted=True,
+        return _restore_overwritten_withdrawal(
+            head,
+            after,
+            server,
             how=cov.how,
             receipts=cov_receipts,
-            head=head,
             branch=branch,
             open_head_prs=open_head_prs,
-            reason="withdrawal found under posted success, but readback after restoring failure did not show failure",
         )
 
     if (
@@ -1914,13 +1947,10 @@ def publish(
     clone: str,
     commit: str,
     server,
-    mutation: str | None = None,
     *,
     machine: str | None = None,
 ) -> dict:
     """INTERFACE.md §4 entry point for publish (steps 1-6)."""
-    if mutation is not None:
-        raise ValueError(f"mutations belong in reference.py, not verify-state.py: {mutation!r}")
     return _publish_core(clone, commit, server, machine=machine).to_answer()
 
 
@@ -2054,13 +2084,10 @@ def withdraw(
     commit: str,
     reason: str,
     server,
-    mutation: str | None = None,
     *,
     machine: str | None = None,
 ) -> dict:
     """Run the landing-v2.md §8 withdrawal rule against `server`."""
-    if mutation is not None:
-        raise ValueError(f"mutations belong in reference.py, not verify-state.py: {mutation!r}")
 
     def reply(
         outcome: str,

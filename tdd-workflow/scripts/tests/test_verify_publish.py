@@ -795,6 +795,141 @@ class NamedTestsSection11Test(unittest.TestCase):
         w = _run_world(flow)
         self.assertEqual(w.problems, [])
 
+    def test_publish_puts_back_at_first_read(self):
+        # §5 step 4 & §11: a failure under a newer success is an overwritten withdrawal;
+        # publish puts failure back at step 4 using the same routine as step 6.
+        def flow_overwritten_history(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            w.send(a, branch="feat-a")
+            w.server.add_pull(a)
+
+            # History (oldest -> newest): success, older failure, newer failure, success (newest).
+            w.server.post_status(a, "success", "reviewed r0; native @ desktop:/repo")
+            w.server.post_status(a, "failure", "withdrawn: older reason")
+            w.server.post_status(a, "failure", "withdrawn: newest defect")
+            w.server.post_status(a, "success", "reviewed r1; native @ desktop:/repo")
+            self.assertEqual(w.server.verdict(a), "success")
+
+            ans = vs.publish(str(w.dev), a, w.server, machine="desktop")
+            self.assertEqual(ans["outcome"], "withdrawn")
+            self.assertTrue(ans["posted"])
+            self.assertEqual(w.server.verdict(a), "failure")
+            self.assertEqual(w.server.newest(a)["description"], "withdrawn: newest defect")
+
+            # Once failure is already newest: publish posts nothing and exits 4.
+            posts_before = len(w.server.statuses(a))
+            code, lines = vv.publish_cli(str(w.dev), a, server=w.server, repo="o/r", machine="desktop")
+            self.assertEqual(code, 4, lines)
+            self.assertEqual(len(w.server.statuses(a)), posts_before)
+
+            # Same overwritten state through publish_cli directly exits 4 and puts failure back.
+            w.server.post_status(a, "success", "re-overwritten")
+            self.assertEqual(w.server.verdict(a), "success")
+            code2, lines2 = vv.publish_cli(str(w.dev), a, server=w.server, repo="o/r", machine="desktop")
+            self.assertEqual(code2, 4, lines2)
+            self.assertEqual(w.server.verdict(a), "failure")
+            self.assertEqual(w.server.newest(a)["description"], "withdrawn: newest defect")
+
+        def flow_cutoff_after_competing_withdrawal(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            w.send(a, branch="feat-cut")
+            w.server.add_pull(a)
+
+            orig_statuses = w.server.statuses
+            orig_post = w.server.post_status
+            reads = {"n": 0}
+            race_injected = {"done": False}
+
+            def racing_post(cid, state, desc):
+                if not race_injected["done"] and state == "success":
+                    race_injected["done"] = True
+                    # Competing withdrawal lands between step 4 read and step 5 POST.
+                    orig_post(cid, "failure", "withdrawn: competing race")
+                return orig_post(cid, state, desc)
+
+            def cutoff_second_read(cid):
+                reads["n"] += 1
+                if reads["n"] == 2:
+                    raise HarnessUnread("cut off before step 6 readback")
+                return orig_statuses(cid)
+
+            w.server.post_status = racing_post
+            w.server.statuses = cutoff_second_read
+            ans1 = vs.publish(str(w.dev), a, w.server, machine="desktop")
+            self.assertEqual(ans1["outcome"], "unconfirmed")
+            self.assertTrue(ans1["posted"])
+            # Server is left with success newest over the competing failure.
+            self.assertEqual(w.server.verdict(a), "success")
+
+            # Retry publish cleanly: step 4 puts the withdrawal back and exits 4.
+            w.server.post_status = orig_post
+            w.server.statuses = orig_statuses
+            code2, lines2 = vv.publish_cli(str(w.dev), a, server=w.server, repo="o/r", machine="desktop")
+            self.assertEqual(code2, 4, lines2)
+            self.assertEqual(w.server.verdict(a), "failure")
+            self.assertEqual(w.server.newest(a)["description"], "withdrawn: competing race")
+
+        def flow_restore_failure_or_readback_unconfirmed(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            w.send(a, branch="feat-unc")
+            w.server.add_pull(a)
+
+            w.server.post_status(a, "failure", "withdrawn: defect")
+            w.server.post_status(a, "success", "overwrote")
+
+            orig_post = w.server.post_status
+            orig_statuses = w.server.statuses
+
+            # 1. Restore POST raises Unread -> unconfirmed (posted=True), CLI exits 5.
+            def fail_post(_cid, _state, _desc):
+                raise HarnessUnread("post failed")
+
+            w.server.post_status = fail_post
+            code_p, _ = vv.publish_cli(str(w.dev), a, server=w.server, repo="o/r", machine="desktop")
+            self.assertEqual(code_p, 5)
+            ans_p = vs.publish(str(w.dev), a, w.server, machine="desktop")
+            self.assertEqual(ans_p["outcome"], "unconfirmed")
+            self.assertTrue(ans_p["posted"])
+
+            # 2. Restore POST lands, follow-up read raises Unread -> unconfirmed (posted=True), CLI exits 5.
+            w.server.post_status = orig_post
+            reads = {"n": 0}
+
+            def fail_second_read(cid):
+                reads["n"] += 1
+                if reads["n"] == 2:
+                    raise HarnessUnread("readback failed")
+                return orig_statuses(cid)
+
+            w.server.statuses = fail_second_read
+            code_r, _ = vv.publish_cli(str(w.dev), a, server=w.server, repo="o/r", machine="desktop")
+            self.assertEqual(code_r, 5)
+
+            # 3. Restore POST lands, another success beats it before follow-up read -> unconfirmed (exit 5).
+            w.server.statuses = orig_statuses
+            w.server.post_status(a, "success", "overwrote again")
+
+            def overwritten_immediately(cid, state, desc):
+                orig_post(cid, state, desc)
+                if state == "failure":
+                    orig_post(cid, "success", "another racer")
+
+            w.server.post_status = overwritten_immediately
+            code_s, _ = vv.publish_cli(str(w.dev), a, server=w.server, repo="o/r", machine="desktop")
+            self.assertEqual(code_s, 5)
+            w.server.post_status = orig_post
+
+        for fn in (
+            flow_overwritten_history,
+            flow_cutoff_after_competing_withdrawal,
+            flow_restore_failure_or_readback_unconfirmed,
+        ):
+            w = _run_world(fn)
+            self.assertEqual(w.problems, [])
+
     def test_empty_commit_on_covered_head(self):
         def flow(w: World):
             a = w.change(w.base, "A", {"f": "v1"})
