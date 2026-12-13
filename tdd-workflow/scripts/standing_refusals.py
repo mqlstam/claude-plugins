@@ -432,11 +432,12 @@ def _scan(text: str, start: int, inner: bool, tag: int = 0) -> tuple[str, list[s
             dq = not dq
             out.append(c)
             i += 1
-        elif text.startswith("$(", i):
+        elif text.startswith("$(", i) or (not dq and text[i:i + 2] in ("<(", ">(")):
+            # A process substitution runs its body in a subshell too; its word is a path.
             _o, _b, close, _d, inner_case = _scan(text, i + 2, True)
             case = case or inner_case
             bodies.append(text[i + 2:close])
-            out.append(_placeholder(tag, len(bodies) - 1, bodies[-1]))
+            out.append(("" if c == "$" else c) + _placeholder(tag, len(bodies) - 1, bodies[-1]))
             i = close + 1
         elif c == "`":
             j = i + 1
@@ -492,7 +493,7 @@ _GUARDED_VERB = re.compile(r"\bgit\b.*\b(?:checkout|switch|reset|stash|clean|res
                            r"\brm\b.*\s-[A-Za-z]*[rR]|\brm\b.*--recursive", re.S)
 
 # The closed set this reader follows (orchestrator, 2026-12-13): a literal `cd` (and
-# `cd -`), `exit`, `;` `&&` `||` `|` `&`, subshells, command substitutions, the texts
+# `cd -`), `exit`, `;` `&&` `||` `|` `&`, subshells, command and process substitutions, the texts
 # handed to a shell, and external programs with their wrappers. Inside a compound
 # command or after `!`, a `cd` leaves the directory unreadable, and `pushd`/`popd`
 # always do. Each form below can move this shell or change what a later word runs:
@@ -665,8 +666,6 @@ def _read(text: str, states: set[State], remote: bool, depth: int,
                 poison, skip_close = "a function this command defines", sep == "("
             elif "case" in keywords:
                 poison = "`case`"
-            elif sep == "(" and masked[start:end].endswith(("<", ">")):
-                poison = "a process substitution"
             elif shell_prog in _UNFOLLOWED:
                 poison = _UNFOLLOWED[shell_prog]
             elif name:

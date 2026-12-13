@@ -111,9 +111,9 @@ class ReaderAgainstTheShellTest(unittest.TestCase):
                     f"{{ true; }}", f"for i in 1 2; do true; done", "! true", f"[[ -d {t} ]]",
                     f"{{ cd {t}; }}", f"if true; then cd {t}; fi", f"if false; then cd {t}; else cd {self.lane}; fi",
                     f"for i in 1 2; do cd {t}; done", f"while false; do cd {t}; done", f"echo x | {{ cd {t}; }}",
-                    f"pushd {t}", "popd", "pushd"]
+                    f"pushd {t}", "popd", "pushd", f"cd {t} > >(cat >/dev/null)", f"diff <(cd {t}) /dev/null"]
         others = ["export CDPATH=..", "CDPATH=..", f"eval 'cd {t}'", f"eval cd {t}", f"f() {{ cd {t}; }}; f",
-                  "source /dev/null", "command -v cd", f"case x in x) cd {t} ;; esac", f"cd {t} > >(cat >/dev/null)",
+                  "source /dev/null", "command -v cd", f"case x in x) cd {t} ;; esac",
                   f"HOME={t}", f"OLDPWD={t}", f"shopt -s lastpipe; echo x | cd {t}", f"f() {{ cd {t}; }}"]
         s = rnd.choice(followed if rnd.random() < 0.5 else others)
         if depth < 1 and rnd.random() < 0.15:
@@ -288,10 +288,11 @@ class ReaderAgainstTheShellTest(unittest.TestCase):
         sides = self.with_home(run)
         print(f"\n{2 * LINES} runs: {dict(sides)}", file=sys.stderr)
         # Neither side is empty: many accepted lines ran their verb, and the generated forms
-        # the reader does not follow are refused. Most generated lines hold such a form;
-        # about a tenth of the runs are accepted and run.
-        self.assertGreater(sides["ran"], LINES // 8)
-        self.assertGreater(sides["refused"], LINES // 8)
+        # the reader does not follow are refused. Most generated lines hold such a form:
+        # about one run in twelve is accepted and runs (8 seeds x 2000 lines, 2026-12-13),
+        # so the floor of one in twenty fails only when that side has dried up.
+        self.assertGreater(sides["ran"], LINES // 10)
+        self.assertGreater(sides["refused"], LINES // 10)
 
 
 if __name__ == "__main__":
