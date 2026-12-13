@@ -43,6 +43,9 @@ CONTEXT = "verify/verdict"
 # GitHub commit status description limit (docs.github.com, landing-v2.md §5 step 5).
 DESCRIPTION_LIMIT = 140
 
+# Minimum git_dir tail kept in status descriptions: a repository's directory name and `/.git` fit in 24.
+MIN_PATH_TAIL = 24
+
 # Recursion cap across merge parents (landing-v2.md §4: far above real branch merge counts,
 # well below Python's recursion limit).
 MERGE_DEPTH = 64
@@ -1479,25 +1482,37 @@ def _format_publish_description(
     git_dir: str,
 ) -> str:
     label = how or "reviewed"
+    marker = f" @ {place_host}:"
     if not receipt_ids:
+        head_prefix: str | None = None
+        reader: str | None = None
         prefix = f"{label} (no changes from base)"
     else:
         root_id = receipt_ids[0]
         last_receipt = receipts.get(receipt_ids[-1]) or receipts.get(root_id)
-        kind = _reviewer_kind(last_receipt.reviewer if last_receipt else "")
-        prefix = f"{label}; review {root_id}; {kind}"
+        reader = _reviewer_kind(last_receipt.reviewer if last_receipt else "")
+        head_prefix = f"{label}; review {root_id}; "
+        prefix = f"{head_prefix}{reader}"
 
-    marker = f" @ {place_host}:"
     full = f"{prefix}{marker}{git_dir}"
     if len(full) <= DESCRIPTION_LIMIT:
         return full
 
     avail = DESCRIPTION_LIMIT - len(prefix) - len(marker)
-    if avail >= 4:
+    if len(git_dir) > MIN_PATH_TAIL + 3 and avail >= MIN_PATH_TAIL + 3:
         return f"{prefix}{marker}...{git_dir[-(avail - 3):]}"
-    if avail > 0:
-        return f"{prefix}{marker}{git_dir[-avail:]}"
-    return full[:DESCRIPTION_LIMIT]
+
+    min_path = f"...{git_dir[-MIN_PATH_TAIL:]}" if len(git_dir) > MIN_PATH_TAIL + 3 else git_dir
+
+    if head_prefix is not None and reader is not None:
+        tail_part = f"{marker}{min_path}"
+        reader_avail = DESCRIPTION_LIMIT - len(head_prefix) - len(tail_part)
+        if reader_avail >= 3:
+            cut_reader = f"{reader[:reader_avail - 3]}..."
+            return f"{head_prefix}{cut_reader}{tail_part}"
+        return f"{head_prefix}...{tail_part}"[:DESCRIPTION_LIMIT]
+
+    return f"{prefix}{marker}{min_path}"[:DESCRIPTION_LIMIT]
 
 
 @dataclass(frozen=True)
