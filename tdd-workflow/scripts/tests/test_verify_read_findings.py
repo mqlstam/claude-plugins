@@ -126,6 +126,72 @@ class RereadTest(unittest.TestCase):
                 w = _run_world(flow, rule=vs)
                 self.assertEqual([why for exc, why in w.problems if not exc], [])
 
+    def test_a_reread_has_no_place_without_its_link(self):
+        """D1 of the delta read: A rests on a full NEEDS_FIX and its re-read; a fix B rests on
+        a delta continuing that same full review. Once the full review is marked, whether by
+        the withdrawal of B or by a `withdraw` cut off after writing that one mark, A is
+        covered by nothing (§4 the read chain, INTERFACE "Ended"): `withdraw` fails it and
+        `publish` of A in that clone answers `withdrawn`."""
+        dev = "desktop"
+
+        def course(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            full = w.review(a, "NEEDS_FIX")
+            reread = w.review(a, "READY", after=full, reread=True)
+            w.publish(a)
+            b = w.change(a, "B", {"f": "v2"})
+            delta = w.review(b, "READY", after=full)
+            w.publish(b)
+            self.assertEqual((w.server.verdict(a), w.server.verdict(b)), ("success", "success"))
+            return a, b, full, reread, delta
+
+        def mark_only(w: World, rid: str):
+            # What a `withdraw` cut off after its first mark write leaves in the clone.
+            path = w.dev / ".git" / "verify-reviews" / f"{rid}.withdrawn.json"
+            path.write_text(json.dumps({"id": rid, "reason": "cut off", "at": "2100-01-01T00:00:00Z"}))
+
+        def uncovered(w: World, a: str):
+            cov = vs.covers(str(w.dev), a, w.base, machine=dev)
+            self.assertFalse(cov["covered"], cov["receipts"])
+
+        def withdrawal_of_the_fix(w: World):
+            a, b, full, _reread, delta = course(w)
+            answer = w.withdraw(b)
+            self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+            self.assertEqual(set(answer["marked"]), {full, delta})
+            self.assertEqual(answer["failed"], [b, a])
+            self.assertEqual(answer["kept"], [])
+            uncovered(w, a)
+            again = vs.publish(str(w.dev), a, w.server, machine=dev)
+            self.assertEqual(again["outcome"], "withdrawn", again["reason"])
+            self.assertEqual(w.server.verdict(a), "failure")
+
+        def only_the_links_mark_then_withdraw_again(w: World):
+            a, b, full, _reread, _delta = course(w)
+            mark_only(w, full)
+            uncovered(w, a)
+            answer = w.withdraw(b)
+            self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+            self.assertEqual(answer["failed"], [b, a])
+            self.assertEqual(answer["kept"], [])
+            self.assertEqual(w.server.verdict(a), "failure")
+
+        def only_the_links_mark_then_publish(w: World):
+            a, _b, full, _reread, _delta = course(w)
+            mark_only(w, full)
+            answer = vs.publish(str(w.dev), a, w.server, machine=dev)
+            self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+            self.assertEqual(w.server.verdict(a), "failure")
+
+        for flow in (
+            withdrawal_of_the_fix,
+            only_the_links_mark_then_withdraw_again,
+            only_the_links_mark_then_publish,
+        ):
+            with self.subTest(flow=flow.__name__):
+                w = _run_world(flow, rule=vs)
+                self.assertEqual([why for exc, why in w.problems if not exc], [])
+
 
 # The requests of the server port (INTERFACE.md section 4), each one a point between which
 # another session's command can run.

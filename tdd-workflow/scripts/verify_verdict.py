@@ -35,7 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1080,6 +1080,9 @@ class _Receipt:
     verdict: str
     reviewer: str
     ended: str
+    # Marked by a `withdraw` in this clone: read only as evidence, so that a re-read whose
+    # link is marked joins no chain (§4, the read chain).
+    withdrawn: bool = False
 
 
 def _read_json(path: Path) -> dict | None:
@@ -1141,22 +1144,20 @@ def _load_receipts(
     common_dir: Path,
     *,
     machine: str,
-    exclude_ids: set[str] | None = None,
+    marked_also: set[str] | None = None,
     skipped_origins: list[str] | None = None,
-    include_withdrawn: bool = False,
 ) -> dict[str, _Receipt]:
-    """Load ended receipts made in this clone on this machine (§4 belief 2)."""
+    """Load ended receipts made in this clone on this machine (§4 belief 2), every one of
+    them: a receipt marked in this clone, or named in `marked_also`, is `withdrawn`."""
     reviews_dir = common_dir / "verify-reviews"
     if not reviews_dir.is_dir():
         return {}
-    excluded = exclude_ids or set()
+    also = marked_also or set()
     common_dir_real = os.path.realpath(str(common_dir))
     loaded: dict[str, _Receipt] = {}
     for receipt_path in sorted(reviews_dir.glob("*.receipt.json")):
         rid = receipt_path.name[: -len(".receipt.json")]
-        if not rid or rid in excluded:
-            continue
-        if not include_withdrawn and (reviews_dir / f"{rid}.withdrawn.json").exists():
+        if not rid:
             continue
         receipt = _read_json(receipt_path)
         request = _read_json(reviews_dir / f"{rid}.json")
@@ -1186,8 +1187,14 @@ def _load_receipts(
             continue
         parsed = _receipt_of(rid, request, receipt)
         if parsed is not None:
-            loaded[rid] = parsed
+            withdrawn = rid in also or (reviews_dir / f"{rid}.withdrawn.json").exists()
+            loaded[rid] = replace(parsed, withdrawn=withdrawn)
     return loaded
+
+
+def _as_if_unmarked(receipts: dict[str, _Receipt]) -> dict[str, _Receipt]:
+    """The same receipts read as if none were marked: what a withdrawn commit rested on."""
+    return {rid: replace(r, withdrawn=False) for rid, r in receipts.items()}
 
 
 def _dedup_preserve(items: list[str]) -> list[str]:
@@ -1239,14 +1246,20 @@ def _find_read_chain(
     """Shortest valid read chain of receipt IDs from start_tree to target_tree, or None.
 
     Each node is a receipt; a re-read joins where the link it re-reads joins, and the
-    chain names both (`_reread_lineage`).
+    chain names both (`_reread_lineage`). The lineages are read over every receipt, the
+    withdrawn ones included, and one that holds a withdrawn receipt joins no chain.
     """
     if start_tree == target_tree:
         return []
-    lineages = {rid: _reread_lineage(receipts, r) for rid, r in receipts.items()}
+    lineages: dict[str, list[str]] = {}
+    for rid, r in receipts.items():
+        lineage = _reread_lineage(receipts, r)
+        if not any(receipts[link].withdrawn for link in lineage):
+            lineages[rid] = lineage
     queue: deque[tuple[str, list[str]]] = deque()
     visited: set[str] = set()
-    for rid, r in receipts.items():
+    for rid in lineages:
+        r = receipts[rid]
         if r.kind in ("full", "delta") and r.base == start_tree:
             visited.add(rid)
             queue.append((rid, lineages[rid]))
@@ -1255,7 +1268,7 @@ def _find_read_chain(
         prev = receipts[prev_id]
         if prev.verdict == "READY" and prev.tree == target_tree:
             return path
-        for rid, nxt in receipts.items():
+        for rid in lineages:
             if rid in visited:
                 continue
             if any(_can_follow(prev, receipts[link]) for link in lineages[rid]):
@@ -1450,6 +1463,7 @@ def _covers_at(
                             for rid, r in receipts.items():
                                 if (
                                     r.kind == "integration"
+                                    and not r.withdrawn
                                     and r.verdict == "READY"
                                     and r.base == merged_tree
                                     and r.tree == commit_tree
@@ -1481,7 +1495,13 @@ def _covers_at(
 
         # Helpful diagnostic when a receipt ended on commit_tree from a different base tree.
         for rid, r in receipts.items():
-            if r.verdict == "READY" and r.kind in ("full", "delta") and r.tree == commit_tree and r.base != base_tree:
+            if (
+                not r.withdrawn
+                and r.verdict == "READY"
+                and r.kind in ("full", "delta")
+                and r.tree == commit_tree
+                and r.base != base_tree
+            ):
                 res = _not_covered(
                     f"rule 1: receipt {rid} covers tree {commit_tree[:12]} from base "
                     f"{(r.base or '-')[:12]}, not base {base[:12]} (tree {base_tree[:12]})",
@@ -1599,7 +1619,7 @@ def _nearest_receipt_diff(
     """For refusal diagnostics (§5 step 3): paths differing from the newest READY receipt."""
     if not commit_tree or not receipts:
         return None, []
-    ready = [r for r in receipts.values() if r.verdict == "READY"]
+    ready = [r for r in receipts.values() if r.verdict == "READY" and not r.withdrawn]
     if not ready:
         return None, []
     ready.sort(key=lambda r: (r.ended, r.id), reverse=True)
@@ -1847,7 +1867,7 @@ def _coverage_without_marks(
     sandbox: _Sandbox, common_dir: Path, machine: str, commit: str, base: str
 ) -> _Coverage:
     """`covers` with this clone's marks left out: what a withdrawn commit's coverage rested on."""
-    unmarked = _load_receipts(common_dir, machine=machine, include_withdrawn=True)
+    unmarked = _as_if_unmarked(_load_receipts(common_dir, machine=machine))
     return _evaluate_covers(sandbox, unmarked, commit, base)
 
 
@@ -2390,7 +2410,7 @@ def _collect_receipts_to_mark(
     while True:
         skipped: list[str] | None = first_skipped if not marked else None
         receipts = _load_receipts(
-            common_dir, machine=machine, exclude_ids=excluded, skipped_origins=skipped
+            common_dir, machine=machine, marked_also=excluded, skipped_origins=skipped
         )
         cov = _evaluate_covers(sandbox, receipts, commit, base)
         if not cov.covered:
@@ -2675,12 +2695,8 @@ def withdraw(
                         seen_heads.add(head_oid)
                         green_heads.append(head_oid)
 
-                receipts_unmarked = _load_receipts(
-                    common_dir, machine=resolved_machine, include_withdrawn=True
-                )
-                receipts_current = _load_receipts(
-                    common_dir, machine=resolved_machine, include_withdrawn=False
-                )
+                receipts_current = _load_receipts(common_dir, machine=resolved_machine)
+                receipts_unmarked = _as_if_unmarked(receipts_current)
                 for head_oid in green_heads:
                     if not sandbox.is_commit(head_oid):
                         not_judged.append(head_oid)
