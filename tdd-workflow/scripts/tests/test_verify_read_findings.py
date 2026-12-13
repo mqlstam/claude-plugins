@@ -193,6 +193,101 @@ class RereadTest(unittest.TestCase):
                 self.assertEqual([why for exc, why in w.problems if not exc], [])
 
 
+def _markers(w: World) -> dict[str, dict]:
+    return {p.name[: -len(".withdrawn.json")]: json.loads(p.read_text())
+            for p in (w.dev / ".git" / "verify-reviews").glob("*.withdrawn.json")}
+
+
+class RunAgainTest(unittest.TestCase):
+    def test_withdraw_run_again_marks_what_one_call_marks(self):
+        """A marker names the commit whose withdrawal wrote it, and `withdraw` of a commit
+        computes what to mark with other commits' marks only: run again after its process
+        ended between two mark writes, or run twice, it marks exactly what one uncut call
+        marks; a marker is never written again (landing-v2.md section 8, "Run again after a
+        cut"; INTERFACE section 2, the marker)."""
+        dev = "desktop"
+
+        def course(w: World, two_fulls: bool):
+            a = w.change(w.base, "A", {"f": "v1"})
+            full = w.review(a)
+            if two_fulls:
+                w.review(a)
+            b = w.change(a, "B", {"f": "v2"})
+            w.review(b, after=full)
+            w.publish(b)
+            return b
+
+        def uncut(two_fulls: bool):
+            seen = {}
+
+            def flow(w: World):
+                b = course(w, two_fulls)
+                answer = w.withdraw(b)
+                self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+                seen.update(order=answer["marked"], marks=set(_markers(w)))
+
+            _run_world(flow)
+            return seen
+
+        def cut_after_the_first_mark(two_fulls: bool):
+            one = uncut(two_fulls)
+            self.assertGreater(len(one["order"]), 1, one)
+
+            def flow(w: World):
+                b = course(w, two_fulls)
+                first = one["order"][0]
+                # What the call ended between two of its writes leaves: its first marker.
+                (w.dev / ".git" / "verify-reviews" / f"{first}.withdrawn.json").write_text(json.dumps(
+                    {"id": first, "reason": "review retracted", "at": "2100-01-01T00:00:00Z", "commit": b}))
+                answer = w.withdraw(b)
+                self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+                markers = _markers(w)
+                self.assertEqual(set(markers), one["marks"])
+                self.assertEqual({m["commit"] for m in markers.values()}, {b})
+
+            return flow
+
+        def one_full_review(w: World):
+            cut_after_the_first_mark(False)(w)
+
+        def two_full_reviews(w: World):
+            cut_after_the_first_mark(True)(w)
+
+        def run_twice(w: World):
+            b = course(w, False)
+            w.withdraw(b)
+            first = _markers(w)
+            self.assertEqual({m["commit"] for m in first.values()}, {b})
+            answer = w.withdraw(b)
+            self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+            self.assertEqual(_markers(w), first)
+
+        def another_commits_mark(w: World):
+            # A is read by f1; B by f1 and a delta d continuing it, and by a full review f2 of
+            # its own. The withdrawal of A marks f1; the withdrawal of B then counts that mark,
+            # marks f2 only, and leaves f1's marker naming A.
+            a = w.change(w.base, "A", {"f": "v1"})
+            f1 = w.review(a)
+            b = w.change(a, "B", {"f": "v2"})
+            d = w.review(b, after=f1)
+            f2 = w.review(b)
+            w.publish(a)
+            w.publish(b)
+            self.assertEqual(w.withdraw(a)["marked"], [f1])
+            answer = w.withdraw(b)
+            self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+            self.assertEqual(answer["marked"], [f2])
+            markers = _markers(w)
+            self.assertEqual({rid: m["commit"] for rid, m in markers.items()}, {f1: a, f2: b})
+            self.assertNotIn(d, markers)
+            self.assertFalse(vs.covers(str(w.dev), b, w.base, machine=dev)["covered"])
+
+        for flow in (one_full_review, two_full_reviews, run_twice, another_commits_mark):
+            with self.subTest(flow=flow.__name__):
+                w = _run_world(flow, rule=vs)
+                self.assertEqual([why for exc, why in w.problems if not exc], [])
+
+
 # The requests of the server port (INTERFACE.md section 4), each one a point between which
 # another session's command can run.
 PORT_METHODS = ("default_branch", "compare", "pulls", "branch_heads", "statuses", "post_status",

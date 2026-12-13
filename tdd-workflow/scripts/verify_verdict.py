@@ -1093,11 +1093,17 @@ def _read_json(path: Path) -> dict | None:
         return None
 
 
-def _write_json_atomic(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(path.name + ".partial")
+def _write_marker(path: Path, data: dict) -> None:
+    """Write a withdrawal's marker once: a marker that exists is never written again, so it
+    keeps the first commit whose withdrawal wrote it (landing-v2.md section 8)."""
+    partial = path.with_name(f"{path.name}.{os.getpid()}.partial")
     partial.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(partial, path)
+    try:
+        os.link(partial, path)
+    except FileExistsError:
+        pass
+    finally:
+        partial.unlink()
 
 
 def _receipt_of(rid: str, request: dict, receipt: dict) -> _Receipt | None:
@@ -1146,9 +1152,12 @@ def _load_receipts(
     machine: str,
     marked_also: set[str] | None = None,
     skipped_origins: list[str] | None = None,
+    withdrawing: str | None = None,
 ) -> dict[str, _Receipt]:
     """Load ended receipts made in this clone on this machine (§4 belief 2), every one of
-    them: a receipt marked in this clone, or named in `marked_also`, is `withdrawn`."""
+    them: a receipt marked in this clone, or named in `marked_also`, is `withdrawn`. A
+    marker written by the withdrawal of `withdrawing` is read as absent: that `withdraw`
+    computes what to mark with other commits' marks only (§8, "Run again after a cut")."""
     reviews_dir = common_dir / "verify-reviews"
     if not reviews_dir.is_dir():
         return {}
@@ -1187,7 +1196,11 @@ def _load_receipts(
             continue
         parsed = _receipt_of(rid, request, receipt)
         if parsed is not None:
-            withdrawn = rid in also or (reviews_dir / f"{rid}.withdrawn.json").exists()
+            marker = reviews_dir / f"{rid}.withdrawn.json"
+            withdrawn = rid in also or (
+                marker.exists()
+                and (withdrawing is None or (_read_json(marker) or {}).get("commit") != withdrawing)
+            )
             loaded[rid] = replace(parsed, withdrawn=withdrawn)
     return loaded
 
@@ -2511,7 +2524,11 @@ def _collect_receipts_to_mark(
     while True:
         skipped: list[str] | None = first_skipped if not marked else None
         receipts = _load_receipts(
-            common_dir, machine=machine, marked_also=excluded, skipped_origins=skipped
+            common_dir,
+            machine=machine,
+            marked_also=excluded,
+            skipped_origins=skipped,
+            withdrawing=commit,
         )
         cov = _evaluate_covers(sandbox, receipts, commit, base)
         if not cov.covered:
@@ -2718,11 +2735,13 @@ def withdraw(
                         no_mark_kind = mc.kind
                         no_mark_detail = mc.detail
                     else:
+                        # Every receipt this withdrawal marks, its markers written by an
+                        # earlier run of it included; only a missing marker is written.
                         timestamp = _now_utc()
                         for rid in mc.receipt_ids:
-                            _write_json_atomic(
+                            _write_marker(
                                 reviews_dir / f"{rid}.withdrawn.json",
-                                {"id": rid, "reason": reason, "at": timestamp},
+                                {"id": rid, "reason": reason, "at": timestamp, "commit": commit},
                             )
                             marked_written.append(rid)
 
