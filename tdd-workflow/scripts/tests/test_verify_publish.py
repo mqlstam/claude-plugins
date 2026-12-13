@@ -1132,17 +1132,17 @@ class GitHubHttpPortAndCliTest(unittest.TestCase):
                                 {
                                     "number": 7,
                                     "headRefOid": "a" * 40,
-                                    "commits": {"nodes": [{"commit": {"status": {"context": {"state": "SUCCESS"}}}}]},
+                                    "commits": {"nodes": [{"commit": {"oid": "a" * 40, "status": {"context": {"state": "SUCCESS"}}}}]},
                                 },
                                 {
                                     "number": 8,
                                     "headRefOid": "b" * 40,
-                                    "commits": {"nodes": [{"commit": {"status": {"context": {"state": "FAILURE"}}}}]},
+                                    "commits": {"nodes": [{"commit": {"oid": "b" * 40, "status": {"context": {"state": "FAILURE"}}}}]},
                                 },
                                 {
                                     "number": 9,
                                     "headRefOid": "c" * 40,
-                                    "commits": {"nodes": [{"commit": {"status": None}}]},
+                                    "commits": {"nodes": [{"commit": {"oid": "c" * 40, "status": None}}]},
                                 },
                             ],
                         }
@@ -1154,9 +1154,9 @@ class GitHubHttpPortAndCliTest(unittest.TestCase):
         self.assertEqual(
             srv.open_heads(),
             [
-                {"number": 7, "head": "a" * 40, "verdict": "success"},
-                {"number": 8, "head": "b" * 40, "verdict": "failure"},
-                {"number": 9, "head": "c" * 40, "verdict": None},
+                {"number": 7, "head": "a" * 40, "commit": "a" * 40, "verdict": "success"},
+                {"number": 8, "head": "b" * 40, "commit": "b" * 40, "verdict": "failure"},
+                {"number": 9, "head": "c" * 40, "commit": "c" * 40, "verdict": None},
             ],
         )
 
