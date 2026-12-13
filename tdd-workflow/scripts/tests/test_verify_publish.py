@@ -69,7 +69,7 @@ def _clean_env() -> dict[str, str]:
 
 def _run_world(builder, *, rule=vs, mutation=None, seed=0):
     saved = os.environ.copy()
-    with tempfile.TemporaryDirectory(prefix="named-world-") as root:
+    with tempfile.TemporaryDirectory(prefix="named-world-", dir="/tmp") as root:
         try:
             env = _clean_env()
             env.update(HOME=root, XDG_CONFIG_HOME=str(Path(root) / ".config"))
