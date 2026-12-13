@@ -17,8 +17,9 @@ receipt, and prints `repo=`, `queue=`, `base=` and, for the open PR into the def
 branch whose head is that commit, the merge line. It refuses a commit no review covers and names why:
 a delta review (VERIFY step 4), then `publish` again. Every commit you push for this PR
 is followed by `publish`. `<repo>`, `<base>` and `<SHA>` below are the ones it printed.
-Exit 5: run `publish` once more, then report. Exit 2 naming an HTTP code is GitHub
-refusing the status: report it with that reason.
+Exit 5: run `publish` once more, then report. Exit 2 whose reason says `GitHub refused
+POST` is GitHub refusing the status: report it with that reason. Any other exit 2 is a
+read that failed before anything was written: run `publish` once more, then report.
 
 **Push** always as the commit you checked, never as a branch name:
 `$S/agent-github-token.py run git push origin <SHA>:refs/heads/<branch>`. A push to a PR

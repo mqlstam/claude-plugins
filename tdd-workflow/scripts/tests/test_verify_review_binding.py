@@ -330,15 +330,34 @@ class Binding(unittest.TestCase):
         self.assertTrue(cov["covered"], cov["reason"])
         self.assertIn(delta_id, cov["receipts"])
 
-        # The base-null doubt: with no tracked main a full review has no base `publish`
-        # accepts, so it is refused, naming how to track one.
+        # The base-null doubt: with no tracked main the rule cannot be asked about any review
+        # (it takes the base from that main), so each kind is refused, naming how to track
+        # one and to run the same review again (the delta read's D6).
         git(self.root, "update-ref", "-d", "refs/remotes/origin/HEAD")
         git(self.root, "update-ref", "-d", "refs/remotes/origin/main")
         (self.root / "app.py").write_text("a = 4\n")
         before = state()
-        self.refused("review-start", "--full",
-                     says=("tracks no main", "`git remote set-head origin --auto`", "`review-start --full`"))
+        for kind in (("--full",), ("--delta", "--from", fix_head)):
+            out = self.refused("review-start", *kind, says=(
+                "tracks no main", "`git remote set-head origin --auto`", "then the same `review-start` again"))
+            self.assertNotIn("review-start --full", out)
         self.assertEqual(state(), before)
+
+    def test_review_start_names_the_commit_it_was_given(self):
+        """D2 of the delta read: `review-start --commit <C>` refused names a review of C, not of
+        the checkout's HEAD, and that review starts (INTERFACE "The cure holds")."""
+        reviewed(self.run_)
+        self.commit("feature")
+        main_tip = self.main_moves("s = 'main'\n")
+        git(self.root, "merge", "-q", "--no-edit", "origin/main")
+        merge_head = git(self.root, "rev-parse", "HEAD")
+        (self.root / "app.py").write_text("a = 3\n")
+        fix = self.commit("fix after the merge")
+        git(self.root, "checkout", "-q", "--detach", self.base)
+        self.refused("review-start", "--delta", "--commit", fix,
+                     says=(f"`review-start --delta --from {merge_head} --commit {fix}`",))
+        reviewed(self.run_, "--delta", "--from", merge_head, "--commit", fix)
+        self.assertTrue(vs.covers(str(self.root), fix, main_tip)["covered"])
 
     def test_an_integration_review_needs_a_clean_checkout(self):
         self.conflict_merge()

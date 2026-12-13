@@ -663,9 +663,11 @@ class NamedTestsSection11Test(unittest.TestCase):
             self.assertEqual(w.server.verdict(cm), "success")
 
             # Second withdraw of the SAME commit completes the reach step over all marks on disk.
+            # It computes without its own earlier marks, so it names what the first one marked
+            # and writes nothing again (§8, "Run again after a cut").
             ans2 = vs.withdraw(str(w.dev), a, "defect", w.server, machine="desktop")
             self.assertEqual(ans2["outcome"], "withdrawn")
-            self.assertEqual(ans2["marked"], [])
+            self.assertEqual(ans2["marked"], [ra])
             self.assertIn(cm, ans2["failed"])
             self.assertEqual(w.server.verdict(cm), "failure")
 

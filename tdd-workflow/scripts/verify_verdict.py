@@ -35,7 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1080,6 +1080,9 @@ class _Receipt:
     verdict: str
     reviewer: str
     ended: str
+    # Marked by a `withdraw` in this clone: read only as evidence, so that a re-read whose
+    # link is marked joins no chain (§4, the read chain).
+    withdrawn: bool = False
 
 
 def _read_json(path: Path) -> dict | None:
@@ -1090,11 +1093,17 @@ def _read_json(path: Path) -> dict | None:
         return None
 
 
-def _write_json_atomic(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(path.name + ".partial")
+def _write_marker(path: Path, data: dict) -> None:
+    """Write a withdrawal's marker once: a marker that exists is never written again, so it
+    keeps the first commit whose withdrawal wrote it (landing-v2.md section 8)."""
+    partial = path.with_name(f"{path.name}.{os.getpid()}.partial")
     partial.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(partial, path)
+    try:
+        os.link(partial, path)
+    except FileExistsError:
+        pass
+    finally:
+        partial.unlink()
 
 
 def _receipt_of(rid: str, request: dict, receipt: dict) -> _Receipt | None:
@@ -1141,22 +1150,23 @@ def _load_receipts(
     common_dir: Path,
     *,
     machine: str,
-    exclude_ids: set[str] | None = None,
+    marked_also: set[str] | None = None,
     skipped_origins: list[str] | None = None,
-    include_withdrawn: bool = False,
+    withdrawing: str | None = None,
 ) -> dict[str, _Receipt]:
-    """Load ended receipts made in this clone on this machine (§4 belief 2)."""
+    """Load ended receipts made in this clone on this machine (§4 belief 2), every one of
+    them: a receipt marked in this clone, or named in `marked_also`, is `withdrawn`. A
+    marker written by the withdrawal of `withdrawing` is read as absent: that `withdraw`
+    computes what to mark with other commits' marks only (§8, "Run again after a cut")."""
     reviews_dir = common_dir / "verify-reviews"
     if not reviews_dir.is_dir():
         return {}
-    excluded = exclude_ids or set()
+    also = marked_also or set()
     common_dir_real = os.path.realpath(str(common_dir))
     loaded: dict[str, _Receipt] = {}
     for receipt_path in sorted(reviews_dir.glob("*.receipt.json")):
         rid = receipt_path.name[: -len(".receipt.json")]
-        if not rid or rid in excluded:
-            continue
-        if not include_withdrawn and (reviews_dir / f"{rid}.withdrawn.json").exists():
+        if not rid:
             continue
         receipt = _read_json(receipt_path)
         request = _read_json(reviews_dir / f"{rid}.json")
@@ -1186,8 +1196,18 @@ def _load_receipts(
             continue
         parsed = _receipt_of(rid, request, receipt)
         if parsed is not None:
-            loaded[rid] = parsed
+            marker = reviews_dir / f"{rid}.withdrawn.json"
+            withdrawn = rid in also or (
+                marker.exists()
+                and (withdrawing is None or (_read_json(marker) or {}).get("commit") != withdrawing)
+            )
+            loaded[rid] = replace(parsed, withdrawn=withdrawn)
     return loaded
+
+
+def _as_if_unmarked(receipts: dict[str, _Receipt]) -> dict[str, _Receipt]:
+    """The same receipts read as if none were marked: what a withdrawn commit rested on."""
+    return {rid: replace(r, withdrawn=False) for rid, r in receipts.items()}
 
 
 def _dedup_preserve(items: list[str]) -> list[str]:
@@ -1239,14 +1259,20 @@ def _find_read_chain(
     """Shortest valid read chain of receipt IDs from start_tree to target_tree, or None.
 
     Each node is a receipt; a re-read joins where the link it re-reads joins, and the
-    chain names both (`_reread_lineage`).
+    chain names both (`_reread_lineage`). The lineages are read over every receipt, the
+    withdrawn ones included, and one that holds a withdrawn receipt joins no chain.
     """
     if start_tree == target_tree:
         return []
-    lineages = {rid: _reread_lineage(receipts, r) for rid, r in receipts.items()}
+    lineages: dict[str, list[str]] = {}
+    for rid, r in receipts.items():
+        lineage = _reread_lineage(receipts, r)
+        if not any(receipts[link].withdrawn for link in lineage):
+            lineages[rid] = lineage
     queue: deque[tuple[str, list[str]]] = deque()
     visited: set[str] = set()
-    for rid, r in receipts.items():
+    for rid in lineages:
+        r = receipts[rid]
         if r.kind in ("full", "delta") and r.base == start_tree:
             visited.add(rid)
             queue.append((rid, lineages[rid]))
@@ -1255,7 +1281,7 @@ def _find_read_chain(
         prev = receipts[prev_id]
         if prev.verdict == "READY" and prev.tree == target_tree:
             return path
-        for rid, nxt in receipts.items():
+        for rid in lineages:
             if rid in visited:
                 continue
             if any(_can_follow(prev, receipts[link]) for link in lineages[rid]):
@@ -1450,6 +1476,7 @@ def _covers_at(
                             for rid, r in receipts.items():
                                 if (
                                     r.kind == "integration"
+                                    and not r.withdrawn
                                     and r.verdict == "READY"
                                     and r.base == merged_tree
                                     and r.tree == commit_tree
@@ -1481,7 +1508,13 @@ def _covers_at(
 
         # Helpful diagnostic when a receipt ended on commit_tree from a different base tree.
         for rid, r in receipts.items():
-            if r.verdict == "READY" and r.kind in ("full", "delta") and r.tree == commit_tree and r.base != base_tree:
+            if (
+                not r.withdrawn
+                and r.verdict == "READY"
+                and r.kind in ("full", "delta")
+                and r.tree == commit_tree
+                and r.base != base_tree
+            ):
                 res = _not_covered(
                     f"rule 1: receipt {rid} covers tree {commit_tree[:12]} from base "
                     f"{(r.base or '-')[:12]}, not base {base[:12]} (tree {base_tree[:12]})",
@@ -1508,6 +1541,92 @@ def _evaluate_covers(
     return _covers_at(sandbox, receipts, commit, base, MERGE_DEPTH, {}, set(), {})
 
 
+def _covered_if_ready(
+    sandbox: _Sandbox, receipts: dict[str, _Receipt], request: dict, commit: str, base: str
+) -> _Coverage:
+    """The rule asked about a review not yet read (§4): is `commit` covered at `base` if the
+    review `request` describes, in review-start's shape, ended READY? review-start asks it of
+    its own review, and a refusal of each review it could name."""
+    # Named so, not by an id: no receipt of it exists, and the reason may name it.
+    this_review = _receipt_of("(this review)", request, {"tree": request.get("tree"), "verdict": "READY"})
+    if this_review is None:
+        return _not_covered("this review's request is not one the rule reads")
+    return _evaluate_covers(sandbox, {**receipts, this_review.id: this_review}, commit, base)
+
+
+def _cure_candidates(
+    sandbox: _Sandbox, receipts: dict[str, _Receipt], head: str, base: str, flag: str
+):
+    """The reviews a refusal of `head` at `base` could name, cheapest first (§4, "A refusal
+    names the cure"), each as (review-start's request, its command, why it is that one).
+    A generator: a later candidate is computed only when the rule refused every earlier one."""
+    tree = sandbox.tree_of(head)
+    base_tree = sandbox.tree_of(base)
+    ok, line = sandbox.ancestors_between(base, head)
+    line = line if ok else []
+
+    # A delta continuing the newest NEEDS_FIX on head's line that no review settled: one a
+    # READY review continues as the read chain reads it (a delta, or a re-read) is settled.
+    on_line = {anc_tree for _anc, anc_tree in line}
+    settled: set[str] = set()
+    for r in receipts.values():
+        if r.verdict == "READY" and not r.withdrawn:
+            link = receipts.get(r.predecessor or "")
+            if link is not None and _can_follow(link, r):
+                settled.add(link.id)
+            settled.update(_reread_lineage(receipts, r)[:-1])
+    open_links = [
+        r
+        for r in receipts.values()
+        if r.verdict == "NEEDS_FIX"
+        and r.kind in ("full", "delta")
+        and not r.withdrawn
+        and r.tree in on_line
+        and r.id not in settled
+    ]
+    if open_links:
+        link = max(open_links, key=lambda r: (r.ended, r.id))
+        # review-start makes it a re-read when nothing changed since the link.
+        start = link.base if link.tree == tree else link.tree
+        yield (
+            {"kind": "delta", "tree": tree, "base": start, "predecessor": link.id},
+            f"review-start --delta {link.id}{flag}",
+            f"it continues review {link.id}, which ended NEEDS_FIX",
+        )
+
+    # The integration review of a merge that is not git's own clean merge of its parents.
+    parents = sandbox.parents_of(head)
+    if parents is not None and len(parents) == 2:
+        ok_m, clean, merged = sandbox.merge_two_parents(*parents)
+        if ok_m and merged is not None and not (clean and merged == tree):
+            yield (
+                {"kind": "integration", "tree": tree, "base": merged, "merge": head, "parents": list(parents)},
+                f"review-start --integration{flag}",
+                "git's own merge of its parents differs from it",
+            )
+
+    # A delta from the nearest commit under head that rule 1b could start from.
+    memo: dict[tuple[str, str], _Coverage] = {}
+    in_progress: set[tuple[str, str]] = set()
+    chain_cache: dict[tuple[str, str], list[str] | None] = {}
+    for anc_commit, anc_tree in reversed(line):
+        if anc_commit == head:
+            continue
+        anc_mb = sandbox.unique_merge_base(anc_commit, base)
+        if anc_mb is None or sandbox.tree_of(anc_mb) != base_tree:
+            continue
+        cov = _covers_at(sandbox, receipts, anc_commit, anc_mb, MERGE_DEPTH, memo, in_progress, chain_cache)
+        if cov.covered:
+            yield (
+                {"kind": "delta", "tree": tree, "base": anc_tree},
+                f"review-start --delta --from {anc_commit}{flag}",
+                "the nearest covered commit under it",
+            )
+            break
+
+    yield ({"kind": "full", "tree": tree, "base": base_tree}, f"review-start --full{flag}", None)
+
+
 def _cure(
     sandbox: _Sandbox,
     receipts: dict[str, _Receipt],
@@ -1516,36 +1635,41 @@ def _cure(
     *,
     full_base: str | None,
     tracking_ref: str | None,
+    named_commit: str | None,
 ) -> str:
-    """The review that would be accepted for `head` at `base`, from what the rule finds (§4).
+    """What a refusal of `head` at `base` says to do (§4, "A refusal names the cure"): the
+    first of `_cure_candidates` the rule accepts, or why it accepts none.
 
-    The nearest commit under `head` that rule 1b could start from (its base's tree is
-    `base`'s, and it is covered) names a delta from it; none names a full review, with
-    `git fetch origin` first when the base a full review takes here (`full_base`) is not
-    `base`.
+    The command carries `--commit <named_commit>` when review-start would otherwise read
+    another commit. `git fetch origin` comes first when the merge base review-start asks at
+    here (`full_base`) is not `base`, and with `git remote set-head` when the clone tracks
+    no main.
     """
-    base_tree = sandbox.tree_of(base)
-    memo: dict[tuple[str, str], _Coverage] = {}
-    in_progress: set[tuple[str, str]] = set()
-    chain_cache: dict[tuple[str, str], list[str] | None] = {}
-    ok, ancestors = sandbox.ancestors_between(base, head)
-    for anc_commit, _anc_tree in reversed(ancestors if ok else []):
-        if anc_commit == head:
-            continue
-        anc_mb = sandbox.unique_merge_base(anc_commit, base)
-        if anc_mb is None or sandbox.tree_of(anc_mb) != base_tree:
-            continue
-        cov = _covers_at(sandbox, receipts, anc_commit, anc_mb, MERGE_DEPTH, memo, in_progress, chain_cache)
+    flag = f" --commit {named_commit}" if named_commit else ""
+    steps, why = "", None
+    if full_base != base:
+        steps = "`git fetch origin`, then "
+        if tracking_ref is None:
+            steps = "`git fetch origin`, `git remote set-head origin --auto`, then "
+            why = f"this clone tracks no main (`origin/HEAD` or `origin/main`), the server's base is {base[:12]}"
+        elif full_base is None:
+            why = (
+                f"this clone's {tracking_ref.removeprefix('refs/remotes/')} shares more than one merge "
+                f"base with it, the server's is {base[:12]}"
+            )
+        else:
+            why = (
+                f"this clone's {tracking_ref.removeprefix('refs/remotes/')} gives base {full_base[:12]}, "
+                f"the server's is {base[:12]}"
+            )
+    cov = _not_covered("no review was asked about")
+    for request, command, note in _cure_candidates(sandbox, receipts, head, base, flag):
+        cov = _covered_if_ready(sandbox, receipts, request, head, base)
         if cov.covered:
-            return f"`review-start --delta --from {anc_commit}` (the nearest covered commit under it)"
-    if full_base == base:
-        return "`review-start --full`"
-    tracked = (
-        f"this clone's {tracking_ref.removeprefix('refs/remotes/')} gives base {full_base[:12]}"
-        if tracking_ref and full_base
-        else "this clone tracks no main (`origin/HEAD` or `origin/main`) it shares one merge base with"
-    )
-    return f"`git fetch origin`, then `review-start --full` ({tracked}, the server's is {base[:12]})"
+            notes = "; ".join(n for n in (note, why) if n)
+            return f"the review that would be accepted: {steps}`{command}`" + (f" ({notes})" if notes else "")
+    # The last candidate is the full review: its reason is why no review is named.
+    return f"no review would be accepted here ({cov.reason})"
 
 
 def refusal_before_review(
@@ -1561,9 +1685,9 @@ def refusal_before_review(
     tracking_ref, tip = GitPort.tracking_tip(clone)
     if tip is None:
         return (
-            "this clone tracks no main (`origin/HEAD` or `origin/main`), so a review has no base "
-            "`publish` accepts: `git fetch origin`, `git remote set-head origin --auto`, then "
-            "`review-start --full`"
+            "this clone tracks no main (`origin/HEAD` or `origin/main`), so the rule cannot be asked "
+            "about this review at the base `publish` takes: `git fetch origin`, "
+            "`git remote set-head origin --auto`, then the same `review-start` again"
         )
     tree = request.get("tree")
     commit = head if sandbox.tree_of(head) == tree else sandbox.make_commit(str(tree), [head])
@@ -1579,17 +1703,21 @@ def refusal_before_review(
             "commit with more than one; merge the tracked main in first"
         )
     receipts = _load_receipts(sandbox.common_dir, machine=machine)
-    # Named so, not by its id: no receipt of it exists, and the refusal's reason may name it.
-    this_review = _receipt_of("(this review)", request, {"tree": tree, "verdict": "READY"})
-    if this_review is None:
-        return "this review's request is not one the rule reads"
-    cov = _evaluate_covers(sandbox, {**receipts, this_review.id: this_review}, commit, bases[0])
+    cov = _covered_if_ready(sandbox, receipts, request, commit, bases[0])
     if cov.covered:
         return None
-    cure = _cure(sandbox, receipts, commit, bases[0], full_base=bases[0], tracking_ref=tracking_ref)
+    cure = _cure(
+        sandbox,
+        receipts,
+        commit,
+        bases[0],
+        full_base=bases[0],
+        tracking_ref=tracking_ref,
+        named_commit=request.get("commitSnapshot"),
+    )
     return (
         f"a commit of this tree on {head[:12]} would not be covered if this review ended READY "
-        f"({cov.reason}); the review that would be accepted: {cure}"
+        f"({cov.reason}); {cure}"
     )
 
 
@@ -1599,7 +1727,7 @@ def _nearest_receipt_diff(
     """For refusal diagnostics (§5 step 3): paths differing from the newest READY receipt."""
     if not commit_tree or not receipts:
         return None, []
-    ready = [r for r in receipts.values() if r.verdict == "READY"]
+    ready = [r for r in receipts.values() if r.verdict == "READY" and not r.withdrawn]
     if not ready:
         return None, []
     ready.sort(key=lambda r: (r.ended, r.id), reverse=True)
@@ -1847,7 +1975,7 @@ def _coverage_without_marks(
     sandbox: _Sandbox, common_dir: Path, machine: str, commit: str, base: str
 ) -> _Coverage:
     """`covers` with this clone's marks left out: what a withdrawn commit's coverage rested on."""
-    unmarked = _load_receipts(common_dir, machine=machine, include_withdrawn=True)
+    unmarked = _as_if_unmarked(_load_receipts(common_dir, machine=machine))
     return _evaluate_covers(sandbox, unmarked, commit, base)
 
 
@@ -2070,9 +2198,15 @@ def _publish_core(
             tracking_ref, tip = GitPort.tracking_tip(clone)
             full_base = sandbox.unique_merge_base(head, tip) if tip else None
             cure = _cure(
-                sandbox, receipts, head, base_res.base, full_base=full_base, tracking_ref=tracking_ref
+                sandbox,
+                receipts,
+                head,
+                base_res.base,
+                full_base=full_base,
+                tracking_ref=tracking_ref,
+                named_commit=head if commit else None,
             )
-            msg = f"{msg}; the review that would be accepted: {cure}"
+            msg = f"{msg}; {cure}"
             nearest_id, nearest_paths = _nearest_receipt_diff(sandbox, receipts, sandbox.tree_of(head))
             return _PublishResult(
                 outcome="refused",
@@ -2390,7 +2524,11 @@ def _collect_receipts_to_mark(
     while True:
         skipped: list[str] | None = first_skipped if not marked else None
         receipts = _load_receipts(
-            common_dir, machine=machine, exclude_ids=excluded, skipped_origins=skipped
+            common_dir,
+            machine=machine,
+            marked_also=excluded,
+            skipped_origins=skipped,
+            withdrawing=commit,
         )
         cov = _evaluate_covers(sandbox, receipts, commit, base)
         if not cov.covered:
@@ -2597,11 +2735,13 @@ def withdraw(
                         no_mark_kind = mc.kind
                         no_mark_detail = mc.detail
                     else:
+                        # Every receipt this withdrawal marks, its markers written by an
+                        # earlier run of it included; only a missing marker is written.
                         timestamp = _now_utc()
                         for rid in mc.receipt_ids:
-                            _write_json_atomic(
+                            _write_marker(
                                 reviews_dir / f"{rid}.withdrawn.json",
-                                {"id": rid, "reason": reason, "at": timestamp},
+                                {"id": rid, "reason": reason, "at": timestamp, "commit": commit},
                             )
                             marked_written.append(rid)
 
@@ -2639,22 +2779,19 @@ def withdraw(
                 seen_heads: set[str] = {commit}
                 for entry in open_prs:
                     head_oid, listed = entry.get("head"), entry.get("commit")
-                    if not (_is_full_oid(head_oid) and _is_full_oid(listed)):
+                    if not _is_full_oid(head_oid):
                         return reply(
                             "unread",
                             marked=marked_written,
                             failed=failed,
-                            msg=(
-                                f"open_heads answered pull request #{entry.get('number')} without its "
-                                "head or the commit its verdict was read from"
-                            ),
+                            msg=f"open_heads answered pull request #{entry.get('number')} without its head",
                         )
                     if head_oid in seen_heads:
                         continue
                     verdict = entry.get("verdict")
                     if listed != head_oid:
                         # The verdict was read from another commit of the pull request (S10
-                        # broken): the head's own statuses decide, never "not green".
+                        # broken), or from none: the head's own statuses decide, never "not green".
                         try:
                             newest = _newest_verdict_status(server.statuses(head_oid))
                         except Exception as exc:
@@ -2675,12 +2812,8 @@ def withdraw(
                         seen_heads.add(head_oid)
                         green_heads.append(head_oid)
 
-                receipts_unmarked = _load_receipts(
-                    common_dir, machine=resolved_machine, include_withdrawn=True
-                )
-                receipts_current = _load_receipts(
-                    common_dir, machine=resolved_machine, include_withdrawn=False
-                )
+                receipts_current = _load_receipts(common_dir, machine=resolved_machine)
+                receipts_unmarked = _as_if_unmarked(receipts_current)
                 for head_oid in green_heads:
                     if not sandbox.is_commit(head_oid):
                         not_judged.append(head_oid)
