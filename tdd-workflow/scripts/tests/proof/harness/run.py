@@ -215,12 +215,12 @@ class Report:
             print(summary, flush=True)
 
 
-def exercise(name, build, rule, mutation):
+def exercise(name, build, rule, mutation, reader_shift=0):
     with tempfile.TemporaryDirectory(prefix="review-world-", dir="/tmp") as root:
         # Keep host-level attributes and configuration out of every baseline world.
         os.environ.update(HOME=root, XDG_CONFIG_HOME=str(Path(root) / ".config"))
         seed = name if isinstance(name, int) else 0
-        world = World(Path(root), seed, rule, mutation)
+        world = World(Path(root), seed, rule, mutation, reader_shift=reader_shift)
         build(world)
         return world
 
@@ -232,6 +232,10 @@ def run(args, jobs, rule, digest):
         error = comparison = world = None
         try:
             world = exercise(name, build, rule, args.mutation)
+            if not args.mutation and not args.stand_in:
+                renamed = exercise(name, build, rule, args.mutation, reader_shift=1)
+                if renamed.outcomes != world.outcomes:
+                    world.red("renaming readers changed covers/publish/withdraw outcomes")
             if args.mutation and any(not exceptional for exceptional, _ in world.problems):
                 # Only a green run of the identical history can witness a mutation.
                 baseline = exercise(name, build, rule, None)

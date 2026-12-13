@@ -78,6 +78,12 @@ Terms the sentence rests on (the product's, not the rule's):
     on>, "git_dir": <the real path of that clone's common git directory, symbolic links
     resolved>}`. Whoever ends a review writes it; a copy of the file keeps it as written.
     A receipt of 1.22.1 has no `origin`.
+    `reviewer` names who read the change: `native`, or a form with the reader's family
+    and model (`attested:<family>:<model>:<task>`, `reader:<family>:<model>:<session>`).
+    The rule derives nothing from it except the text it copies into the status
+    description. The harness therefore writes several families, at least three besides
+    `native`, and checks one more property: a world replayed with every reader renamed
+    gets the same outcomes from `covers`, `publish` and `withdraw`.
   - `<id>.withdrawn.json`: written by `withdraw`; `{id, reason, at}`.
   A request's two trees are what **that clone's own git** would have shown the reviewer at
   that moment: the tree of the merge base of the work and the clone's own

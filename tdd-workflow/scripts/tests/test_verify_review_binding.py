@@ -72,10 +72,10 @@ class Binding(unittest.TestCase):
         return git(self.root, "rev-parse", "HEAD")
 
     def test_review_end_records_real_machine_id_and_common_git_dir(self):
-        rid = reviewed(self.run_, reviewer="attested:codex:verify-r1")
+        rid = reviewed(self.run_, reviewer="attested:gemini:gemini-4-neon:verify-r1")
         common = Path(os.path.realpath(git(self.root, "rev-parse", "--path-format=absolute", "--git-common-dir")))
         receipt = json.loads((common / "verify-reviews" / f"{rid}.receipt.json").read_text())
-        self.assertEqual(receipt["reviewer"], "attested:codex:verify-r1")
+        self.assertEqual(receipt["reviewer"], "attested:gemini:gemini-4-neon:verify-r1")
         self.assertEqual(receipt["origin"]["git_dir"], str(common))
         self.assertEqual(receipt["origin"]["machine"], vs.read_machine_id())
         self.assertTrue(receipt["origin"]["machine"])
@@ -87,7 +87,9 @@ class Binding(unittest.TestCase):
 
     def test_review_end_accepts_reader_on_full_and_delta_but_refuses_on_integration(self):
         rid, _ = start(self.run_)
-        self.assertEqual(self.code("review-end", rid, "READY", "--reviewer", "reader:session-42"), 0)
+        self.assertEqual(
+            self.code("review-end", rid, "READY", "--reviewer", "reader:claude:opus-4.6:session-42"), 0
+        )
         head = self.commit("feat: read by merging session")
         cov = vs.covers(str(self.root), head, self.base)
         self.assertTrue(cov["covered"])
@@ -95,7 +97,7 @@ class Binding(unittest.TestCase):
         # Now create a conflict merge and verify `reader:` is refused on integration review (§4.2).
         self.conflict_merge()
         int_id, _ = start(self.run_, "--integration")
-        self.refused("review-end", int_id, "READY", "--reviewer", "reader:session-42",
+        self.refused("review-end", int_id, "READY", "--reviewer", "reader:claude:opus-4.6:session-42",
                      says=("integration review cannot be ended as `reader`",))
         self.assertEqual(self.code("review-end", int_id, "READY", "--reviewer", "native"), 0)
 
@@ -104,7 +106,7 @@ class Binding(unittest.TestCase):
         (self.root / "app.py").write_text("a = 'dirty working tree'\n")
         rid, out = start(self.run_, "--full", "--commit", head)
         self.assertIn(f"tree {git(self.root, 'rev-parse', f'{head}^{{tree}}')}", out)
-        end(self.run_, rid, "READY", "reader:coord-1")
+        end(self.run_, rid, "READY", "reader:acme:future-9:coord-1")
         self.assertTrue(vs.covers(str(self.root), head, self.base)["covered"])
 
     def test_edit_during_review_cannot_change_what_was_read(self):

@@ -41,6 +41,7 @@ import bounded  # noqa: E402
 import verify_verdict  # noqa: E402
 from verify_verdict import (  # noqa: E402
     GitPort,
+    REVIEWER_PATTERN,
     _Sandbox,
     covers,
     publish,
@@ -52,7 +53,7 @@ from verify_verdict import (  # noqa: E402
 
 GITLINK = "160000"
 REVIEW_ID_RE = re.compile(r"^[0-9a-f]{16}$")
-REVIEWER_PATTERN = re.compile(r"^(native|attested:(codex|claude):[\w.:-]+|reader:[\w.:-]+)$")
+# Reviewer identities follow REVIEWER_PATTERN from verify_verdict.py (one pattern in one place, §4).
 
 # Local git calls in review-start / adopt-squash: milliseconds on a local repo; 30 s bounds a stuck disk.
 LOCAL_GIT_TIMEOUT_S = 30
@@ -680,15 +681,14 @@ def review_end(root: Path, review_id: str, verdict: str, reviewer: str) -> int:
         return 1
     if not REVIEWER_PATTERN.fullmatch(reviewer or ""):
         print(
-            "refused: --reviewer names the run that read the change: `native` for a "
-            "correctness-reviewer subagent, `attested:codex:<task>` or `attested:claude:<task>` for "
-            "a delegated reviewer, or `reader:<session>` for a merging session's own read"
+            "refused: --reviewer names the run that read the change and must have the shape "
+            "`native`, `attested:<family>:<model>:<task>`, or `reader:<family>:<model>:<session>`"
         )
         return 1
     if request.get("kind") == "integration" and reviewer.startswith("reader:"):
         print(
             "refused: an integration review cannot be ended as `reader`; the session that resolved "
-            "the conflict is its author, so it needs `native` or `attested:codex|claude:<task>`"
+            "the conflict is its author, so it needs `native` or `attested:<family>:<model>:<task>`"
         )
         return 1
     machine_id = read_machine_id()

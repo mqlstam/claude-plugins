@@ -172,8 +172,8 @@ python3 <verify-state.py path from the request> review-end <review id> READY|NEE
 
 - As this plugin's subagent: `native`. The release gate lets only the
   correctness-reviewer agent end a review that way.
-- As a delegated task (Codex, or Claude through T3): `attested:codex:<request id>` or
-  `attested:claude:<request id>`, with the request id the brief names.
+- As a delegated task: `attested:<family>:<model>:<request id>`, with the real family
+  and real model of the run and the request id the brief names.
 
 One plain command, nothing appended. It writes a receipt once. Without a review id in
 the brief, say so in the report and end nothing.

@@ -95,11 +95,11 @@ carries on, and the summary names each flow NOT RUN with that reason.
 - **The review runs on a model family other than the one that built the change.** A
   model reviewing its own family's output over-credits it (arxiv 2504.03846). Inside
   T3 Code (the `t3-code` MCP tools are available), call `orchestrator_capabilities`
-  and pick an enabled instance of the other family by its `driverKind`: `codex` when
-  Claude built the change, `claudeAgent` when Codex did. For a Codex reviewer, the
-  reasoning option goes INSIDE `target` (the owner's setting; the catalog's default is
-  lower), after checking that `orchestrator_capabilities` still lists that option and
-  value:
+  and pick an enabled instance of another model family: this skill names no set of
+  models or providers of its own and honours the set the project's or the user's
+  instructions name when they name one. When the chosen provider exposes a
+  `reasoningEffort` option with `xhigh`, pass that option INSIDE `target` (after
+  checking `orchestrator_capabilities` lists that option and value):
 
   ```json
   {
@@ -119,7 +119,8 @@ carries on, and the summary names each flow NOT RUN with that reason.
   `VERIFY review <slice> r1`. The task text is the body of
   `${CLAUDE_PLUGIN_ROOT}/agents/correctness-reviewer.md` without its frontmatter,
   followed by the review request, the review context, and its identity for
-  `review-end`: `attested:<codex|claude>:<the clientRequestId>`. Keep the returned
+  `review-end`: `attested:<family>:<model>:<the clientRequestId>` (recording the real
+  family and model of the delegated run). Keep the returned
   `taskId`.
 - **Otherwise**, or when the delegated task fails to start: the `correctness-reviewer`
   agent with `model: "opus"`, the review request and the review context (it ends the

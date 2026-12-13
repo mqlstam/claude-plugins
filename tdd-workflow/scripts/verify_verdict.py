@@ -97,6 +97,10 @@ SANDBOX_GIT_VERBS = frozenset({
 })
 
 _OID_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+# One reviewer pattern in one place (landing-v2.md §4): checked by shape, never against a list of providers.
+REVIEWER_PATTERN = re.compile(
+    r"^(?:native|(?:attested|reader):[A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9][A-Za-z0-9._-]*:[\w.:-]+)$"
+)
 _IOPLATFORM_UUID_RE = re.compile(r'"IOPlatformUUID"\s*=\s*"([^"]+)"')
 _LINK_NEXT_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -1446,11 +1450,12 @@ def _prior_publish_description(statuses: list[dict]) -> str | None:
 
 
 def _reviewer_kind(reviewer: str) -> str:
-    if reviewer.startswith("attested:"):
-        parts = reviewer.split(":")
-        return ":".join(parts[:2]) if len(parts) >= 2 else reviewer
-    if reviewer.startswith("reader:"):
-        return "reader"
+    """Form with family and model, without the task/session id (landing-v2.md §5 step 5)."""
+    if reviewer == "native":
+        return "native"
+    parts = reviewer.split(":", 3)
+    if len(parts) >= 3 and parts[0] in ("attested", "reader"):
+        return f"{parts[0]}:{parts[1]}:{parts[2]}"
     return reviewer or "unknown"
 
 

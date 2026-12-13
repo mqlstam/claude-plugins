@@ -393,6 +393,109 @@ class NamedTestsSection11Test(unittest.TestCase):
             ok_code, ok_line = mq.await_merge("42", head, "o/r", 60, None, poll_s=1, base="main")
             self.assertEqual((ok_code, ok_line), (0, f"merged={merge_sha} pr=42"))
 
+    def test_reader_named_by_shape(self):
+        import re as _re
+
+        # 1. Past mistake (1.22.4's provider list): refuses a Gemini read.
+        pattern_1224 = _re.compile(r"^(native|attested:(codex|claude):[\w.:-]+)$")
+        gemini_reader = "attested:gemini:gemini-4-neon:task-42"
+        unknown_reader = "attested:acme:future-9:task-99"
+        merging_reader = "reader:acme:future-9:sess-7"
+        self.assertIsNone(pattern_1224.fullmatch(gemini_reader))
+        self.assertIsNone(pattern_1224.fullmatch(unknown_reader))
+
+        # 2. 1.23.0: one pattern in one place checks shape, never a provider list.
+        self.assertIs(vs.REVIEWER_PATTERN, vv.REVIEWER_PATTERN)
+        for valid in ("native", gemini_reader, unknown_reader, merging_reader):
+            self.assertIsNotNone(vv.REVIEWER_PATTERN.fullmatch(valid), valid)
+        for invalid in (
+            "",
+            "arbitrary",
+            "attested:codex:missing-model",
+            "reader:missing-family-and-model",
+            "attested::m:t",
+            "attested:f::t",
+            "attested:f:m:",
+            "attested:f:m:has space",
+        ):
+            self.assertIsNone(vv.REVIEWER_PATTERN.fullmatch(invalid), invalid)
+
+        # 3. review-end CLI records unknown family/model as given, refuses bad shapes without naming providers.
+        def run_cli(cwd: Path, *args: str):
+            return subprocess.run(
+                [sys.executable, str(SCRIPTS / "verify-state.py"), *args],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                env=_clean_env(),
+            )
+
+        with tempfile.TemporaryDirectory(prefix="reader-shape-", dir="/tmp") as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            hgit(root, "init", "-q", "-b", "main")
+            (root / "a.txt").write_text("base\n")
+            hgit(root, "add", "a.txt")
+            hgit(root, "commit", "-q", "-m", "base")
+            hgit(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+            hgit(root, "checkout", "-q", "-b", "feat")
+            (root / "a.txt").write_text("changed\n")
+
+            started = run_cli(root, "review-start", "--full")
+            self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+            rid = _re.search(r"review (\w+)", started.stdout).group(1)
+
+            bad = run_cli(root, "review-end", rid, "READY", "--reviewer", "attested:codex:no-model")
+            self.assertEqual(bad.returncode, 1)
+            for provider in ("codex", "claude", "gemini", "openai", "anthropic"):
+                self.assertNotIn(provider, bad.stdout.lower(), bad.stdout)
+
+            ok = run_cli(root, "review-end", rid, "READY", "--reviewer", unknown_reader)
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            common = Path(os.path.realpath(hgit(root, "rev-parse", "--path-format=absolute", "--git-common-dir")))
+            receipt = json.loads((common / "verify-reviews" / f"{rid}.receipt.json").read_text())
+            self.assertEqual(receipt["reviewer"], unknown_reader)
+
+            # Description carries form:family:model without the task id.
+            self.assertEqual(vv._reviewer_kind("native"), "native")
+            self.assertEqual(vv._reviewer_kind(gemini_reader), "attested:gemini:gemini-4-neon")
+            self.assertEqual(vv._reviewer_kind(unknown_reader), "attested:acme:future-9")
+            self.assertEqual(vv._reviewer_kind(merging_reader), "reader:acme:future-9")
+            self.assertNotIn("task-42", vv._reviewer_kind(gemini_reader))
+            self.assertNotIn("sess-7", vv._reviewer_kind(merging_reader))
+
+        # 4. covers, publish, and withdraw answer identically when every reader is renamed.
+        def flow(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            ra = w.review(a)
+            w.publish(a)
+            m = w.on_main({"m": "m1"})
+            cm = w.clean(a, m)
+            w.publish(cm)
+            b = w.change(cm, "B", {"g": "v2"})
+            w.review(b, start=cm)
+            w.publish(b)
+            w.withdraw(b, ra)
+
+        w0 = _run_world(flow, seed=7)
+        # Replay with every reader shifted to another family/model.
+        saved = os.environ.copy()
+        with tempfile.TemporaryDirectory(prefix="named-world-", dir="/tmp") as root_td:
+            try:
+                env = _clean_env()
+                env.update(HOME=root_td, XDG_CONFIG_HOME=str(Path(root_td) / ".config"))
+                os.environ.clear()
+                os.environ.update(env)
+                w1 = World(Path(root_td), 7, vs, None, reader_shift=1)
+                flow(w1)
+            finally:
+                os.environ.clear()
+                os.environ.update(saved)
+        self.assertEqual(w0.problems, [])
+        self.assertEqual(w1.problems, [])
+        self.assertEqual(w0.outcomes, w1.outcomes)
+        self.assertTrue(w0.outcomes)
+
     def test_far_ahead_and_unknown_commit(self):
         def flow(w: World):
             # 259 commits ahead of main (past GitHub's 250-commit single compare page).
@@ -717,13 +820,13 @@ class GitHubHttpPortAndCliTest(unittest.TestCase):
             self.assertIn("queue=unread required=unread", lines2[0])
             self.assertEqual(len(lines2), 1)
 
-            # Description on product path (machine=None) uses hostname and labels `reader`.
+            # Description on product path (machine=None) uses hostname and labels `reader:<family>:<model>`.
             b = w.change(w.base, "B", {"g": "v2"})
             rid = w.review(b)
             # Rewrite receipt to real machine id and reader reviewer.
             rec_path = hreview_dir(w.dev) / f"{rid}.receipt.json"
             rec = json.loads(rec_path.read_text())
-            rec["reviewer"] = "reader:coord-9"
+            rec["reviewer"] = "reader:acme:future-9:coord-9"
             rec["origin"]["machine"] = vv.read_machine_id()
             rec_path.write_text(json.dumps(rec))
             w.send(b)
@@ -731,7 +834,8 @@ class GitHubHttpPortAndCliTest(unittest.TestCase):
             code3, _ = vv.publish_cli(str(w.dev), b, server=w.server, repo="EndoxiaBV/Endoxia", machine=None)
             self.assertEqual(code3, 0)
             desc = w.server.newest(b)["description"]
-            self.assertIn("; reader @ ", desc)
+            self.assertIn("; reader:acme:future-9 @ ", desc)
+            self.assertNotIn("coord-9", desc)
             self.assertIn(f"@ {socket.gethostname()}:", desc)
 
         _run_world(flow)

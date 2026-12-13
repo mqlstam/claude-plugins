@@ -28,15 +28,28 @@ def edit(repo, base, changes):
         f"100644 blob {oid}\t{name}\n" for name, oid in sorted(files.items())))
 
 
+READERS = (
+    "native",
+    "attested:codex:gpt-5.4:t",
+    "attested:claude:opus-4.6:t",
+    "attested:gemini:gemini-4-neon:t",
+    "attested:acme:future-9:t",
+    "reader:claude:opus-4.6:s",
+    "reader:gemini:gemini-4-neon:s",
+)
+
+
 def review_dir(repo):
     return repo / ".git" / "verify-reviews"
 
 
 class World:
-    def __init__(self, root, seed, rule, mutation):
+    def __init__(self, root, seed, rule, mutation, reader_shift=0):
         self.root, self.seed = root, seed
         self.rand = random.Random(seed)
         self.rule, self.mutation = rule, mutation
+        self.reader_shift = reader_shift
+        self.outcomes = []
         self.shapes = set()
         self.reviews = {}
         self.made = {}
@@ -191,7 +204,11 @@ class World:
         self.reviews[rid] = Review(rid, verdict, origin, target, blobs(repo, origin),
                                    blobs(repo, target), after, markers, reread)
         ended = datetime(2001, 2, 3, tzinfo=timezone.utc) + timedelta(seconds=len(self.reviews))
-        receipt = dict(id=rid, tree=target, verdict=verdict, reviewer="native",
+        pool = [r for r in READERS if not (integration and r.startswith("reader:"))]
+        reviewer = pool[(self.seed + len(self.reviews) + self.reader_shift) % len(pool)]
+        if reviewer != "native":
+            reviewer = f"{reviewer}{len(self.reviews)}"
+        receipt = dict(id=rid, tree=target, verdict=verdict, reviewer=reviewer,
                        ended=ended.isoformat())
         self.made[rid] = self.place(repo)
         machine, git_dir = self.made[rid]
@@ -241,6 +258,29 @@ class World:
         with self.caller():
             answer = self.rule.publish(str(repo), head, self.server, mutation=self.mutation,
                                        machine=machine)
+        self.outcomes.append((
+            "publish",
+            repo.name,
+            head,
+            answer["outcome"],
+            answer.get("posted"),
+            answer.get("how"),
+            tuple(answer.get("receipts_used") or ()),
+        ))
+        if not missing:
+            bases = git(self.remote, "merge-base", "--all", self.server.tip, head).split()
+            if len(bases) == 1:
+                with self.caller():
+                    cov = self.rule.covers(str(repo), head, bases[0], mutation=self.mutation,
+                                           machine=machine)
+                self.outcomes.append((
+                    "covers",
+                    repo.name,
+                    head,
+                    cov["covered"],
+                    cov.get("how"),
+                    tuple(cov.get("receipts") or ()),
+                ))
         outcome = answer["outcome"]
         self.events.append(f"{repo.name} {head[:10]} {outcome}")
         problem = final(before, self.server.status_events[start:], actor, head,
@@ -280,6 +320,17 @@ class World:
         with self.caller():
             answer = self.rule.withdraw(str(repo), head, "review retracted", self.server,
                                         mutation=self.mutation, machine=place[0])
+        self.outcomes.append((
+            "withdraw",
+            repo.name,
+            head,
+            answer["outcome"],
+            tuple(answer.get("marked") or ()),
+            tuple(answer.get("failed") or ()),
+            tuple(answer.get("kept") or ()),
+            tuple(answer.get("not_judged") or ()),
+            tuple(answer.get("unconfirmed") or ()),
+        ))
         # A contest on a dependent head cannot excuse losing the named commit.
         newest = self.server.verdict(head)
         interrupted = set()

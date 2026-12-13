@@ -1082,9 +1082,11 @@ def _prior_publish_description(statuses: list[dict]) -> str | None:
 
 
 def _reviewer_kind(reviewer: str) -> str:
-    if reviewer.startswith("attested:"):
-        parts = reviewer.split(":")
-        return ":".join(parts[:2]) if len(parts) >= 2 else reviewer
+    if reviewer == "native":
+        return "native"
+    parts = reviewer.split(":", 3)
+    if len(parts) >= 3 and parts[0] in ("attested", "reader"):
+        return f"{parts[0]}:{parts[1]}:{parts[2]}"
     return reviewer or "unknown"
 
 
