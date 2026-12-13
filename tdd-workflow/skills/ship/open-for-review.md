@@ -58,7 +58,8 @@ push to main, no tag) and adds the owner as the reviewer of a PR it creates.
    Use the PR title the user gave, else a conventional title.
 
 6. **Create the PR, or update the one this branch has.**
-   `gh pr view <BRANCH> -R <REPO> --json number,state,url` tells which. No open PR:
+   `gh pr list -R <REPO> --head <BRANCH> --state open --json number,url,isCrossRepository` tells which:
+   the entry with `isCrossRepository` false (`gh pr view <BRANCH>` would read a branch named `123` as PR #123). No open PR:
    `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/agent-github-token.py run gh pr create -R <REPO> --head <BRANCH> --title "<title>" --body-file .claude/gate-out/pr-body.md`.
    An open one: `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/agent-github-token.py run gh pr edit <PR> -R <REPO> --body-file .claude/gate-out/pr-body.md`.
 Under the owner's standing approval for `ship` (`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release-approval-gate.py

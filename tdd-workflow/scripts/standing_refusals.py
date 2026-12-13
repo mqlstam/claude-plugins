@@ -407,17 +407,19 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
         parsed.append((words, redirects, moved, start, end, sep))
     out: list[Cmd] = []
     here, before = cwd, cwd
-    stack: list[tuple[str | None, str | None]] = []
+    # `set -P` (`set -o physical`): every later `cd` resolves links, as `cd -P` does.
+    physical = False
+    stack: list[tuple[str | None, str | None, bool]] = []
     for k, (words, redirects, moved, start, end, sep) in enumerate(parsed):
         if k and parsed[k - 1][5] == "(":
-            stack.append((here, before))
+            stack.append((here, before, physical))
         # A substitution runs first, in the directory its command runs in.
         for m in _PLACEHOLDER.finditer(text, start, end):
             if int(m.group(1)) == tag:
                 out += commands(substituted[int(m.group(2))], None if here == _UNKNOWN else here, remote, depth + 1)
         if not words:
             if sep == ")" and stack:
-                here, before = stack.pop()
+                here, before, physical = stack.pop()
             continue
         pipe_to: list[list[str]] = []
         j = k
@@ -426,12 +428,29 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
             if parsed[j][0]:
                 pipe_to.append(parsed[j][0])
         prog = os.path.basename(words[0])
+        in_place = sep not in ("|", "|&", "&") and not (k and parsed[k - 1][5] in ("|", "|&"))
+        if prog == "set" and in_place:
+            for i, w in enumerate(words[1:], 1):
+                if w in ("-", "--"):
+                    break  # positional parameters follow
+                if re.fullmatch(r"[-+][a-zA-Z]*P[a-zA-Z]*", w):
+                    physical = w[0] == "-"
+                elif w in ("-o", "+o") and words[i + 1:i + 2] == ["physical"]:
+                    physical = w == "-o"
         if prog in ("cd", "pushd") and not remote:
-            if sep not in ("|", "|&", "&") and not (k and parsed[k - 1][5] in ("|", "|&")):
-                target = next((w for w in words[1:] if w == "-" or not w.startswith("-")), "~")
-                here, before = (before if target == "-" else _resolve(here, target, logical=True) or _UNKNOWN), here
+            if in_place:
+                flags = list(itertools.takewhile(lambda w: w.startswith("-") and w not in ("-", "--"), words[1:]))
+                rest = words[1 + len(flags):]
+                rest = rest[1:] if rest[:1] == ["--"] else rest
+                target = rest[0] if rest else "~"
+                phys = physical
+                for c in "".join(f[1:] for f in flags):
+                    phys = True if c == "P" else False if c == "L" else phys
+                new = before if target == "-" else _resolve(here, target, logical=not phys)
+                # A physical `cd` leaves the shell in the link's target, so later `..` start there.
+                here, before = (_canon(new) if new and phys and target != "-" else new) or _UNKNOWN, here
             if sep == ")" and stack:
-                here, before = stack.pop()
+                here, before, physical = stack.pop()
             continue
         if here == _UNKNOWN:
             run_dir = None
@@ -470,7 +489,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
         for body, is_remote in inner:
             out += commands(body, None if is_remote else run_dir, is_remote, depth + 1)
         if sep == ")" and stack:
-            here, before = stack.pop()
+            here, before, physical = stack.pop()
     return out
 
 

@@ -43,7 +43,7 @@ PR, a staging deploy (`/deploy`) and production (`/promote`, `/release`, `/hotfi
 each need their own approval.
 
 **Woken by T3 on the PR** (the chat watched it in phase 1): read the owner's review,
-`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/agent_app.py review <PR>`.
+`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/agent_app.py review <PR> -R <REPO>`.
 - `APPROVED` → land: invoke this skill (the gate allows it on that review). Read
   any comments the owner added after approving too: when one asks for a change,
   say so and ask before landing; praise ("mooi") needs nothing.
@@ -65,8 +65,10 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
    --delta`, then the reviewer, then `record`), then validation. Check it now, before committing and before
    merging main; those steps do not re-arm VERIFY. A new feature change does.
 
-3. **The PR the owner reviewed.** `gh pr view <current> -R <REPO> --json number,state,headRefOid,headRefName,url`,
-   where `<current>` is `git branch --show-current` (gh takes no PR from the checkout once `-R` is given).
+3. **The PR the owner reviewed.** `gh pr list -R <REPO> --head <current> --state open --json number,state,headRefOid,headRefName,url,isCrossRepository`,
+   where `<current>` is `git branch --show-current`; the PR is the entry with `isCrossRepository` false.
+   (`gh pr view <current>` would read a branch named `123` as PR #123, and gh takes no PR from the
+   checkout once `-R` is given.)
    From here on `<PR>`, `<SHA>` (its head) and `<BRANCH>` are written literally.
    - **No open PR**, or uncommitted reviewed work, or `git rev-parse HEAD` is not
      `<SHA>`: the owner has not seen this. Open for review now
@@ -78,7 +80,7 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
      `/approve ship` in this chat, or his approving review of the new head, lands
      it. A question or a change request is not a go: work it, and report again.
    - **The head is the reviewed work:**
-     `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-covers <PR>` must
+     `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-covers <PR> --repo <REPO>` must
      exit 0. Exit 1 says which: a commit came after the review (VERIFY it, as VERIFY
      step 4 says), or the PR carries an earlier verdict's marker. Either way open
      for review again so the PR carries the verdict of what lands, run
@@ -107,7 +109,7 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
      failing or pending: merge (5), and name those checks from `gh pr checks <PR> -R <REPO>`.
    - `3` `DIRTY` / `BEHIND` → main must come in first: "Integrate main" below,
      then push the integration as open-for-review step 4 does and set `<SHA>` to
-     it, run `review-covers <PR>` again, and wait again. A clean integration keeps
+     it, run `review-covers <PR> --repo <REPO>` again, and wait again. A clean integration keeps
      the verdict. It is a new head, though, so an approval given
      as a GitHub review no longer covers it: tell the owner the PR was brought up
      to date with main and needs their approval again (on GitHub, or `/ship`), and
@@ -188,7 +190,7 @@ were the PR's own fault or such a clash).
   so it always runs the check.
   - `0` (or skipped on a pass) → when `HEAD` is a commit the PR does not have yet,
     push it as open-for-review step 4 does. Set `<SHA>` to `git rev-parse HEAD` and
-    run `review-covers <PR>` again. Go to (a).
+    run `review-covers <PR> --repo <REPO>` again. Go to (a).
   - `1` → read what failed. A failure in this PR's change: fix it on the branch,
     VERIFY the fix as VERIFY step 4 says, open for review again, and land again
     from step 3 (it reads the new `<SHA>`) under the approval in force. The fixed head is a new commit, so it runs
@@ -205,7 +207,7 @@ a. **Settle**, in the background (`run_in_background: true`), acting on its
    `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/wait-mergeable.py <PR> --head <SHA> --queue --repo <REPO>`.
    - `0` `CLEAN` / `HAS_HOOKS` / `BEHIND` → enqueue (b).
    - `3` `DIRTY` → conflicts, which the queue cannot build: "Integrate main" below,
-     push as open-for-review step 4 does, set `<SHA>`, `review-covers <PR>` again,
+     push as open-for-review step 4 does, set `<SHA>`, `review-covers <PR> --repo <REPO>` again,
      wait again; the GitHub-review rule of step 4 holds for that new head.
    - `4` `BLOCKED` at the 180 s bound → the PR's own required check or a review is
      missing (`gh pr checks <PR> -R <REPO>`). A check still running: wait again. Otherwise
@@ -269,7 +271,7 @@ out and turns its auto-merge off; then push, and land again from step 3.
 Used by open for review (only when GitHub reports a conflict) and by landing (directly: when GitHub reports
 `DIRTY` or `BEHIND`; through the merge queue: once before the queue when the head
 lacks current main, and on `DIRTY`). `git fetch origin main`, then
-`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py adopt-squash`, then
+`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py adopt-squash --repo <REPO>`, then
 `git merge --no-edit -m "chore: integrate origin/main before shipping" origin/main`.
 `adopt-squash` records this branch's own squash-merged PRs as merged, but only
 when main's squash commit has exactly the PR head's tree, so it changes no file.

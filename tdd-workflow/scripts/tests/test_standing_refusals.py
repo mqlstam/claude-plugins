@@ -130,6 +130,17 @@ class PrimaryCheckoutTest(Checkouts):
             self.refused("git -C ../.. switch main", cwd=link, word="primary checkout")
             # The shell's own cd is logical: `cd link/..` is the link's own parent.
             self.allowed(f"cd {link}/.. && git switch main", cwd=self.lane)
+            # ...unless it is physical: `cd -P`, or every cd after `set -P`, ends in the target.
+            for command in (f"cd -P {link}/.. && git switch main", f"cd -LP {link}/.. && git switch main",
+                            f"set -P; cd {link}/.. && git switch main",
+                            f"set -o physical; cd {link}/.. && git switch main",
+                            f"cd -P {link} && cd .. && git switch main"):
+                self.refused(command, cwd=self.lane, word="primary checkout")
+            for command in (f"cd -PL {link}/.. && git switch main",
+                            f"(set -P); cd {link}/.. && git switch main",
+                            f"set -P; set +P; cd {link}/.. && git switch main",
+                            f"set -- -P; cd {link}/.. && git switch main"):
+                self.allowed(command, cwd=self.lane)
         finally:
             os.unlink(link)
 

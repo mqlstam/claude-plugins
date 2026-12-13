@@ -479,14 +479,19 @@ class AdoptSquashTest(unittest.TestCase):
     def answer(self, prs):
         self.prs.write_text(prs if isinstance(prs, str) else json.dumps(prs))
 
-    def adopt(self):
+    def adopt(self, repo=("--repo", "o/r")):
         env = {**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}"}
-        return subprocess.run([sys.executable, str(SCRIPT), "adopt-squash"], cwd=self.root,
+        return subprocess.run([sys.executable, str(SCRIPT), "adopt-squash", *repo], cwd=self.root,
                               capture_output=True, text=True, env=env)
 
     def merge_main(self):
         return subprocess.run(["git", "merge", "--no-edit", "-m", "chore: integrate origin/main before shipping",
                                "origin/main"], cwd=self.root, capture_output=True, text=True)
+
+    def test_the_merged_prs_are_read_only_in_the_repository_given(self):
+        for repo in ((), ("--repo", ""), ("--repo", "o")):
+            self.assertEqual(self.adopt(repo).returncode, 2, repo)
+        self.assertFalse(self.log.exists())
 
     def test_without_adoption_the_branch_conflicts_with_itself(self):
         merged = self.merge_main()
@@ -506,7 +511,7 @@ class AdoptSquashTest(unittest.TestCase):
                                  text=True).stdout.strip()
         self.assertEqual(subject, "chore: adopt squash-merged #7")
         self.assertEqual(json.loads(self.log.read_text().splitlines()[0]),
-                         ["pr", "list", "--head", "feature", "--state", "merged", "--limit", "100",
+                         ["pr", "list", "-R", "o/r", "--head", "feature", "--state", "merged", "--limit", "100",
                           "--json", "number,headRefOid,mergeCommit,mergedAt"])
         # The verdict still covers the adopted commit; then main merges without conflict.
         self.assertEqual(run(self.root, "check", "--commit", "HEAD").returncode, 0)

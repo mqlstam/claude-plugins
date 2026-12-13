@@ -104,10 +104,18 @@ class ReviewCoversTest(Repo):
 
     def test_the_reviewed_head_is_covered(self):
         self.answer(self.head, f"## Validation\n{self.marker()}\n")
-        out = self.ok("review-covers", "42")
+        out = self.ok("review-covers", "42", "--repo", "o/r")
         self.assertIn(self.head[:12], out)
         argv = [json.loads(line) for line in self.log.read_text().splitlines()]
-        self.assertEqual(argv[-1][:3], ["pr", "view", "42"])
+        self.assertEqual(argv[-1][:5], ["pr", "view", "42", "-R", "o/r"])
+
+    def test_the_pr_is_read_only_in_the_repository_given(self):
+        # gh reads an absent repository as its default one, which need not be origin's.
+        self.answer(self.head, f"## Validation\n{self.marker()}\n")
+        for args in (("review-covers", "42"), ("review-covers", "42", "--repo", ""),
+                     ("review-covers", "42", "--repo", "o")):
+            self.assertEqual(self.run_script(*args).returncode, 2, args)
+        self.assertFalse(self.log.exists() and self.log.read_text().strip())
 
     def test_a_new_commit_after_the_review_is_named(self):
         # Mutation: comparing only the marker passes an unreviewed head.
@@ -115,7 +123,7 @@ class ReviewCoversTest(Repo):
         (self.root / "app.py").write_text("print('after review')\n")
         head = self.commit("fix: after the review")
         self.answer(head, f"## Validation\n{marker}\n")
-        self.refused("review-covers", "42", says=("changed after the review", "app.py"))
+        self.refused("review-covers", "42", "--repo", "o/r", says=("changed after the review", "app.py"))
 
     def test_a_second_verify_makes_the_marker_stale(self):
         # A fix was reviewed again: the PR still carries the first VERIFY's marker.
@@ -124,7 +132,7 @@ class ReviewCoversTest(Repo):
         self.assertEqual(reviewed_record(self.run_script).returncode, 0)
         head = self.commit("fix: the review finding")
         self.answer(head, f"## Validation\n{marker}\n")
-        self.refused("review-covers", "42", says=("names an earlier VERIFY", "open it for review again"))
+        self.refused("review-covers", "42", "--repo", "o/r", says=("names an earlier VERIFY", "open it for review again"))
 
     def test_a_clean_integration_of_main_keeps_the_marker(self):
         marker = self.marker()
@@ -136,23 +144,23 @@ class ReviewCoversTest(Repo):
         git(self.root, "merge", "-q", "--no-edit", "-m", "chore: integrate origin/main before shipping", "origin/main")
         self.ok("integrate")
         self.answer(git(self.root, "rev-parse", "HEAD"), f"## Validation\n{marker}\n")
-        self.ok("review-covers", "42")
+        self.ok("review-covers", "42", "--repo", "o/r")
 
     def test_a_body_without_the_marker_is_refused(self):
         self.answer(self.head, "## Validation\nnothing\n")
-        self.refused("review-covers", "42", says=("carries no verify-verdict marker",))
+        self.refused("review-covers", "42", "--repo", "o/r", says=("carries no verify-verdict marker",))
 
     def test_a_pr_that_is_not_open_is_refused(self):
         self.answer(self.head, self.marker(), state="MERGED")
-        self.refused("review-covers", "42", says=("MERGED",))
+        self.refused("review-covers", "42", "--repo", "o/r", says=("MERGED",))
 
     def test_a_head_that_is_not_fetched_is_named(self):
         self.answer("0" * 40, self.marker())
-        self.refused("review-covers", "42", says=("not in this clone", "git fetch"))
+        self.refused("review-covers", "42", "--repo", "o/r", says=("not in this clone", "git fetch"))
 
     def test_an_unreadable_pr_is_refused(self):
         self.pr_file.write_text("FAIL")
-        self.refused("review-covers", "42", says=("HTTP 502",))
+        self.refused("review-covers", "42", "--repo", "o/r", says=("HTTP 502",))
 
 
 if __name__ == "__main__":

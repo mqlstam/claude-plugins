@@ -194,7 +194,7 @@ class ReleaseRedesignContractTest(unittest.TestCase):
     def test_a_branch_adopts_its_own_squash_merged_prs_before_merging_main(self):
         # PR #1422: 82 conflicted paths, 80 of them the branch's squash-merged #1397
         # replayed against its own later edits.
-        adopt = "python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py adopt-squash"
+        adopt = "python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py adopt-squash --repo <REPO>"
         for name in ("ship", "merge"):
             text = skill(name)
             self.assertIn(adopt, commands(text), name)

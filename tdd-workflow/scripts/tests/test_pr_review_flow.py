@@ -72,10 +72,10 @@ class LandsExactlyTheReviewedHeadTest(unittest.TestCase):
     def test_land_checks_the_pr_before_merging_that_head(self):
         text = skill("ship")
         land = text[text.index("## Steps (land)"):text.index("## Integrate main")]
-        covers = "python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-covers <PR>"
+        covers = "python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-covers <PR> --repo <REPO>"
         self.assertIn(covers, commands(land))
         self.assertLess(land.index(covers), land.index("gh pr merge <PR> -R <REPO> --squash --match-head-commit <SHA>"))
-        self.assertLess(land.index("gh pr view <current> -R <REPO> --json number,state,headRefOid"), land.index(covers))
+        self.assertLess(land.index("gh pr list -R <REPO> --head <current> --state open --json number,state,headRefOid"), land.index(covers))
         self.assertIn("Never land a head no verdict covers.", words(land))
         self.assertIn("open-for-review.md", land)
         self.assertIn("STOP", land[land.index(covers):land.index("4. **Which landing path")])
@@ -91,7 +91,7 @@ class LandsExactlyTheReviewedHeadTest(unittest.TestCase):
 
     def test_a_wake_reads_the_review_and_lands_or_works_the_changes(self):
         text = skill("ship")
-        self.assertIn("python3 ${CLAUDE_PLUGIN_ROOT}/scripts/agent_app.py review <PR>", commands(text))
+        self.assertIn("python3 ${CLAUDE_PLUGIN_ROOT}/scripts/agent_app.py review <PR> -R <REPO>", commands(text))
         self.assertIn("Do not merge on a wake alone", text)
         self.assertIn("watch_pull_request", read(OPEN))
         self.assertIn("link_pull_request", read(OPEN))

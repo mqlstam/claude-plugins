@@ -44,7 +44,7 @@ PR: the queue proves the merge result before main moves.
    use the PR branch's own checkout, with a clean tree and HEAD equal to `<SHA>`.
    If this session is elsewhere, STOP and name the required checkout; never switch
    a shared branch. Then `git fetch origin main`, then
-   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py adopt-squash` (it records
+   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py adopt-squash --repo <REPO>` (it records
    the branch's own squash-merged PRs as merged when main's squash commit has the
    PR head's exact tree, so the merge does not replay them against later edits;
    exit 1 names what to fix first), then

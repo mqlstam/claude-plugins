@@ -262,6 +262,11 @@ class ReviewApprovesTheShipSkillTest(unittest.TestCase):
             self.assertIsNotNone(skill_decision(Transcript().prose("go"), name, world=approved_world(),
                                                 cwd="/repo"), name)
 
+    def test_the_review_is_read_only_in_the_repository_given(self):
+        # gh's default repository need not be the one the PR is on.
+        for argv in (["review", "12"], ["review", "12", "-R", ""], ["review", "12", "-R", "o"]):
+            self.assertEqual(agent_app.main(argv), 2, argv)
+
     def test_a_branch_without_one_open_pr_is_not_approved(self):
         for prs in ((), ("12", "13")):
             self.assertIsNotNone(skill_decision(Transcript().prose("go"), "claude-tdd-workflow:ship",

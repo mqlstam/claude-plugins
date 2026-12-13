@@ -2,7 +2,7 @@
 
 Use only when this checkout has neither a `precheck` nor a `ship:check` script. Read its own `package.json`;
 never infer the commands from a remote branch. For shipping, integrate as /ship
-step 4 does, `verify-state.py adopt-squash` and then
+step 4 does, `verify-state.py adopt-squash --repo <REPO>` (`<REPO>` as /ship defines it) and then
 `git merge --no-edit -m "chore: integrate origin/main before shipping" origin/main`,
 then validate the merged tree. The explicit subject satisfies conventional commit
 hooks; keep those hooks enabled.
