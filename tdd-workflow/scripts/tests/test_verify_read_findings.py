@@ -446,7 +446,25 @@ class RefusedPostTest(unittest.TestCase):
             self.assertEqual(answer["outcome"], "unconfirmed", answer)
             self.assertIn("HTTP 403", answer["reason"])
 
-        for flow in (refused_success, refused_put_back, refused_withdrawal, refused_put_back_by_withdraw):
+        def refused_on_an_open_head(w: World):
+            # The named commit's failure is written; the one over a green open head resting on
+            # the same review is refused: that head's success stays the newest.
+            a, forge, github = setting(w)
+            w.publish(a)
+            h = w.change(a, "H", {"g": "v2"})
+            w.review(h, start=a)
+            w.open_pull(h)
+            w.publish(h)
+            forge.refuse = lambda state: 403 if w.server.verdict(a) == "failure" else None
+            answer = vs.withdraw(str(w.dev), a, "bad", github, machine="desktop")
+            self.assertEqual(answer["outcome"], "unconfirmed", answer)
+            self.assertEqual(answer["failed"], [a])
+            self.assertIn("HTTP 403", answer["reason"])
+            self.assertIn("its success stays the newest", answer["reason"])
+            self.assertEqual((w.server.verdict(a), w.server.verdict(h)), ("failure", "success"))
+
+        for flow in (refused_success, refused_put_back, refused_withdrawal, refused_put_back_by_withdraw,
+                     refused_on_an_open_head):
             with self.subTest(flow=flow.__name__):
                 _run_world(flow)
 

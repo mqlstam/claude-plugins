@@ -2703,7 +2703,19 @@ def withdraw(
             if _is_error(exc, "NotFound"):
                 not_judged.append(head_oid)
                 continue
-            if _is_error(exc, "Unread") or _is_error(exc, "Refused"):
+            if _is_error(exc, "Refused"):
+                # A failure put over a green head and refused: its success stays the newest
+                # (INTERFACE §4, `Refused`).
+                return reply(
+                    "unconfirmed",
+                    marked=marked_written,
+                    failed=failed,
+                    kept=kept,
+                    not_judged=not_judged,
+                    pointers=pointers,
+                    msg=f"nothing was written on {head_oid[:12]}, its success stays the newest: {exc}",
+                )
+            if _is_error(exc, "Unread"):
                 return reply(
                     "unread",
                     marked=marked_written,
