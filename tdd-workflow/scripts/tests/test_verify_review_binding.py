@@ -238,6 +238,35 @@ class Binding(unittest.TestCase):
         self.assertEqual(self.code("record"), 0)
         self.assertEqual(self.state()["review"]["reviewer"], "attested:codex:verify-r1")
 
+    def test_any_reader_t3_offers_is_recorded_under_its_real_provider_and_model(self):
+        # 2026-12-13: Codex's quota ran out and a Gemini read could only be recorded as
+        # `attested:codex:gemini-...`. The identity's shape is checked, never a list.
+        for reader in ("attested:antigravity:gemini-4-neon:verify-r1", "attested:cursor:grok-4.7:verify-r1",
+                       "attested:zephyr-labs:quill/9-max@2:verify-r1"):  # a provider no one has heard of
+            with self.subTest(reader=reader):
+                (self.root / "app.py").write_text(f"reader = {reader!r}\n")  # contents of its own
+                review_id, _ = start(self.run_)
+                self.assertEqual(self.code("review-end", review_id, "READY", "--reviewer", reader), 0)
+                self.assertEqual(self.code("record"), 0)
+                self.assertEqual(self.state()["review"]["reviewer"], reader)
+
+    def test_the_earlier_identities_stay_valid(self):
+        # The forms written before 1.22.5, tonight's workaround included, are not refused.
+        for reader in ("native", "attested:codex:verify-r1", "attested:claude:verify-r1",
+                       "attested:codex:gemini-4-neon.verify-r1"):
+            with self.subTest(reader=reader):
+                review_id, _ = start(self.run_)
+                self.assertEqual(self.code("review-end", review_id, "READY", "--reviewer", reader), 0)
+
+    def test_an_identity_without_its_parts_is_refused(self):
+        for reader in ("attested:", "attested:codex", "attested::verify-r1", "attested:codex:a b", "nativex",
+                       "attested:codex:gpt-6.3-astra::", "attested:codex:gpt-6.3-astra::verify-r1",
+                       "attested:openrouter:deepseek/r1:free:"):
+            with self.subTest(reader=reader):
+                review_id, _ = start(self.run_)
+                self.refused("review-end", review_id, "READY", "--reviewer", reader,
+                             says=("attested:<provider>:<model>:<clientRequestId>",))
+
     def test_review_state_stays_out_of_the_checkout(self):
         review_id, _ = start(self.run_)
         common = Path(git(self.root, "rev-parse", "--path-format=absolute", "--git-common-dir"))

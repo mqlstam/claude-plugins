@@ -48,7 +48,9 @@ push to main, no tag) and adds the owner as the reviewer of a PR it creates.
      `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-marker` prints
      (`<!-- verify-verdict: <digest> -->`; `/ship` lands only the head that
      marker's verdict covers), then the pre-queue check that ran, on which commit,
-     and its result, what the runtime check drove and read, and each flow it did
+     and its result, who read the review (the reviewer identity `record` printed; when
+     it ran on the builder's own family, that and why, as VERIFY step 2a says), what the
+     runtime check drove and read, and each flow it did
      not run as `- NOT RUN: <flow> (<reason>)`. No screenshot, recording or
      attachment.
    - `## After release`: one `- [ ] staging:|production:|both: <step>` line per
