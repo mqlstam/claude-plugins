@@ -10,8 +10,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from test_verify_publish import _run_world, vs  # noqa: E402
-from world import World  # noqa: E402
+from test_verify_publish import _run_world, vs, vv  # noqa: E402
+from world import World, commit as hcommit  # noqa: E402
+from server import tree as htree  # noqa: E402
 
 
 def _marks(w: World) -> set[str]:
@@ -110,6 +111,115 @@ class RereadTest(unittest.TestCase):
             with self.subTest(flow=flow.__name__):
                 w = _run_world(flow, rule=vs)
                 self.assertEqual([why for exc, why in w.problems if not exc], [])
+
+
+# The requests of the server port (INTERFACE.md section 4), each one a point between which
+# another session's command can run.
+PORT_METHODS = ("default_branch", "compare", "pulls", "branch_heads", "statuses", "post_status",
+                "open_heads", "identity")
+
+
+class _Between:
+    """The server as `publish` sees it: before or after its request number `point // 2`,
+    `act` runs once (another session in the same clone), on the server itself."""
+
+    def __init__(self, server, point, act):
+        self._server, self._point, self._act = server, point, act
+        self.requests = 0
+
+    def _fire(self, at):
+        if at == self._point and self._act is not None:
+            act, self._act = self._act, None
+            act()
+
+    def __getattr__(self, name):
+        target = getattr(self._server, name)
+        if name not in PORT_METHODS:
+            return target
+
+        def request(*args):
+            number = self.requests
+            self.requests += 1
+            self._fire(2 * number)
+            try:
+                return target(*args)
+            finally:
+                self._fire(2 * number + 1)
+
+        return request
+
+
+class PublishSeesWithdrawalTest(unittest.TestCase):
+    def test_publish_sees_a_withdrawal_made_in_this_clone(self):
+        """F2: a `withdraw` of another commit resting on the same review, run in the same clone
+        at each point between two requests of `publish`: when both have ended, the head has no
+        `success` (INTERFACE "Withdrawn" (c), design section 5 steps 3 and 6)."""
+
+        def setting(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            w.open_pull(a)
+            # The same tree committed again on main: it rests on the same review.
+            h2 = hcommit(w.dev, "h2", htree(w.dev, a), w.base)
+            w.open_pull(h2)
+            return a, h2
+
+        counted = {}
+
+        def count(w: World):
+            a, h2 = setting(w)
+            between = _Between(w.server, -1, None)
+            self.assertEqual(vs.publish(str(w.dev), h2, between, machine="desktop")["outcome"], "published")
+            counted["requests"] = between.requests
+
+        _run_world(count)
+        points = range(2 * counted["requests"] + 1)
+        self.assertGreater(len(points), 10)
+        for point in points:
+            answers = {}
+
+            def raced(w: World):
+                a, h2 = setting(w)
+
+                def withdraw_a():
+                    answers["withdraw"] = vs.withdraw(str(w.dev), a, "bad review", w.server,
+                                                      machine="desktop")
+
+                between = _Between(w.server, point, withdraw_a)
+                answers["publish"] = vs.publish(str(w.dev), h2, between, machine="desktop")
+                if "withdraw" not in answers:  # the point after publish's last request
+                    withdraw_a()
+                answers["newest"] = (w.server.verdict(a), w.server.verdict(h2))
+
+            with self.subTest(point=point):
+                _run_world(raced)
+                self.assertEqual(answers["withdraw"]["outcome"], "withdrawn", answers)
+                self.assertEqual(answers["newest"][0], "failure", answers)
+                self.assertNotEqual(answers["newest"][1], "success", answers)
+
+        def marked_after_it_went_green(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            w.open_pull(a)
+            h2 = hcommit(w.dev, "h2", htree(w.dev, a), w.base)
+            # A branch of R with no pull request: `withdraw` reaches open pull requests only.
+            w.send(h2, branch="h2-branch")
+            self.assertEqual(w.publish(h2, pull=False)["outcome"], "published")
+            answer = w.withdraw(a)
+            self.assertEqual(answer["outcome"], "withdrawn")
+            self.assertEqual(w.server.verdict(h2), "success")
+            code, lines = vv.publish_cli(str(w.dev), h2, server=w.server, repo="o/r", machine="desktop")
+            self.assertEqual(code, 4, lines)
+            self.assertEqual(w.server.verdict(h2), "failure")
+            self.assertEqual(w.server.newest(h2)["description"], "withdrawn: review retracted")
+            # Run again: the failure stands, nothing more is posted.
+            posted = len(w.server.history[h2])
+            code, lines = vv.publish_cli(str(w.dev), h2, server=w.server, repo="o/r", machine="desktop")
+            self.assertEqual(code, 4, lines)
+            self.assertEqual(len(w.server.history[h2]), posted)
+
+        w = _run_world(marked_after_it_went_green)
+        self.assertEqual([why for exc, why in w.problems if not exc], [])
 
 
 if __name__ == "__main__":

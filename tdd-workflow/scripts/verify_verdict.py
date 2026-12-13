@@ -1627,9 +1627,46 @@ def _resolve_base_with_server(
     return _BaseResolution(status="ok", base=base)
 
 
+def _withdrawal_description(reason: str) -> str:
+    """The description of a `failure` that withdraws a verdict, as `withdraw` words it (§8)."""
+    return f"withdrawn: {reason}"[:DESCRIPTION_LIMIT]
+
+
+def _overwritten_failure_description(statuses: list[dict]) -> str:
+    """The newest `failure`'s own description, to put that withdrawal back (§5 steps 4 and 6)."""
+    prior_fail = _newest_verdict_failure(statuses)
+    prior_desc = prior_fail.get("description") if prior_fail is not None else ""
+    return (
+        prior_desc[:DESCRIPTION_LIMIT]
+        if isinstance(prior_desc, str) and prior_desc
+        else "withdrawn (restored after publish race)"
+    )
+
+
+def _mark_description(common_dir: Path, receipt_ids) -> str | None:
+    """The withdrawal description for the first of these receipts marked in this clone, or None."""
+    reviews = common_dir / "verify-reviews"
+    for rid in receipt_ids:
+        mark_path = reviews / f"{rid}.withdrawn.json"
+        if mark_path.exists():
+            reason = (_read_json(mark_path) or {}).get("reason")
+            if not isinstance(reason, str) or not reason:
+                reason = f"review {rid} was withdrawn in this clone"
+            return _withdrawal_description(reason)
+    return None
+
+
+def _coverage_without_marks(
+    sandbox: _Sandbox, common_dir: Path, machine: str, commit: str, base: str
+) -> _Coverage:
+    """`covers` with this clone's marks left out: what a withdrawn commit's coverage rested on."""
+    unmarked = _load_receipts(common_dir, machine=machine, include_withdrawn=True)
+    return _evaluate_covers(sandbox, unmarked, commit, base)
+
+
 def _restore_overwritten_withdrawal(
     head: str,
-    statuses: list[dict],
+    description: str,
     server,
     *,
     how: str | None,
@@ -1637,18 +1674,13 @@ def _restore_overwritten_withdrawal(
     branch: str,
     open_head_prs: tuple[dict, ...],
 ) -> _PublishResult:
-    """Restore an overwritten verify/verdict withdrawal (landing-v2.md §5 steps 4 & 6).
+    """Put a withdrawal back over a `success` (landing-v2.md §5 steps 3, 4 and 6).
 
-    Called when `statuses` holds a `failure` under a non-`failure` newest status: posts
-    `failure` with the newest failure's own description and reads back once more.
+    A `failure` that a newer `success` overwrote (step 4, step 6), or a review this commit's
+    coverage needs that was marked in this clone (step 3, step 6): posts `failure` with the
+    withdrawal's own description and reads back once more.
     """
-    prior_fail = _newest_verdict_failure(statuses)
-    prior_desc = prior_fail.get("description") if prior_fail is not None else ""
-    restore_desc = (
-        prior_desc[:DESCRIPTION_LIMIT]
-        if isinstance(prior_desc, str) and prior_desc
-        else "withdrawn (restored after publish race)"
-    )
+    restore_desc = description[:DESCRIPTION_LIMIT]
     try:
         server.post_status(head, "failure", restore_desc)
     except Exception as exc:
@@ -1701,6 +1733,66 @@ def _restore_overwritten_withdrawal(
         open_head_prs=open_head_prs,
         reason="overwritten withdrawal found, but readback after restoring failure did not show failure",
     )
+
+
+def _withdrawn_here(
+    head: str,
+    server,
+    description: str,
+    *,
+    how: str | None,
+    receipts: tuple[str, ...],
+    branch: str,
+) -> _PublishResult:
+    """§5 step 3: H's coverage needs a review withdrawn in this clone. A `success` that is the
+    newest gets a `failure` over it; nothing else is posted."""
+    try:
+        statuses = server.statuses(head)
+    except Exception as exc:
+        if _is_error(exc, "Unread"):
+            return _PublishResult(
+                outcome="unread",
+                how=how,
+                receipts=receipts,
+                head=head,
+                branch=branch,
+                reason=f"a review this commit needs was withdrawn here; statuses failed: {exc}",
+            )
+        raise
+    newest = _newest_verdict_status(statuses)
+    if newest is not None and newest.get("state") == "success":
+        return _restore_overwritten_withdrawal(
+            head,
+            description,
+            server,
+            how=how,
+            receipts=receipts,
+            branch=branch,
+            open_head_prs=(),
+        )
+    return _PublishResult(
+        outcome="withdrawn",
+        posted=False,
+        how=how,
+        receipts=receipts,
+        head=head,
+        branch=branch,
+        reason=f"a review this commit needs was withdrawn in this clone ({description})",
+    )
+
+
+def _withdrawn_since_judged(
+    common_dir: Path, machine: str, head: str, base: str, cov: _Coverage
+) -> str | None:
+    """§5 step 6: the marks read again once a `success` stands. When a review the judgement
+    used is marked now and H is no longer covered with the marks, the withdrawal's
+    description; else None (`withdraw` keeps a head another review still covers)."""
+    description = _mark_description(common_dir, cov.receipts)
+    if description is None:
+        return None
+    with _Sandbox(common_dir) as sandbox:
+        now = _evaluate_covers(sandbox, _load_receipts(common_dir, machine=machine), head, base)
+    return None if now.covered else description
 
 
 def _publish_core(
@@ -1756,6 +1848,20 @@ def _publish_core(
         )
         cov = _evaluate_covers(sandbox, receipts, head, base_res.base)
         if not cov.covered:
+            # Covered with this clone's marks left out: a review it needs was withdrawn here.
+            cov_unmarked = _coverage_without_marks(
+                sandbox, common_dir, resolved_machine, head, base_res.base
+            )
+            if cov_unmarked.covered:
+                return _withdrawn_here(
+                    head,
+                    server,
+                    _mark_description(common_dir, cov_unmarked.receipts)
+                    or _withdrawal_description("a review this commit needs was withdrawn in this clone"),
+                    how=cov_unmarked.how,
+                    receipts=tuple(cov_unmarked.receipts),
+                    branch=branch,
+                )
             msg = cov.reason
             if skipped_origins:
                 msg = f"{msg} (ignored receipts from other places: {', '.join(skipped_origins)})"
@@ -1849,7 +1955,7 @@ def _publish_core(
             )
         return _restore_overwritten_withdrawal(
             head,
-            statuses,
+            _overwritten_failure_description(statuses),
             server,
             how=cov.how,
             receipts=cov_receipts,
@@ -1873,6 +1979,19 @@ def _publish_core(
         raise
 
     if newest is not None and newest.get("state") == "success" and newest.get("creator") == me:
+        withdrawn_desc = _withdrawn_since_judged(
+            common_dir, resolved_machine, head, base_res.base, cov
+        )
+        if withdrawn_desc is not None:
+            return _restore_overwritten_withdrawal(
+                head,
+                withdrawn_desc,
+                server,
+                how=cov.how,
+                receipts=cov_receipts,
+                branch=branch,
+                open_head_prs=open_head_prs,
+            )
         return _PublishResult(
             outcome="published",
             posted=False,
@@ -1951,7 +2070,7 @@ def _publish_core(
     if _has_verdict_failure(after):
         return _restore_overwritten_withdrawal(
             head,
-            after,
+            _overwritten_failure_description(after),
             server,
             how=cov.how,
             receipts=cov_receipts,
@@ -1964,6 +2083,21 @@ def _publish_core(
         and newest_after.get("state") == "success"
         and newest_after.get("creator") == me
     ):
+        # A `withdraw` in this clone between the judgement and the post: of two calls that
+        # overlap, one sees the other (§5 step 6; it writes its marks before it reads the heads).
+        withdrawn_desc = _withdrawn_since_judged(
+            common_dir, resolved_machine, head, base_res.base, cov
+        )
+        if withdrawn_desc is not None:
+            return _restore_overwritten_withdrawal(
+                head,
+                withdrawn_desc,
+                server,
+                how=cov.how,
+                receipts=cov_receipts,
+                branch=branch,
+                open_head_prs=open_head_prs,
+            )
         return _PublishResult(
             outcome="published",
             posted=True,
@@ -2160,7 +2294,7 @@ def withdraw(
         return reply("refused", msg=f"invalid commit id: {commit!r}")
 
     resolved_machine = _resolve_machine(machine)
-    fail_desc = f"withdrawn: {reason}"[:DESCRIPTION_LIMIT]
+    fail_desc = _withdrawal_description(reason)
     reviews_dir = common_dir / "verify-reviews"
 
     # Step 1 (What it posts first): post failure on the named commit before any mark.
