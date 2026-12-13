@@ -3,9 +3,12 @@ from the command text by bash-shape-guard.py (rule 5), in the process that hook
 already runs, so they cost no extra start per Bash call.
 
 ADVISORY, NOT A BOUNDARY, like the rest of that hook: shell is Turing-complete, and
-this reads the shapes agents write, not every way to spell them. A path or value
-computed when the command runs (`cd "$WT"`, `git -C "$X"`) cannot be read and passes,
-except where named below.
+this reads the shapes agents write, not every way to spell them. The directory a git
+or rm verb runs in is read over a closed set of forms (`_read`). Where another form
+decides it (`cd "$WT"`, `eval`, a function), a verb that moves or discards a checkout
+or removes a worktree is refused rather than guessed, and every other command is
+read as before. An `rm` operand computed when the command runs (`rm -rf "$T"`) is a
+value, not a directory, and passes.
 
 Why these exist: each rule was stated in the guarded repository's CLAUDE.md, a
 `.claude/rules/` file or a memory note, and repeated to agents after a violation,
@@ -167,6 +170,7 @@ class Cmd(NamedTuple):
     remote: bool  # inside a text an `ssh` runs on another host
     pipe_to: list[list[str]]  # the words of each later command in its pipeline
     unread: str | None = None  # when `cwd` is None: the form that made it unreadable
+    poisoned: bool = False  # after a form that can change what any later word runs
 
 
 def _unread(form: str) -> str:
@@ -181,7 +185,7 @@ _CONTROL = {"if", "then", "elif", "else", "while", "until", "do", "{", "}", "!",
 # Programs that run the command in their arguments once (option words skipped; the
 # ones taking a value as the next word listed).
 _WRAPPERS = {
-    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+    "env": set(),  # read by `_strip` itself: -C moves the program, -S splits its words
     "command": set(), "builtin": set(), "exec": {"-a"}, "nohup": set(), "nice": {"-n"},
     "sudo": {"-u", "-g", "-h", "-p", "-C", "-U", "-r", "-t", "-D"},
     "timeout": {"-s", "--signal", "-k", "--kill-after"}, "stdbuf": set(), "ionice": {"-c", "-n", "-p"},
@@ -189,7 +193,7 @@ _WRAPPERS = {
     "setsid": set(), "caffeinate": set(), "chronic": set(),
 }
 _SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
-_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?\+?=")
 _PYTHON = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
 # ssh(1) options that take a value as the next word.
 _SSH_WITH_VALUE = set("BbcDEeFIiJLlmOoPpQRSWw")
@@ -270,16 +274,53 @@ def _strip(words: list[str]) -> tuple[list[str], str | None]:
     while i < len(words):
         w = words[i]
         name = os.path.basename(w)
-        if _ASSIGNMENT.match(w) or w in _CONTROL:
+        if w == "time":
             i += 1
+            while i < len(words) and words[i] in ("-p", "--"):
+                i += 1
+        elif _ASSIGNMENT.match(w) or w in _CONTROL:
+            i += 1
+        elif name == "env":
+            i += 1
+            while i < len(words):
+                a = words[i]
+                if _ASSIGNMENT.match(a):
+                    i += 1
+                    continue
+                if a == "--":
+                    i += 1
+                    break
+                if not a.startswith("-") or a == "-":
+                    break
+                key, value, letter = a, None, ""
+                if a.startswith("--"):
+                    key, eq, value = a.partition("=")
+                    letter = {"--chdir": "C", "--split-string": "S", "--unset": "u"}.get(key, "")
+                    value = value if eq else None
+                else:
+                    pos = next((p for p, ch in enumerate(a[1:], 1) if ch in "CSu"), None)
+                    if pos is not None:
+                        letter, value = a[pos], a[pos + 1:] or None
+                if letter and value is None:
+                    value = words[i + 1] if i + 1 < len(words) else ""
+                    i += 1
+                i += 1
+                if letter == "C":
+                    moved = value if moved is None or os.path.isabs(value) else os.path.join(moved, value)
+                elif letter == "S":
+                    try:
+                        split = shlex.split(value)
+                    except ValueError:
+                        split = value.split()
+                    inner, inner_moved = _strip(split + words[i:])
+                    if inner_moved is not None:
+                        moved = inner_moved if moved is None or os.path.isabs(inner_moved) \
+                            else os.path.join(moved, inner_moved)
+                    return inner, moved
         elif name in _WRAPPERS:
             takes = _WRAPPERS[name]
             i += 1
-            while i < len(words) and (words[i].startswith("-") or (name == "env" and _ASSIGNMENT.match(words[i]))):
-                if name == "env" and words[i] in ("-C", "--chdir") and i + 1 < len(words):
-                    moved = words[i + 1]
-                elif name == "env" and words[i].startswith(("--chdir=", "-C")) and len(words[i]) > 2:
-                    moved = words[i].split("=", 1)[1] if words[i].startswith("--") else words[i][2:]
+            while i < len(words) and words[i].startswith("-"):
                 i += 2 if words[i] in takes else 1
             if name == "timeout" and i < len(words):
                 i += 1  # the duration
@@ -293,8 +334,9 @@ def _resolve(base: str | None, path: str, logical: bool = False) -> str | None:
     link/..`, `rm -r link/../x` act on the link target's parent), so `..` is kept for the
     resolver's realpath; only the shell's own `cd`, which is logical (`cd -L`), collapses
     it here."""
-    if not path or re.search(r"[$`*?]", path):
-        return None
+    if not path or re.search(r"[$`*?[{]", path) or (path.startswith("~") and path != "~"
+                                                     and not path.startswith("~/")):
+        return None  # computed when the command runs: a variable, a glob, a brace, `~-`, `~+`, `~user`
     path = os.path.expanduser(path)
     joined = path if os.path.isabs(path) else os.path.join(base, path) if _readable(base) else None
     if joined is None:
@@ -305,11 +347,13 @@ def _resolve(base: str | None, path: str, logical: bool = False) -> str | None:
 _HEREDOC_START = re.compile(r"<<(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
 
 
-def _heredoc_bodies(text: str, i: int, pending: list[tuple[str, bool]]) -> int:
-    """The offset past the bodies of the heredocs `pending`, read from `i` (the
-    start of the line after their `<<WORD`)."""
+def _heredoc_bodies(text: str, i: int, pending: list[tuple[str, bool, bool]], found: list[str]) -> int:
+    """The offset past the bodies of the heredocs `pending` (word, `<<-`, quoted), read
+    from `i` (the start of the line after their `<<WORD`). The substitutions in an
+    unquoted one's body, which the shell runs, are added to `found`."""
     n = len(text)
-    for word, dash in pending:
+    for word, dash, quoted in pending:
+        first = i
         while i < n:
             end = text.find("\n", i)
             end = n if end == -1 else end
@@ -317,8 +361,34 @@ def _heredoc_bodies(text: str, i: int, pending: list[tuple[str, bool]]) -> int:
             i = end + 1
             if (line.lstrip("\t") if dash else line) == word:
                 break
+        else:
+            line = ""  # unterminated: the shell reads the body to the end
+        if not quoted:
+            found += _substitutions(text[first:max(first, i - len(line) - 1)])
     pending.clear()
     return min(i, n)
+
+
+def _substitutions(body: str) -> list[str]:
+    """The command substitutions an unquoted heredoc body runs."""
+    out: list[str] = []
+    i, n = 0, len(body)
+    while i < n:
+        if body[i] == "\\":
+            i += 2
+        elif body.startswith("$(", i):
+            _o, _b, close, _d, _c = _scan(body, i + 2, True)
+            out.append(body[i + 2:close])
+            i = close + 1
+        elif body[i] == "`":
+            j = i + 1
+            while j < n and body[j] != "`":
+                j += 2 if body[j] == "\\" else 1
+            out.append(body[i + 1:j])
+            i = j + 1
+        else:
+            i += 1
+    return out
 
 
 def _placeholder(tag: int, index: int, body: str) -> str:
@@ -333,18 +403,24 @@ _PLACEHOLDER = re.compile(r"\$SUB(\d+)x(\d+):")
 _TAGS = itertools.count()
 
 
-def _scan(text: str, start: int, inner: bool, tag: int = 0) -> tuple[str, list[str], int]:
+def _scan(text: str, start: int, inner: bool, tag: int = 0) -> tuple[str, list[str], int, list[str], bool]:
     """Read `text` from `start` as the shell does, lifting out every command
-    substitution (`$(...)`, backticks; inside double quotes too, never inside single
-    quotes or a heredoc body): returns the text with each replaced by a placeholder, their
-    bodies, and, for `inner`, the offset of the `)` that closes the substitution."""
+    substitution (`$(...)`, `$((...))` read as one too, backticks; inside double quotes
+    too, never inside single quotes): returns the text with each replaced by a
+    placeholder, their bodies, for `inner` the offset of the `)` that closes the
+    substitution, the substitutions in unquoted heredoc bodies, and whether a `case`
+    stood in a substitution (its `a)` closes the substitution here early, as it does not
+    in bash)."""
     out: list[str] = []
     bodies: list[str] = []
-    pending: list[tuple[str, bool]] = []
-    i, n, dq, depth = start, len(text), False, 0
+    deferred: list[str] = []
+    pending: list[tuple[str, bool, bool]] = []
+    i, n, dq, depth, case = start, len(text), False, 0, False
     while i < n:
         c = text[i]
-        if c == "\\":
+        if c == "\\" and text[i + 1:i + 2] == "\n":
+            i += 2  # a line continuation joins the two lines
+        elif c == "\\":
             out.append(text[i:i + 2])
             i += 2
         elif c == "'" and not dq:
@@ -356,8 +432,9 @@ def _scan(text: str, start: int, inner: bool, tag: int = 0) -> tuple[str, list[s
             dq = not dq
             out.append(c)
             i += 1
-        elif text.startswith("$(", i) and not text.startswith("$((", i):
-            _o, _b, close = _scan(text, i + 2, True)
+        elif text.startswith("$(", i):
+            _o, _b, close, _d, inner_case = _scan(text, i + 2, True)
+            case = case or inner_case
             bodies.append(text[i + 2:close])
             out.append(_placeholder(tag, len(bodies) - 1, bodies[-1]))
             i = close + 1
@@ -378,49 +455,74 @@ def _scan(text: str, start: int, inner: bool, tag: int = 0) -> tuple[str, list[s
             i = j
         elif text.startswith("<<", i) and not text.startswith("<<<", i) and _HEREDOC_START.match(text, i):
             m = _HEREDOC_START.match(text, i)
-            pending.append((m.group(3), m.group(1) == "-"))
+            pending.append((m.group(3), m.group(1) == "-", bool(m.group(2))))
             out.append(m.group(0))
             i = m.end()
         elif c == "\n" and pending:
-            j = _heredoc_bodies(text, i + 1, pending)
+            j = _heredoc_bodies(text, i + 1, pending, deferred)
             out.append(text[i:j])
             i = j
         elif inner and c in "()":
             depth += 1 if c == "(" else -1
             if depth < 0:
-                return "".join(out), bodies, i
+                return "".join(out), bodies, i, deferred, case
             out.append(c)
             i += 1
         else:
+            if inner and not dq and re.match(r"case[ \t\n]", text[i:i + 5]) and (i == start or text[i - 1] in " \t\n;&|("):
+                case = True
             out.append(c)
             i += 1
-    return "".join(out), bodies, n
+    return "".join(out), bodies, n, deferred, case
 
 
 # A command's possible shell states are carried as a set, never one guessed: past this
 # many the directory is unreadable. Each `cd` at most triples them (moved logically,
 # moved physically, failed); 64 holds three cds that each cross a link.
 MAX_STATES = 64
+# Texts nested in texts (a substitution in a `bash -c` in an `ssh`) are read this deep.
+# Agents' commands nest two or three.
+MAX_DEPTH = 8
+# The program word of a stand-in command for a text this reader could not split into
+# commands (nested deeper than MAX_DEPTH, or a `case` in a substitution): its other word
+# is the text, and a text naming git or rm there is refused.
+UNPARSED = "\0unparsed"
+# In such a text, the words of a guarded verb anywhere (its commands are not known).
+_GUARDED_VERB = re.compile(r"\bgit\b.*\b(?:checkout|switch|reset|stash|clean|restore|rm|worktree)\b|"
+                           r"\brm\b.*\s-[A-Za-z]*[rR]|\brm\b.*--recursive", re.S)
 
-# Forms whose directory change this reader does not follow. A guarded verb after one of
-# them is refused (see `refusal`); every other command is read as before.
-_LOOPS = {"while", "until", "for", "select", "case"}
-_LOOP_ENDS = {"done", "esac"}
-# Compound commands: whether a body runs, and the status it leaves, is the condition's.
-# A `cd` or `exit` inside one may not have run, so it adds its outcomes to the states
-# instead of replacing them.
-_OPENERS = _LOOPS | {"if", "{"}
-_CLOSERS = _LOOP_ENDS | {"fi", "}"}
-_DIR_STACK = {"popd", "pushd"}
-_SOURCE = {"source", "."}
-_EXITS = {"exit", "return", "logout"}
+# The closed set this reader follows (orchestrator, 2026-12-13): a literal `cd` (and
+# `cd -`), `exit`, `;` `&&` `||` `|` `&`, subshells, command substitutions, the texts
+# handed to a shell, and external programs with their wrappers. Inside a compound
+# command or after `!`, a `cd` leaves the directory unreadable, and `pushd`/`popd`
+# always do. Each form below can move this shell or change what a later word runs:
+# after it, every directory of the rest of the text is unreadable ("poison"), so a
+# guarded verb there is refused, never guessed.
+# Reserved words, read only where bash reads them: at the start of a command, or after
+# a word that a command follows (`then cd`, `! cd`). Each opener is matched with its
+# closer; a `&&`/`||` before an opener gates the whole compound.
+_CLOSER_OF = {"if": "fi", "while": "done", "until": "done", "for": "done", "select": "done", "{": "}"}
+_CLOSERS = set(_CLOSER_OF.values())
+_RESERVED = set(_CLOSER_OF) | _CLOSERS | {"then", "elif", "else", "do", "!", "time", "case", "esac",
+                                         "function", "in"}
+_COMMAND_FOLLOWS = {"!", "time", "if", "then", "elif", "else", "while", "until", "do", "{"}
+_UNFOLLOWED = {
+    "eval": "`eval`", "source": "a file run with `source`", ".": "a file run with `.`", "exec": "`exec`",
+    "command": "`command`", "builtin": "`builtin`", "shopt": "`shopt`", "trap": "`trap`",
+    "enable": "`enable`", "alias": "`alias`", "coproc": "`coproc`",
+}
+# What `cd` and `~` read besides their words.
+_SENSITIVE = {"CDPATH", "HOME", "OLDPWD", "PWD"}
+_ASSIGNERS = {"export", "declare", "typeset", "local", "readonly", "unset", "read", "mapfile", "readarray",
+              "getopts", "printf", "let"}
+_DIR_STACK = {"pushd", "popd"}
 
 
 class State(NamedTuple):
     """One way the shell can be at a point of the command: its directory, the directory
     `cd -` returns to, and whether the last command succeeded (`&&` / `||` read it)."""
-    here: str | None
-    before: str | None
+    here: str
+    before: str
     ok: bool
 
 
@@ -431,18 +533,26 @@ def _bounded(states: set[State]) -> set[State]:
     return {State(lost, lost, ok) for ok in (True, False)}
 
 
-def _cd(state: State, words: list[str], cdpath: bool) -> set[State]:
-    """Where a `cd`/`pushd <dir>` can leave the shell: moved, read logically (bash's
-    default) and physically (`cd -P`, `set -P`), or failed and unmoved. Which of the two
-    readings the shell uses is its own state; both are kept, so none has to be guessed."""
+def _either(states: set[State]) -> set[State]:
+    """The same directories, the last command having succeeded or failed."""
+    return {State(s.here, s.before, ok) for s in states for ok in (True, False)}
+
+
+def _lost(states: set[State], form: str) -> set[State]:
+    """Moved somewhere this reader cannot place, or failed and unmoved."""
+    return {State(_unread(form), s.here, ok) for s in states for ok in (True, False)} | \
+        {State(s.here, s.before, False) for s in states}
+
+
+def _cd(state: State, args: list[str], cdpath: bool) -> set[State]:
+    """Where a literal `cd` can leave the shell: moved, read logically (bash's default)
+    and physically (`cd -P`, `set -P`), or failed and unmoved. Which of the two readings
+    the shell uses is its own state; both are kept, so none has to be guessed."""
     here, before = state.here, state.before
-    prog = os.path.basename(words[0])
-    flags = list(itertools.takewhile(lambda w: w.startswith("-") and w not in ("-", "--"), words[1:]))
-    rest = words[1 + len(flags):]
+    flags = list(itertools.takewhile(lambda w: w.startswith("-") and w not in ("-", "--"), args))
+    rest = args[len(flags):]
     rest = rest[1:] if rest[:1] == ["--"] else rest
     failed = State(here, before, False)
-    if prog == "pushd" and (flags or not rest or re.fullmatch(r"[+-]\d+", rest[0])):
-        return {State(_unread("`pushd` without a directory"), here, True), failed}
     target = rest[0] if rest else "~"
     if target == "-":
         moved = [before, _canon(before) if _readable(before) else before]
@@ -452,20 +562,52 @@ def _cd(state: State, words: list[str], cdpath: bool) -> set[State]:
         logical = _resolve(here, target, logical=True)
         physical = _resolve(here, target)
         if logical is None:
-            moved = [here if here is not None and not _readable(here) else _unread("`cd` to a computed path")]
+            moved = [here if not _readable(here) else _unread("`cd` to a computed path")]
         else:
             moved = [logical, _canon(physical)]
     return {State(m, here, True) for m in moved} | {failed}
 
 
-def _read(text: str, states: set[State], remote: bool, depth: int) -> tuple[list[Cmd], set[State]]:
+def _keywords(masked_seg: str) -> list[str]:
+    """The reserved words a simple command starts with, read from its text with quoted
+    parts blanked, so a quoted `'fi'` is a word, never a keyword."""
+    out: list[str] = []
+    for t in masked_seg.split():
+        if t in _RESERVED and (not out or out[-1] in _COMMAND_FOLLOWS):
+            out.append(t)
+        elif out[-1:] == ["time"] and t in ("-p", "--"):
+            out.append(t)
+        else:
+            break
+    return out
+
+
+def _sets_sensitive(words: list[str]) -> str | None:
+    """The variable among `_SENSITIVE` that one of `words` names (`HOME=x`, `CDPATH+=x`,
+    `read HOME`, `export CDPATH`), or None."""
+    for w in words:
+        name = re.split(r"\+?=|\[", w, maxsplit=1)[0]
+        if name in _SENSITIVE:
+            return name
+    return None
+
+
+def _read(text: str, states: set[State], remote: bool, depth: int,
+          poison: str | None = None) -> tuple[list[Cmd], set[State]]:
     """Every simple command `text` runs, with each directory it can run in, and the
-    states the shell can be in after it."""
-    if depth > 4:
-        return [], states
+    states the shell can be in after it. `poison` names a form already met that this
+    reader does not follow: every directory in `text` is then unreadable."""
+    if depth > MAX_DEPTH:
+        return [Cmd([UNPARSED, text], [], None, remote, [], f"texts nested more than {MAX_DEPTH} deep",
+                    True)], set()
     tag = next(_TAGS)
-    text, substituted, _end = _scan(text, 0, False, tag)
-    masked = mask_inert(text)
+    text, substituted, _end, deferred, case = _scan(text, 0, False, tag)
+    unparsed = []
+    if case:
+        poison = poison or "`case` in a command substitution"
+        unparsed = [Cmd([UNPARSED, text], [], None, remote, [], "`case` in a command substitution", True)]
+    # An escaped character is a word's, never an operator (`echo \)`).
+    masked = re.sub(r"\\.", "  ", mask_inert(text), flags=re.S)
     code = mask_inert(text, keep=lambda _c, r: r.kind in ("single", "double"))
     heredocs = [r for r in inert_regions(text) if r.kind == "heredoc"]
     parsed = []
@@ -473,28 +615,22 @@ def _read(text: str, states: set[State], remote: bool, depth: int) -> tuple[list
         raw, redirects = _words(code[start:end])
         words, moved = _strip(raw)
         parsed.append((raw, words, redirects, moved, start, end, sep))
-    out: list[Cmd] = []
+    out: list[Cmd] = unparsed
+    for body in deferred:
+        lost = _unread("a command substitution in a heredoc")
+        out += _read(body, {State(lost, lost, True)}, remote, depth + 1, poison)[0]
     stack: list[tuple[set[State], set[State]]] = []  # per open subshell: (skipped, entered)
     pipe: tuple[set[State], set[State]] = (set(), set())
-    loops = 0  # open while/until/for/select/case: a cd in them repeats or branches unseen
-    nest = 0  # open compound commands of any kind
-    poison: str | None = None  # a function or sourced file: any later word can move the shell
+    blocks: list[tuple[str, set[State]]] = []  # open compounds: (closer, states its gate kept out)
     cdpath = bool(os.environ.get("CDPATH"))
     skip_close = False
     for k, (raw, words, redirects, moved, start, end, sep) in enumerate(parsed):
         prev = parsed[k - 1][6] if k else None
-        leading = list(itertools.takewhile(lambda w: w in _CONTROL or w in _OPENERS or w in _CLOSERS
-                                           or w == "function", raw))
-        loops += sum(w in _LOOPS for w in leading)
-        nest += sum(w in _OPENERS for w in leading)
-        maybe = nest > 0 or "!" in leading  # this segment's effect may not happen as written
-        if "function" in leading or (len(words) == 1 and sep == "(" and k + 1 < len(parsed)
-                                     and not parsed[k + 1][1] and parsed[k + 1][6] == ")"):
-            poison = "a function this command defines"
-            skip_close = sep == "("
-        if any(w.startswith("CDPATH=") for w in raw) or (words[:1] == ["export"] and
-                                                         any(w.startswith("CDPATH") for w in words[1:])):
-            cdpath = True
+        exited = False
+        keywords = _keywords(masked[start:end])
+        lead = raw[:len(keywords)]
+        lead += list(itertools.takewhile(lambda w: bool(_ASSIGNMENT.match(w)), raw[len(lead):]))
+        shell_prog = raw[len(lead)] if len(raw) > len(lead) else ""
         if prev in ("|", "|&"):
             active, skipped = pipe[1], pipe[0]
         elif prev == "&&":
@@ -505,36 +641,65 @@ def _read(text: str, states: set[State], remote: bool, depth: int) -> tuple[list
             active, skipped = states, set()
         if sep in ("|", "|&") and prev not in ("|", "|&"):
             pipe = (skipped, active)
+        own = sep not in ("|", "|&", "&") and prev not in ("|", "|&") and not remote
+        rejoin: set[State] = set()  # kept out of a compound that closes here, with their own status
+        before = states
+        if not poison and ((prev in ("|", "|&") and any(kw in _CLOSER_OF for kw in keywords))
+                           or (sep in ("|", "|&") and any(kw in _CLOSERS for kw in keywords))):
+            poison = "a compound command in a pipeline"
+        for kw in keywords:
+            if kw in _CLOSER_OF:
+                blocks.append((_CLOSER_OF[kw], skipped))  # a gate before the compound keeps out all of it
+                skipped = set()
+            elif kw in _CLOSERS:
+                if blocks and blocks[-1][0] == kw:
+                    rejoin |= blocks.pop()[1]
+                elif not poison:
+                    poison = f"a `{kw}` this reader could not match"
+        compound = bool(blocks)
+        if not poison:
+            name = _sets_sensitive([w for w in lead if _ASSIGNMENT.match(w)]) or \
+                (_sets_sensitive(raw[len(lead) + 1:]) if shell_prog in _ASSIGNERS else None)
+            if "function" in keywords or (len(raw) - len(lead) == 1 and sep == "(" and k + 1 < len(parsed)
+                                      and not parsed[k + 1][0] and parsed[k + 1][6] == ")"):
+                poison, skip_close = "a function this command defines", sep == "("
+            elif "case" in keywords:
+                poison = "`case`"
+            elif sep == "(" and masked[start:end].endswith(("<", ">")):
+                poison = "a process substitution"
+            elif shell_prog in _UNFOLLOWED:
+                poison = _UNFOLLOWED[shell_prog]
+            elif name:
+                poison = f"setting `{name}`"
         # A substitution runs first, in a subshell, in the directory its command runs in.
         for m in _PLACEHOLDER.finditer(text, start, end):
             if int(m.group(1)) == tag:
-                out += _read(substituted[int(m.group(2))], active, remote, depth + 1)[0]
-        own = sep not in ("|", "|&", "&") and prev not in ("|", "|&") and not remote
-        prog = os.path.basename(words[0]) if words else ""
-        if not words:
-            # An assignment's status is its substitution's (`x=$(cd y) || ...`); a keyword's
-            # is its body's.
-            after = {State(s.here, s.before, ok) for s in active for ok in (True, False)}
-        elif prog in ("cd", "pushd", "popd") and own:
-            if poison or loops > 0 or prog == "popd":
-                form = poison or ("a `cd` inside a loop or `case`" if loops > 0 else "`popd`")
-                after = {State(_unread(form), s.here, ok) for s in active for ok in (True, False)}
+                out += _read(substituted[int(m.group(2))], active, remote, depth + 1, poison)[0]
+        if not raw:
+            after = active  # the space around a subshell's parentheses: no command of its own
+        elif shell_prog == "cd" and (own or compound):
+            # A compound command's body runs on across `;`, in a pipeline stage too.
+            if compound or "!" in keywords:
+                after = _lost(active, "a `cd` inside a compound command" if compound else "`! cd`") | _either(active)
             else:
-                after = set().union(*(_cd(s, words, cdpath) for s in active)) if active else set()
-            if maybe:
-                after = {State(s.here, s.before, ok) for s in after | active for ok in (True, False)}
-        elif prog in _EXITS and own:
-            after = {State(s.here, s.before, ok) for s in active for ok in (True, False)} if maybe else set()
+                after = set().union(*(_cd(s, raw[len(lead) + 1:], cdpath) for s in active))
+        elif shell_prog in _DIR_STACK and (own or compound):
+            after = _lost(active, f"`{shell_prog}`")
+        elif shell_prog == "exit" and own and not compound and "!" not in keywords and not poison:
+            after = set()
+            exited = True
+        elif not words:
+            after = _either(active)  # assignments and keywords: the status is a substitution's or a body's
         else:
-            dirs = {s.here for s in active}
-            for here in dirs:
+            prog = os.path.basename(words[0])
+            for here in {s.here for s in active}:
                 if poison:
                     run_dir = _unread(poison)
-                elif not _readable(here) or moved is None:
-                    run_dir = here if here is not None else _unread("the session's directory")
+                elif moved is not None:
+                    run_dir = _resolve(here, moved) or (here if not _readable(here)
+                                                        else _unread("`env -C` to a computed path"))
                 else:
-                    run_dir = _resolve(here, moved) if moved else here
-                    run_dir = run_dir or _unread("`env -C` to a computed path")
+                    run_dir = here
                 readable = _readable(run_dir)
                 pipe_to: list[list[str]] = []
                 j = k
@@ -543,26 +708,20 @@ def _read(text: str, states: set[State], remote: bool, depth: int) -> tuple[list
                     if parsed[j][1]:
                         pipe_to.append(parsed[j][1])
                 out.append(Cmd(words, redirects, run_dir if readable else None, remote, pipe_to,
-                               None if readable else run_dir[1:]))
-                for body, child_remote in _handed_on(words, text, heredocs, start, end, prog, remote):
-                    if prog == "eval":
-                        continue
-                    child_dir = None if child_remote else run_dir
-                    fresh = {State(child_dir, _unread("`cd -` in a new shell"), True)}
-                    out += _read(body, fresh, child_remote, depth + 1)[0]
-            if prog == "eval" and own:
-                # eval runs its text in this shell: its cds move the caller.
-                cmds, after = _read(" ".join(words[1:]), active, remote, depth + 1)
-                out += cmds
-            else:
-                after = {State(s.here, s.before, ok) for s in active for ok in (True, False)}
-            if prog in _SOURCE and own:
-                poison = "a file run with `source`"
+                               None if readable else run_dir[1:], bool(poison)))
+                for body, child_remote in _handed_on(words, text, code, heredocs, start, end, prog, remote):
+                    fresh = {State(_unread("the session's directory on another host") if child_remote else run_dir,
+                                   _unread("`cd -` in a new shell"), True)}
+                    out += _read(body, fresh, child_remote, depth + 1, poison)[0]
+            after = _either(active)
+        after |= rejoin
         if poison:
             after = {State(_unread(poison), _unread(poison), s.ok) for s in after}
-        loops -= sum(w in _LOOP_ENDS for w in leading)
-        nest -= sum(w in _CLOSERS for w in leading)
         states = _bounded(skipped | after)
+        if before and not states and not exited:
+            # Only a followed `exit` ends the shell; any other loss is this reader's.
+            lost = _unread("a form this reader lost track of")
+            states = {State(lost, lost, ok) for ok in (True, False)}
         if sep == "(" and not skip_close:
             stack.append((skipped, active))
             states = active
@@ -571,19 +730,50 @@ def _read(text: str, states: set[State], remote: bool, depth: int) -> tuple[list
                 skip_close = False
             elif stack:
                 outside, entered = stack.pop()
-                states = _bounded(outside | {State(s.here, s.before, ok) for s in entered for ok in (True, False)})
+                states = _bounded(outside | _either(entered))
     return out, states
 
 
-def _handed_on(words, text, heredocs, start, end, prog, remote) -> list[tuple[str, bool]]:
+def _herestring(seg: str) -> str | None:
+    """The text a `<<<` here-string in `seg` gives, or None."""
+    lexer = shlex.shlex(seg, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    for i, tok in enumerate(tokens[:-1]):
+        if tok == "<<<":
+            return tokens[i + 1]
+    return None
+
+
+def _handed_on(words, text, code, heredocs, start, end, prog, remote) -> list[tuple[str, bool]]:
     """Texts this command hands to a shell: (text, runs on another host)."""
     inner: list[tuple[str, bool]] = []
     if prog in _SHELLS:
-        for i, w in enumerate(words[1:], 1):
-            if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w) and i + 1 < len(words):
-                inner.append((words[i + 1], remote))
-                break
+        flag = next((i for i, w in enumerate(words[1:], 1) if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w)), None)
+        if flag is not None:
+            # bash reads options after `-c` too; the command is the first other word.
+            j = flag + 1
+            while j < len(words):
+                w = words[j]
+                if w == "--":
+                    j += 1
+                    break
+                if w in ("-o", "+o", "-O", "+O"):
+                    j += 2
+                elif w.startswith(("-", "+")) and len(w) > 1:
+                    j += 1
+                else:
+                    break
+            if j < len(words):
+                inner.append((words[j], remote))
         else:
+            herestring = _herestring(code[start:end])
+            if herestring is not None:
+                inner.append((herestring, remote))
             script = next((w for w in words[1:] if not w.startswith(("-", "+"))), None)
             if script is None:
                 inner += [(text[r.start:r.end], remote) for r in heredocs if start <= r.anchor < end]
@@ -628,18 +818,19 @@ def _git(cmd: Cmd) -> tuple[str | None, list[str], list[str], str | None]:
     while i < len(args) and args[i].startswith("-"):
         a = args[i]
         if a == "-C" and i + 1 < len(args):
-            here = _resolve(here, args[i + 1]) if args[i + 1] else here
+            # After a form that can redefine `git`, its -C decides nothing.
+            here = None if cmd.poisoned else _resolve(here, args[i + 1]) if args[i + 1] else here
             i += 2
         elif a == "-c" and i + 1 < len(args):
             cfg.append(args[i + 1])
             i += 2
         elif a in ("--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"):
             if a == "--work-tree" and i + 1 < len(args):
-                here = _resolve(here, args[i + 1])
+                here = None if cmd.poisoned else _resolve(here, args[i + 1])
             i += 2
         else:
             if a.startswith("--work-tree="):
-                here = _resolve(here, a.split("=", 1)[1])
+                here = None if cmd.poisoned else _resolve(here, a.split("=", 1)[1])
             i += 1
     if i >= len(args):
         return None, [], cfg, here
@@ -736,7 +927,8 @@ def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | No
 # another form decides is refused rather than guessed (orchestrator, 2026-12-13).
 _UNREADABLE = ("{what} would run in a directory this guard cannot read ({form}), and it moves or discards a "
                "checkout or removes a worktree, so it may act on the primary checkout every lane shares. Put "
-               "the directory in the command itself: {instead}, after `cd` only to literal paths")
+               "the directory in the command itself ({instead}) and run it as a command of its own, or after "
+               "`cd` only to literal paths")
 
 
 # Why only these two (owner, 2026-12-12): git already refuses what would overwrite
@@ -809,6 +1001,10 @@ def worktree_rm_rule(cmd: Cmd, resolver: Resolver) -> str | None:
             continue
         if a.startswith("-") and not operands:
             continue
+        if cmd.poisoned and not re.search(r"[$`]", a):
+            # After a form that can redefine `rm`, no literal operand is read.
+            return _UNREADABLE.format(what=f"`rm {' '.join(args)}`", form=cmd.unread,
+                                      instead="`rm -r <absolute path>`")
         path = _resolve(cmd.cwd, a.rstrip("/") or a)
         if not path:
             # A relative operand in a directory the reader cannot place is refused; an
@@ -1006,6 +1202,12 @@ def refusal(command: str, cwd: str | None, resolver: Resolver | None = None) -> 
     session = resolver.checkout(cwd)
     session_guarded = bool(session and session.guarded)
     for cmd in commands(command, cwd):
+        if cmd.words[0] == UNPARSED:
+            if _GUARDED_VERB.search(cmd.words[1]):
+                return (f"This guard cannot split this command into its commands ({cmd.unread}), so it cannot "
+                        f"tell where its git or rm runs. Run that git or rm as a command of its own, with the "
+                        f"directory in it: `git -C <absolute path> …` or `rm -r <absolute path>`")
+            continue
         why = git_rule(cmd, resolver, session) or worktree_rm_rule(cmd, resolver)
         if why:
             return why
