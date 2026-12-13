@@ -15,4 +15,4 @@ Two things to add to the review context:
   one that moves a request path, a persisted format or a rendered surface is
   observable, and each user flow it moves is run on the stack.
 
-At READY it opens the PR for review the same way (`skills/ship/open-for-review.md`).
+At READY it opens the PR for review and publishes `verify/verdict` the same way (`skills/ship/SKILL.md`, "Open for review").

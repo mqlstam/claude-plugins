@@ -3227,11 +3227,12 @@ def review_end_problem(cmd: str, payload: dict) -> str | None:
             return (f"Refused: a {REVIEWER_AGENT} subagent ends its review as `--reviewer native`. "
                     f"Nothing was used.")
         return None
-    if not reviewer.startswith("attested:"):
-        return ("Refused: the main conversation does not end a VERIFY review. The reviewer ends it: a "
-                f"{REVIEWER_AGENT} subagent as `native`, a delegated reviewer as "
-                "`attested:codex|claude:<clientRequestId>`. The author starts the review "
-                "(`review-start`) and runs `record` after it ended. Nothing was used.")
+    if not (reviewer.startswith("attested:") or reviewer.startswith("reader:")):
+        return ("Refused: the main conversation does not end a VERIFY review as `native`. The reviewer "
+                f"ends it: a {REVIEWER_AGENT} subagent as `native`, a delegated reviewer as "
+                "`attested:codex|claude:<clientRequestId>`, or a merging session reading a PR as "
+                "`reader:<session>`. The author starts the review (`review-start`) and runs `publish` "
+                "after it ended. Nothing was used.")
     return None
 
 

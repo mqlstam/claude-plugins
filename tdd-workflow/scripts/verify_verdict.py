@@ -1,0 +1,2427 @@
+"""Coverage, publication, and withdrawal for the verify/verdict commit status.
+
+Implements landing-v2.md §§4, 5, 8, and 11.
+
+Ports boundary (§11):
+- Only the port classes/helpers (`GitPort`, `_Sandbox`, `TokenPort`, `GitHubServer`,
+  `read_machine_id`) invoke external processes (`bounded.run`), network (`urllib`),
+  or clock (`time.time` for JWT iat/exp).
+- Every sandbox git call runs in an isolated empty bare repository with objects borrowed
+  from the clone via `GIT_ALTERNATE_OBJECT_DIRECTORIES`, clean environment, and verbs
+  restricted to `SANDBOX_GIT_VERBS`.
+- Exactly three locating calls run against the clone (`rev-parse --git-common-dir`,
+  `rev-parse --verify HEAD^{commit}`, `config --get remote.origin.url`), plus
+  `remote get-url --push origin` for a 404 refusal message.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import socket
+import stat
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bounded  # noqa: E402
+
+CONTEXT = "verify/verdict"
+
+# GitHub commit status description limit (docs.github.com, landing-v2.md §5 step 5).
+DESCRIPTION_LIMIT = 140
+
+# Recursion cap across merge parents (landing-v2.md §4: far above real branch merge counts,
+# well below Python's recursion limit).
+MERGE_DEPTH = 64
+
+# Maximum failure posts per commit in withdraw including readback retries (landing-v2.md §8:
+# an honest publisher restores failure itself, so 3 bounds a contesting poster, S7).
+WITHDRAW_POST_LIMIT = 3
+
+# Maximum list pages followed via Link: next or GraphQL cursor (landing-v2.md §5: past 1,000
+# items on one commit is not a state this command guesses through; exits 2).
+MAX_PAGES = 10
+
+# GitHub REST and GraphQL maximum items per page.
+PER_PAGE = 100
+
+# Single HTTPS request bound: same 30 s as agent-github-token.py and merge-queue.py against
+# 0.4-0.9 s measured GitHub API calls.
+HTTP_TIMEOUT_S = 30
+
+# Local git plumbing read bound: object-store reads take milliseconds; 30 s bounds a stuck disk.
+GIT_TIMEOUT_S = 30
+
+# RS256 signature bound: openssl finishes in milliseconds; same bound as agent-github-token.py.
+OPENSSL_TIMEOUT_S = 30
+
+# `gh auth token` bound: reads local config/keychain; 30 s ends a hung keychain prompt.
+GH_TOKEN_TIMEOUT_S = 30
+
+# macOS `ioreg` bound: reading IOPlatformUUID takes milliseconds; 10 s bounds a stuck call.
+IOREG_TIMEOUT_S = 10
+
+# GitHub REST API origin (constant host: GH_HOST cannot redirect API calls, landing-v2.md §7).
+API_BASE = "https://api.github.com"
+API_VERSION = "2022-11-28"
+USER_AGENT = "claude-tdd-workflow/1.23.0"
+
+# GitHub App JWT bounds: backdate 60 s for clock drift, expire at 9 min (GitHub max is 10 min).
+JWT_BACKDATE_S = 60
+JWT_LIFETIME_S = 540
+
+# Verdict App config path (landing-v2.md §3.1: never reads github-app.json).
+DEFAULT_VERDICT_APP_CONFIG = "~/.config/claude-tdd-workflow/verdict-app.json"
+
+# Fixed allowlist of git verbs permitted inside the isolated bare sandbox (landing-v2.md §11).
+SANDBOX_GIT_VERBS = frozenset({
+    "init",
+    "version",
+    "rev-parse",
+    "rev-list",
+    "merge-base",
+    "merge-tree",
+    "ls-tree",
+    "diff-tree",
+    "cat-file",
+})
+
+_OID_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+_IOPLATFORM_UUID_RE = re.compile(r'"IOPlatformUUID"\s*=\s*"([^"]+)"')
+_LINK_NEXT_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+_OPEN_HEADS_QUERY = (
+    "query($owner:String!,$name:String!,$after:String){"
+    "repository(owner:$owner,name:$name){"
+    "pullRequests(states:OPEN,first:100,after:$after){"
+    "pageInfo{hasNextPage endCursor}"
+    "nodes{number headRefOid commits(last:1){nodes{commit{status{"
+    'context(name:"verify/verdict"){state}}}}}}}}}'
+)
+
+
+class NotFound(Exception):
+    """GitHub answered that the repository does not hold this commit (404 / 422)."""
+
+
+class Unread(Exception):
+    """A GitHub request failed, timed out, returned invalid data, or exceeded MAX_PAGES."""
+
+
+class ConfigError(Exception):
+    """verdict-app.json exists but cannot be used: refused out loud, never ignored."""
+
+
+def _is_error(exc: BaseException, name: str) -> bool:
+    return type(exc).__name__ == name
+
+
+def _is_full_oid(value: object) -> bool:
+    return isinstance(value, str) and bool(_OID_RE.fullmatch(value))
+
+
+def _now_utc() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def parse_github_repo(url: str | None) -> str | None:
+    """Parse `owner/name` from a GitHub remote URL, or None if not a github.com URL."""
+    if not url or not isinstance(url, str):
+        return None
+    raw = url.strip()
+    match = re.match(r"^(?:ssh://)?git@github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", raw)
+    if not match:
+        match = re.match(r"^https?://(?:[^/@]+@)?github\.com/([^/]+/[^/]+?)(?:\.git)?/?$", raw)
+    if not match:
+        return None
+    slug = match.group(1)
+    return slug if _REPO_SLUG_RE.fullmatch(slug) else None
+
+
+# --- machine identifier port ------------------------------------------------------
+
+
+def read_machine_id() -> str | None:
+    """Read the machine's identifier from the machine itself (§4), never from the environment."""
+    if sys.platform == "darwin":
+        res = bounded.run(
+            ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+            IOREG_TIMEOUT_S,
+            env={"PATH": "/usr/sbin:/usr/bin:/bin"},
+        )
+        if res.returncode != 0:
+            return None
+        match = _IOPLATFORM_UUID_RE.search(res.stdout)
+        if match:
+            val = match.group(1).strip()
+            return val or None
+        return None
+
+    try:
+        raw = Path("/etc/machine-id").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return raw or None
+
+
+def _resolve_machine(machine: str | None) -> str | None:
+    if machine is not None:
+        return machine if isinstance(machine, str) and machine else None
+    return read_machine_id()
+
+
+# --- git port (locating calls + isolated bare sandbox) ----------------------------
+
+
+def _clean_git_env() -> dict[str, str]:
+    """Minimal environment so user HOME, global/system config, and GIT_* vars cannot reach git."""
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": "/nonexistent",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_ATTR_NOSYSTEM": "1",
+    }
+
+
+class GitPort:
+    """The clone's three locating calls (§4, §11), plus push URL on 404 refusal."""
+
+    @staticmethod
+    def common_git_dir(clone: str) -> Path | None:
+        res = bounded.run(
+            ["git", "-c", "safe.directory=*", "rev-parse", "--git-common-dir"],
+            GIT_TIMEOUT_S,
+            cwd=clone,
+            env=_clean_git_env(),
+        )
+        if res.returncode != 0:
+            return None
+        raw = res.stdout.strip()
+        if not raw:
+            return None
+        path = Path(raw)
+        full = path if path.is_absolute() else Path(clone) / path
+        return Path(os.path.realpath(str(full)))
+
+    @staticmethod
+    def resolve_head(clone: str) -> str | None:
+        res = bounded.run(
+            ["git", "-c", "safe.directory=*", "rev-parse", "--verify", "HEAD^{commit}"],
+            GIT_TIMEOUT_S,
+            cwd=clone,
+            env=_clean_git_env(),
+        )
+        if res.returncode != 0:
+            return None
+        oid = res.stdout.strip()
+        return oid if _is_full_oid(oid) else None
+
+    @staticmethod
+    def resolve_commit(clone: str, rev: str) -> str | None:
+        if _is_full_oid(rev):
+            return rev
+        res = bounded.run(
+            ["git", "-c", "safe.directory=*", "rev-parse", "--verify", f"{rev}^{{commit}}"],
+            GIT_TIMEOUT_S,
+            cwd=clone,
+            env=_clean_git_env(),
+        )
+        if res.returncode != 0:
+            return None
+        oid = res.stdout.strip()
+        return oid if _is_full_oid(oid) else None
+
+    @staticmethod
+    def origin_url(clone: str) -> str | None:
+        res = bounded.run(
+            ["git", "-c", "safe.directory=*", "config", "--get", "remote.origin.url"],
+            GIT_TIMEOUT_S,
+            cwd=clone,
+            env=_clean_git_env(),
+        )
+        if res.returncode != 0:
+            return None
+        url = res.stdout.strip()
+        return url or None
+
+    @staticmethod
+    def push_url(clone: str) -> str | None:
+        """Read only for the step-2 404 refusal message (§5, §11)."""
+        res = bounded.run(
+            ["git", "-c", "safe.directory=*", "remote", "get-url", "--push", "origin"],
+            GIT_TIMEOUT_S,
+            cwd=clone,
+            env=_clean_git_env(),
+        )
+        if res.returncode != 0:
+            return None
+        url = res.stdout.strip()
+        return url or None
+
+
+class _Sandbox:
+    """Empty bare repository in a temp dir reading objects only from the clone's object store."""
+
+    def __init__(self, common_dir: Path) -> None:
+        self.common_dir = common_dir
+        self._tmp: tempfile.TemporaryDirectory[str] | None = None
+        self._bare_dir: Path | None = None
+        self._env: dict[str, str] = {}
+        self._is_commit_cache: dict[str, bool] = {}
+        self._tree_cache: dict[str, str | None] = {}
+        self._parents_cache: dict[str, list[str] | None] = {}
+        self._ancestor_cache: dict[tuple[str, str], tuple[bool, bool]] = {}
+        self._merge_base_cache: dict[tuple[str, str], str | None] = {}
+        self._merge_tree_cache: dict[tuple[str, str], tuple[bool, bool, str | None]] = {}
+
+    @staticmethod
+    def _detect_object_format(common_dir: Path) -> str:
+        """Read extensions.objectformat from common_dir/config so a sha256 clone gets a sha256 sandbox."""
+        cfg_path = common_dir / "config"
+        try:
+            text = cfg_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return "sha1"
+        in_extensions = False
+        for raw_line in text.splitlines():
+            line = raw_line.split("#", 1)[0].split(";", 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                in_extensions = line[1:-1].strip().lower() == "extensions"
+                continue
+            if in_extensions and "=" in line:
+                k, v = line.split("=", 1)
+                if k.strip().lower() == "objectformat" and v.strip().lower() == "sha256":
+                    return "sha256"
+        return "sha1"
+
+    def __enter__(self) -> _Sandbox:
+        self._tmp = tempfile.TemporaryDirectory(prefix="verify-sandbox-")
+        tmp_path = Path(self._tmp.name)
+        empty_home = tmp_path / "home"
+        empty_home.mkdir()
+        self._bare_dir = tmp_path / "bare"
+        self._env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(empty_home),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_ATTR_NOSYSTEM": "1",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(self.common_dir / "objects"),
+        }
+        init_cmd = ["git", "init", "--bare", "-q", "--template=", "-b", "main"]
+        if self._detect_object_format(self.common_dir) == "sha256":
+            init_cmd.append("--object-format=sha256")
+        init_cmd.append(str(self._bare_dir))
+        init = bounded.run(
+            init_cmd,
+            GIT_TIMEOUT_S,
+            cwd=tmp_path,
+            env=self._env,
+        )
+        if init.returncode != 0:
+            raise RuntimeError(f"failed to initialize bare sandbox: {init.stderr.strip()}")
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._tmp is not None:
+            self._tmp.cleanup()
+            self._tmp = None
+
+    def git(self, *args: str):
+        assert self._bare_dir is not None
+        if not args or args[0] not in SANDBOX_GIT_VERBS:
+            raise ValueError(f"disallowed sandbox git verb: {args[:1]!r}")
+        return bounded.run(
+            [
+                "git",
+                "--git-dir",
+                str(self._bare_dir),
+                "-c",
+                "core.attributesFile=/dev/null",
+                "-c",
+                "core.commitGraph=false",
+                *args,
+            ],
+            GIT_TIMEOUT_S,
+            cwd=self._bare_dir,
+            env=self._env,
+        )
+
+    def has_shallow_file(self) -> bool:
+        """Checked only after a bare-repo git call fails, to name it in the refusal (§5 step 2)."""
+        shallow = self.common_dir / "shallow"
+        try:
+            return shallow.is_file() and shallow.stat().st_size > 0
+        except OSError:
+            return False
+
+    def is_commit(self, oid: str) -> bool:
+        if not _is_full_oid(oid):
+            return False
+        if oid not in self._is_commit_cache:
+            res = self.git("cat-file", "-t", oid)
+            self._is_commit_cache[oid] = res.returncode == 0 and res.stdout.strip() == "commit"
+        return self._is_commit_cache[oid]
+
+    def tree_of(self, oid: str) -> str | None:
+        if not _is_full_oid(oid):
+            return None
+        if oid not in self._tree_cache:
+            if not self.is_commit(oid):
+                self._tree_cache[oid] = None
+            else:
+                res = self.git("rev-parse", f"{oid}^{{tree}}")
+                tree = res.stdout.strip() if res.returncode == 0 else ""
+                self._tree_cache[oid] = tree if _is_full_oid(tree) else None
+        return self._tree_cache[oid]
+
+    def parents_of(self, oid: str) -> list[str] | None:
+        if not _is_full_oid(oid):
+            return None
+        if oid not in self._parents_cache:
+            if not self.is_commit(oid):
+                self._parents_cache[oid] = None
+            else:
+                res = self.git("rev-list", "--parents", "-n", "1", oid)
+                if res.returncode != 0:
+                    self._parents_cache[oid] = None
+                else:
+                    tokens = res.stdout.strip().split()
+                    self._parents_cache[oid] = tokens[1:] if tokens and tokens[0] == oid else None
+        return self._parents_cache[oid]
+
+    def is_ancestor(self, ancestor: str, descendant: str) -> tuple[bool, bool]:
+        """Returns (ok, is_ancestor). ok=False indicates missing objects or git error."""
+        if not (_is_full_oid(ancestor) and _is_full_oid(descendant)):
+            return False, False
+        key = (ancestor, descendant)
+        if key not in self._ancestor_cache:
+            if not (self.is_commit(ancestor) and self.is_commit(descendant)):
+                self._ancestor_cache[key] = (False, False)
+            else:
+                res = self.git("merge-base", "--is-ancestor", ancestor, descendant)
+                if res.returncode == 0:
+                    self._ancestor_cache[key] = (True, True)
+                elif res.returncode == 1:
+                    self._ancestor_cache[key] = (True, False)
+                else:
+                    self._ancestor_cache[key] = (False, False)
+        return self._ancestor_cache[key]
+
+    def rev_list_count(self, base: str, head: str) -> tuple[bool, int | None, str]:
+        if not (_is_full_oid(base) and _is_full_oid(head)):
+            return False, None, "invalid commit id"
+        res = self.git("rev-list", "--count", f"{base}..{head}")
+        if res.returncode != 0:
+            detail = res.stderr.strip() or "git rev-list failed"
+            if self.has_shallow_file():
+                detail = f"shallow clone ({detail})"
+            return False, None, detail
+        try:
+            return True, int(res.stdout.strip()), ""
+        except ValueError:
+            return False, None, "non-integer rev-list count"
+
+    def ancestors_between(self, base: str, head: str) -> tuple[bool, list[tuple[str, str]]]:
+        """Commits in base..head as (commit_oid, tree_oid), oldest first (using plumbing rev-list)."""
+        res = self.git("rev-list", "--reverse", "--format=%H %T", f"{base}..{head}")
+        if res.returncode != 0:
+            return False, []
+        pairs: list[tuple[str, str]] = []
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and _is_full_oid(parts[0]) and _is_full_oid(parts[1]):
+                pairs.append((parts[0], parts[1]))
+        return True, pairs
+
+    def merge_bases(self, a: str, b: str) -> tuple[bool, list[str]]:
+        if not (_is_full_oid(a) and _is_full_oid(b)):
+            return False, []
+        if not (self.is_commit(a) and self.is_commit(b)):
+            return False, []
+        res = self.git("merge-base", "--all", a, b)
+        if res.returncode != 0:
+            return False, []
+        bases = [line.strip() for line in res.stdout.splitlines() if _is_full_oid(line.strip())]
+        return True, bases
+
+    def unique_merge_base(self, a: str, b: str) -> str | None:
+        if not (_is_full_oid(a) and _is_full_oid(b)):
+            return None
+        key = (a, b) if a <= b else (b, a)
+        if key not in self._merge_base_cache:
+            ok, bases = self.merge_bases(a, b)
+            self._merge_base_cache[key] = bases[0] if ok and len(bases) == 1 else None
+        return self._merge_base_cache[key]
+
+    def merge_two_parents(self, p1: str, p2: str) -> tuple[bool, bool, str | None]:
+        """Compute git's own merge of (p1, p2) with no config/attributes. Returns (ok, clean, tree)."""
+        key = (p1, p2)
+        if key not in self._merge_tree_cache:
+            res = self.git("merge-tree", "--write-tree", "--name-only", "--no-messages", p1, p2)
+            if res.returncode in (0, 1):
+                lines = res.stdout.splitlines()
+                tree = lines[0].strip() if lines else ""
+                if _is_full_oid(tree):
+                    self._merge_tree_cache[key] = (True, res.returncode == 0, tree)
+                else:
+                    self._merge_tree_cache[key] = (False, False, None)
+            else:
+                self._merge_tree_cache[key] = (False, False, None)
+        return self._merge_tree_cache[key]
+
+    def merge_two_parents_with_conflicts(
+        self, p1: str, p2: str
+    ) -> tuple[bool, bool, str | None, list[str]]:
+        """As merge_two_parents, also returning the conflicted path list (for review-start --integration)."""
+        res = self.git("merge-tree", "--write-tree", "--name-only", "--no-messages", p1, p2)
+        if res.returncode not in (0, 1):
+            return False, False, None, []
+        lines = res.stdout.splitlines()
+        tree = lines[0].strip() if lines else ""
+        if not _is_full_oid(tree):
+            return False, False, None, []
+        conflicted = [line for line in lines[1:] if line] if res.returncode == 1 else []
+        return True, res.returncode == 0, tree, conflicted
+
+    def diff_paths(self, tree_a: str, tree_b: str) -> list[str]:
+        if not (_is_full_oid(tree_a) and _is_full_oid(tree_b)):
+            return []
+        res = self.git(
+            "diff-tree", "-r", "--name-only", "--no-renames", "--ignore-submodules=none", "-z",
+            tree_a, tree_b,
+        )
+        if res.returncode != 0:
+            return []
+        return sorted(p for p in res.stdout.split("\0") if p)
+
+    def ls_tree_entries(self, tree_oid: str) -> dict[str, tuple[str, str]]:
+        """{path: (mode, oid)} for every entry in tree_oid."""
+        if not _is_full_oid(tree_oid):
+            return {}
+        res = self.git("ls-tree", "-r", "-z", "--full-tree", tree_oid)
+        if res.returncode != 0:
+            return {}
+        entries: dict[str, tuple[str, str]] = {}
+        for record in res.stdout.split("\0"):
+            if not record or "\t" not in record:
+                continue
+            meta, path = record.split("\t", 1)
+            parts = meta.split(" ")
+            if len(parts) == 3:
+                entries[path] = (parts[0], parts[2])
+        return entries
+
+    def blob_text(self, blob_oid: str) -> str | None:
+        if not _is_full_oid(blob_oid):
+            return None
+        res = self.git("cat-file", "blob", blob_oid)
+        if res.returncode != 0:
+            return None
+        return res.stdout
+
+
+# --- token & verdict-app.json port ------------------------------------------------
+
+
+@dataclass(frozen=True)
+class VerdictAppConfig:
+    issuer: str
+    installation_id: str
+    private_key_path: str
+    repositories: frozenset[str]
+    bot_login: str | None = None
+
+    def covers(self, repo: str | None) -> bool:
+        return bool(repo) and repo.lower() in {r.lower() for r in self.repositories}
+
+
+class TokenPort:
+    """In-process GitHub token resolution: verdict-app.json or `gh auth token` (§3.1, §5)."""
+
+    @staticmethod
+    def _check_mode_600(path: str) -> None:
+        st = os.stat(path)
+        if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+            raise ConfigError(
+                f"{path} is readable by others (mode {stat.S_IMODE(st.st_mode):o}); chmod 600 it"
+            )
+
+    @classmethod
+    def load_verdict_app(cls, path: str | None = None) -> VerdictAppConfig | None:
+        cfg_path = os.path.expanduser(path or DEFAULT_VERDICT_APP_CONFIG)
+        if not os.path.exists(cfg_path):
+            return None
+        cls._check_mode_600(cfg_path)
+        try:
+            with open(cfg_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as exc:
+            raise ConfigError(f"{cfg_path} is unreadable ({exc})") from exc
+        if not isinstance(data, dict):
+            raise ConfigError(f"{cfg_path} must contain a JSON object")
+        issuer = data.get("clientId") or data.get("appId")
+        missing = [k for k in ("installationId", "privateKeyPath", "repositories") if not data.get(k)]
+        if not issuer:
+            missing.append("clientId or appId")
+        if missing:
+            raise ConfigError(f"{cfg_path} lacks {', '.join(missing)}")
+        repos = data["repositories"]
+        if not isinstance(repos, list) or not all(
+            isinstance(r, str) and _REPO_SLUG_RE.fullmatch(r) for r in repos
+        ):
+            raise ConfigError(f"{cfg_path}: repositories must be a list of owner/repo")
+        key_path = os.path.expanduser(str(data["privateKeyPath"]))
+        if not os.path.isfile(key_path):
+            raise ConfigError(f"{cfg_path}: private key {key_path} is missing")
+        cls._check_mode_600(key_path)
+        bot_login = data.get("botLogin")
+        if bot_login is not None and not isinstance(bot_login, str):
+            raise ConfigError(f"{cfg_path}: botLogin must be a string")
+        return VerdictAppConfig(
+            issuer=str(issuer),
+            installation_id=str(data["installationId"]),
+            private_key_path=key_path,
+            repositories=frozenset(repos),
+            bot_login=bot_login or None,
+        )
+
+    @staticmethod
+    def _b64(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+    @classmethod
+    def app_jwt(cls, config: VerdictAppConfig, now_fn=time.time) -> str:
+        now = int(now_fn())
+        header = cls._b64(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
+        claims = {"iat": now - JWT_BACKDATE_S, "exp": now + JWT_LIFETIME_S, "iss": config.issuer}
+        payload = cls._b64(json.dumps(claims, separators=(",", ":")).encode())
+        signed = bounded.run(
+            ["openssl", "dgst", "-sha256", "-sign", config.private_key_path],
+            OPENSSL_TIMEOUT_S,
+            input=f"{header}.{payload}".encode("ascii"),
+            text=False,
+        )
+        if signed.returncode != 0 or not signed.stdout:
+            raise Unread(f"openssl could not sign with {config.private_key_path}")
+        return f"{header}.{payload}.{cls._b64(signed.stdout)}"
+
+    @classmethod
+    def mint_installation_token(
+        cls,
+        config: VerdictAppConfig,
+        repo: str,
+        *,
+        urlopen=urllib.request.urlopen,
+        now_fn=time.time,
+    ) -> tuple[str, str]:
+        """Mint an in-memory installation token and bot login (never printed or written to disk)."""
+        jwt_token = cls.app_jwt(config, now_fn=now_fn)
+        repo_name = repo.split("/", 1)[1]
+        req = urllib.request.Request(
+            f"{API_BASE}/app/installations/{config.installation_id}/access_tokens",
+            method="POST",
+            data=json.dumps({"repositories": [repo_name]}).encode("utf-8"),
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {jwt_token}",
+                "X-GitHub-Api-Version": API_VERSION,
+                "Content-Type": "application/json",
+                "User-Agent": USER_AGENT,
+            },
+        )
+        try:
+            with urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            try:
+                exc.close()
+            except OSError:
+                pass
+            raise Unread(f"GitHub refused verdict App installation token: HTTP {code}") from None
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise Unread(f"verdict App token exchange failed ({exc.__class__.__name__})") from None
+        token = data.get("token") if isinstance(data, dict) else None
+        if not isinstance(token, str) or not token:
+            raise Unread("GitHub's verdict App token answer had no token")
+
+        bot_login = config.bot_login
+        if not bot_login:
+            app_req = urllib.request.Request(
+                f"{API_BASE}/app",
+                method="GET",
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "Authorization": f"Bearer {jwt_token}",
+                    "X-GitHub-Api-Version": API_VERSION,
+                    "User-Agent": USER_AGENT,
+                },
+            )
+            try:
+                with urlopen(app_req, timeout=HTTP_TIMEOUT_S) as resp:
+                    app_data = json.loads(resp.read().decode("utf-8"))
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                raise Unread(f"verdict App identity lookup failed ({exc.__class__.__name__})") from None
+            slug = app_data.get("slug") if isinstance(app_data, dict) else None
+            if not isinstance(slug, str) or not slug:
+                raise Unread("GitHub's /app answer had no slug")
+            bot_login = f"{slug}[bot]"
+        return token, bot_login
+
+    @staticmethod
+    def gh_auth_token() -> str:
+        env = {k: v for k, v in os.environ.items() if k != "GH_HOST"}
+        res = bounded.run(
+            ["gh", "auth", "token", "--hostname", "github.com"],
+            GH_TOKEN_TIMEOUT_S,
+            env=env,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            raise Unread("`gh auth token --hostname github.com` failed")
+        return res.stdout.strip()
+
+    @classmethod
+    def resolve(
+        cls,
+        repo: str,
+        *,
+        verdict_app_path: str | None = None,
+        urlopen=urllib.request.urlopen,
+        now_fn=time.time,
+    ) -> tuple[str, str | None]:
+        """Return (bearer_token, precomputed_identity_or_None)."""
+        config = cls.load_verdict_app(verdict_app_path)
+        if config is not None and config.covers(repo):
+            return cls.mint_installation_token(config, repo, urlopen=urlopen, now_fn=now_fn)
+        return cls.gh_auth_token(), None
+
+
+# --- GitHub HTTPS port ------------------------------------------------------------
+
+
+class GitHubServer:
+    """Real GitHub API client implementing INTERFACE.md §4's server port plus branch_rules."""
+
+    def __init__(
+        self,
+        repo: str,
+        token: str,
+        *,
+        identity_override: str | None = None,
+        urlopen=urllib.request.urlopen,
+    ) -> None:
+        if not _REPO_SLUG_RE.fullmatch(repo):
+            raise ValueError(f"invalid repository slug: {repo!r}")
+        self.repo = repo
+        self._token = token
+        self._identity: str | None = identity_override
+        self._urlopen = urlopen
+
+    def _headers(self, *, content_type: bool = False) -> dict[str, str]:
+        hdrs = {
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {self._token}",
+            "X-GitHub-Api-Version": API_VERSION,
+            "User-Agent": USER_AGENT,
+        }
+        if content_type:
+            hdrs["Content-Type"] = "application/json"
+        return hdrs
+
+    def _request_json(
+        self,
+        method: str,
+        url: str,
+        *,
+        body: dict | None = None,
+        not_found_on_422_missing_commit: bool = False,
+    ) -> tuple[object, str | None]:
+        if not url.startswith(f"{API_BASE}/"):
+            raise Unread(f"refused non-GitHub API URL: {url}")
+        raw_body = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(
+            url,
+            method=method,
+            data=raw_body,
+            headers=self._headers(content_type=body is not None),
+        )
+        try:
+            with self._urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:
+                raw = resp.read().decode("utf-8")
+                link_header = resp.headers.get("Link") if hasattr(resp, "headers") else None
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")
+            except OSError:
+                pass
+            finally:
+                try:
+                    exc.close()
+                except OSError:
+                    pass
+            if exc.code == 404:
+                raise NotFound(url) from None
+            if (
+                not_found_on_422_missing_commit
+                and exc.code == 422
+                and "No commit found for SHA" in err_body
+            ):
+                raise NotFound(url) from None
+            raise Unread(f"GitHub HTTP {exc.code} on {method} {url}") from None
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            raise Unread(f"GitHub request failed ({exc.__class__.__name__})") from None
+        try:
+            data = json.loads(raw) if raw.strip() else None
+        except ValueError as exc:
+            raise Unread(f"GitHub returned invalid JSON ({exc})") from None
+        next_url = None
+        if isinstance(link_header, str):
+            m = _LINK_NEXT_RE.search(link_header)
+            if m:
+                next_url = m.group(1)
+        return data, next_url
+
+    def _get_paginated(self, path: str) -> list[dict]:
+        sep = "&" if "?" in path else "?"
+        url: str | None = f"{API_BASE}{path}{sep}per_page={PER_PAGE}"
+        items: list[dict] = []
+        for page in range(1, MAX_PAGES + 1):
+            assert url is not None
+            try:
+                data, next_url = self._request_json("GET", url)
+            except NotFound:
+                raise Unread(f"GitHub HTTP 404 on GET {url}") from None
+            if not isinstance(data, list):
+                raise Unread(f"GitHub returned non-list for {path}")
+            items.extend(x for x in data if isinstance(x, dict))
+            if not next_url:
+                return items
+            if page >= MAX_PAGES:
+                raise Unread(f"list at {path} exceeded {MAX_PAGES} pages ({MAX_PAGES * PER_PAGE} items)")
+            url = next_url
+        return items
+
+    def default_branch(self) -> str:
+        try:
+            data, _ = self._request_json("GET", f"{API_BASE}/repos/{self.repo}")
+        except NotFound:
+            raise Unread(f"repository {self.repo} not found") from None
+        branch = data.get("default_branch") if isinstance(data, dict) else None
+        if not isinstance(branch, str) or not branch:
+            raise Unread(f"repository {self.repo} has no default_branch")
+        return branch
+
+    def compare(self, branch: str, head: str) -> dict:
+        enc_branch = urllib.parse.quote(branch, safe="")
+        data, _ = self._request_json(
+            "GET", f"{API_BASE}/repos/{self.repo}/compare/{enc_branch}...{head}"
+        )
+        if not isinstance(data, dict):
+            raise Unread("compare returned non-object")
+        mb = (data.get("merge_base_commit") or {}).get("sha")
+        ahead = data.get("ahead_by")
+        if not _is_full_oid(mb) or not isinstance(ahead, int):
+            raise Unread("compare answer lacked merge_base_commit.sha or ahead_by")
+        return {"merge_base": mb, "ahead_by": ahead}
+
+    def pulls(self, commit: str) -> list[dict]:
+        rows = self._get_paginated(f"/repos/{self.repo}/commits/{commit}/pulls")
+        out: list[dict] = []
+        for pr in rows:
+            num = pr.get("number")
+            head_obj = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+            head_repo = (
+                (head_obj.get("repo") or {}).get("full_name")
+                if isinstance(head_obj.get("repo"), dict)
+                else None
+            )
+            base_obj = pr.get("base") if isinstance(pr.get("base"), dict) else {}
+            out.append({
+                "number": int(num) if isinstance(num, int) else 0,
+                "state": str(pr.get("state") or "").lower(),
+                "head": str(head_obj.get("sha") or ""),
+                "head_in_repo": bool(head_repo) and head_repo.lower() == self.repo.lower(),
+                "base": str(base_obj.get("ref") or ""),
+            })
+        return out
+
+    def statuses(self, commit: str) -> list[dict]:
+        rows = self._get_paginated(f"/repos/{self.repo}/commits/{commit}/statuses")
+        out: list[dict] = []
+        for entry in rows:
+            creator = entry.get("creator") if isinstance(entry.get("creator"), dict) else {}
+            out.append({
+                "context": str(entry.get("context") or ""),
+                "state": str(entry.get("state") or "").lower(),
+                "description": str(entry.get("description") or ""),
+                "creator": str(creator.get("login") or ""),
+            })
+        return out
+
+    def post_status(self, commit: str, state: str, description: str) -> None:
+        self._request_json(
+            "POST",
+            f"{API_BASE}/repos/{self.repo}/statuses/{commit}",
+            body={
+                "state": state,
+                "context": CONTEXT,
+                "description": description[:DESCRIPTION_LIMIT],
+            },
+            not_found_on_422_missing_commit=True,
+        )
+
+    def open_heads(self) -> list[dict]:
+        owner, name = self.repo.split("/", 1)
+        cursor: str | None = None
+        out: list[dict] = []
+        for page in range(1, MAX_PAGES + 1):
+            variables: dict[str, object] = {"owner": owner, "name": name, "after": cursor}
+            try:
+                resp, _ = self._request_json(
+                    "POST",
+                    f"{API_BASE}/graphql",
+                    body={"query": _OPEN_HEADS_QUERY, "variables": variables},
+                )
+            except NotFound:
+                raise Unread("GitHub GraphQL endpoint returned 404") from None
+            if not isinstance(resp, dict) or resp.get("errors") or not isinstance(resp.get("data"), dict):
+                raise Unread("GitHub GraphQL open_heads returned errors")
+            prs = ((resp["data"].get("repository") or {}).get("pullRequests")) or {}
+            nodes = prs.get("nodes")
+            if not isinstance(nodes, list):
+                raise Unread("GitHub GraphQL open_heads lacked pullRequests.nodes")
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                head_oid = node.get("headRefOid")
+                num = node.get("number")
+                commits_nodes = ((node.get("commits") or {}).get("nodes")) or []
+                verdict: str | None = None
+                if commits_nodes and isinstance(commits_nodes[0], dict):
+                    commit_obj = commits_nodes[0].get("commit") or {}
+                    status_obj = commit_obj.get("status") or {}
+                    ctx_obj = status_obj.get("context") or {}
+                    raw_state = ctx_obj.get("state")
+                    if isinstance(raw_state, str) and raw_state:
+                        lowered = raw_state.lower()
+                        if lowered in ("success", "failure"):
+                            verdict = lowered
+                if isinstance(head_oid, str) and head_oid:
+                    out.append({
+                        "number": int(num) if isinstance(num, int) else 0,
+                        "head": head_oid,
+                        "verdict": verdict,
+                    })
+            page_info = prs.get("pageInfo") or {}
+            if not page_info.get("hasNextPage"):
+                return out
+            if page >= MAX_PAGES:
+                raise Unread(f"open_heads exceeded {MAX_PAGES} pages ({MAX_PAGES * PER_PAGE} PRs)")
+            cursor = page_info.get("endCursor")
+            if not isinstance(cursor, str) or not cursor:
+                raise Unread("open_heads pagination lacked endCursor")
+        return out
+
+    def identity(self) -> str:
+        if self._identity is not None:
+            return self._identity
+        try:
+            data, _ = self._request_json("GET", f"{API_BASE}/user")
+        except NotFound:
+            raise Unread("GitHub /user returned 404") from None
+        login = data.get("login") if isinstance(data, dict) else None
+        if not isinstance(login, str) or not login:
+            raise Unread("GitHub /user answer had no login")
+        self._identity = login
+        return login
+
+    def branch_rules(self, branch: str) -> list[dict]:
+        enc_branch = urllib.parse.quote(branch, safe="")
+        return self._get_paginated(f"/repos/{self.repo}/rules/branches/{enc_branch}")
+
+
+# --- receipt loading and pure coverage rule (§4) ----------------------------------
+
+
+@dataclass(frozen=True)
+class _Receipt:
+    id: str
+    kind: str
+    base: str | None
+    tree: str
+    predecessor: str | None
+    merge: str | None
+    parents: tuple[str, ...]
+    verdict: str
+    reviewer: str
+    ended: str
+
+
+def _read_json(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json_atomic(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".partial")
+    partial.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(partial, path)
+
+
+def _load_receipts(
+    common_dir: Path,
+    *,
+    machine: str,
+    exclude_ids: set[str] | None = None,
+    skipped_origins: list[str] | None = None,
+) -> dict[str, _Receipt]:
+    """Load ended, non-withdrawn receipts made in this clone on this machine (§4 belief 2)."""
+    reviews_dir = common_dir / "verify-reviews"
+    if not reviews_dir.is_dir():
+        return {}
+    excluded = exclude_ids or set()
+    common_dir_real = os.path.realpath(str(common_dir))
+    loaded: dict[str, _Receipt] = {}
+    for receipt_path in sorted(reviews_dir.glob("*.receipt.json")):
+        rid = receipt_path.name[: -len(".receipt.json")]
+        if not rid or rid in excluded:
+            continue
+        if (reviews_dir / f"{rid}.withdrawn.json").exists():
+            continue
+        receipt = _read_json(receipt_path)
+        request = _read_json(reviews_dir / f"{rid}.json")
+        if receipt is None or request is None:
+            continue
+        if receipt.get("id") != rid or request.get("id") != rid:
+            continue
+        origin = receipt.get("origin")
+        if not isinstance(origin, dict):
+            if skipped_origins is not None:
+                skipped_origins.append(f"{rid} (no origin)")
+            continue
+        orig_machine = origin.get("machine")
+        orig_git_dir = origin.get("git_dir")
+        if (
+            not isinstance(orig_machine, str)
+            or not orig_machine
+            or not isinstance(orig_git_dir, str)
+            or not orig_git_dir
+        ):
+            if skipped_origins is not None:
+                skipped_origins.append(f"{rid} (invalid origin)")
+            continue
+        if orig_machine != machine or orig_git_dir != common_dir_real:
+            if skipped_origins is not None:
+                skipped_origins.append(f"{rid} @ {orig_machine}:{orig_git_dir}")
+            continue
+        kind = request.get("kind")
+        verdict = receipt.get("verdict")
+        tree = request.get("tree")
+        if kind not in ("full", "delta", "integration"):
+            continue
+        if verdict not in ("READY", "NEEDS_FIX"):
+            continue
+        if not isinstance(tree, str) or not tree or receipt.get("tree") != tree:
+            continue
+        base = request.get("base")
+        if base is not None and not isinstance(base, str):
+            continue
+        predecessor = request.get("predecessor")
+        if predecessor is not None and not isinstance(predecessor, str):
+            predecessor = None
+        merge = request.get("merge")
+        if merge is not None and not isinstance(merge, str):
+            merge = None
+        raw_parents = request.get("parents")
+        parents: tuple[str, ...] = ()
+        if isinstance(raw_parents, list) and all(isinstance(p, str) for p in raw_parents):
+            parents = tuple(raw_parents)
+        reviewer = receipt.get("reviewer")
+        ended = receipt.get("ended")
+        loaded[rid] = _Receipt(
+            id=rid,
+            kind=kind,
+            base=base,
+            tree=tree,
+            predecessor=predecessor,
+            merge=merge,
+            parents=parents,
+            verdict=verdict,
+            reviewer=reviewer if isinstance(reviewer, str) else "",
+            ended=ended if isinstance(ended, str) else "",
+        )
+    return loaded
+
+
+def _dedup_preserve(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _can_follow(prev: _Receipt, nxt: _Receipt) -> bool:
+    """Whether receipt `nxt` may immediately follow `prev` in a read chain (§4)."""
+    if nxt.kind == "integration":
+        return False
+    if prev.verdict == "NEEDS_FIX":
+        return nxt.kind == "delta" and nxt.predecessor == prev.id and nxt.base == prev.tree
+    return nxt.base == prev.tree
+
+
+def _find_read_chain(
+    receipts: dict[str, _Receipt], start_tree: str, target_tree: str
+) -> list[str] | None:
+    """Shortest valid read chain of receipt IDs from start_tree to target_tree, or None."""
+    if start_tree == target_tree:
+        return []
+    queue: deque[tuple[str, list[str]]] = deque()
+    visited: set[str] = set()
+    for rid, r in receipts.items():
+        if r.kind in ("full", "delta") and r.base == start_tree:
+            visited.add(rid)
+            queue.append((rid, [rid]))
+    while queue:
+        prev_id, path = queue.popleft()
+        prev = receipts[prev_id]
+        if prev.verdict == "READY" and prev.tree == target_tree:
+            return path
+        for rid, nxt in receipts.items():
+            if rid in visited:
+                continue
+            if _can_follow(prev, nxt):
+                visited.add(rid)
+                queue.append((rid, path + [rid]))
+    return None
+
+
+@dataclass(frozen=True)
+class _Coverage:
+    covered: bool
+    rule: int | None
+    how: str | None
+    receipts: list[str]
+    reason: str
+    hit_depth_limit: bool = False
+
+    def to_public(self) -> dict:
+        return {
+            "covered": self.covered,
+            "how": self.how,
+            "receipts": list(self.receipts),
+            "reason": self.reason,
+        }
+
+
+def _not_covered(reason: str, *, hit_depth_limit: bool = False) -> _Coverage:
+    return _Coverage(
+        covered=False,
+        rule=None,
+        how=None,
+        receipts=[],
+        reason=reason,
+        hit_depth_limit=hit_depth_limit,
+    )
+
+
+def _covers_at(
+    sandbox: _Sandbox,
+    receipts: dict[str, _Receipt],
+    commit: str,
+    base: str,
+    depth: int,
+    memo: dict[tuple[str, str], _Coverage],
+    in_progress: set[tuple[str, str]],
+    chain_cache: dict[tuple[str, str], list[str] | None],
+) -> _Coverage:
+    """Evaluate landing-v2.md §4 rules 1-3 for (commit, base)."""
+    key = (commit, base)
+    if key in memo:
+        return memo[key]
+    if key in in_progress:
+        return _not_covered("cycle in coverage recursion")
+
+    commit_tree = sandbox.tree_of(commit)
+    if commit_tree is None:
+        return _not_covered(f"commit {commit} not found in object store")
+    base_tree = sandbox.tree_of(base)
+    if base_tree is None:
+        return _not_covered(f"base commit {base} not found in object store")
+
+    ok_anc, is_anc = sandbox.is_ancestor(base, commit)
+    if not ok_anc:
+        msg = "failed to check ancestry of base and commit"
+        if sandbox.has_shallow_file():
+            msg = f"shallow clone ({msg})"
+        return _not_covered(msg)
+    if not is_anc:
+        return _not_covered(f"base {base} is not an ancestor of {commit}")
+
+    def find_chain(start_t: str, target_t: str) -> list[str] | None:
+        ckey = (start_t, target_t)
+        if ckey not in chain_cache:
+            chain_cache[ckey] = _find_read_chain(receipts, start_t, target_t)
+        return chain_cache[ckey]
+
+    in_progress.add(key)
+    try:
+        # Rule 1a: X = B itself (includes empty chain when commit_tree == base_tree).
+        direct_chain = find_chain(base_tree, commit_tree)
+        if direct_chain is not None:
+            cov = _Coverage(
+                covered=True,
+                rule=1,
+                how="reviewed",
+                receipts=list(direct_chain),
+                reason=(
+                    "tree equals base (empty read chain)"
+                    if not direct_chain
+                    else f"read chain from base: {', '.join(direct_chain)}"
+                ),
+            )
+            memo[key] = cov
+            return cov
+
+        # Rule 1b: X is a strict ancestor of commit that is covered, with base(X) == base(commit).
+        ok_log, ancestors = sandbox.ancestors_between(base, commit)
+        if not ok_log:
+            msg = "failed to walk commits between base and head"
+            if sandbox.has_shallow_file():
+                msg = f"shallow clone ({msg})"
+            return _not_covered(msg)
+
+        empty_fallback: _Coverage | None = None
+        any_depth_limit = False
+        for anc_commit, anc_tree in ancestors:
+            if anc_commit == commit:
+                continue
+            chain = find_chain(anc_tree, commit_tree)
+            if chain is None:
+                continue
+            anc_mb = sandbox.unique_merge_base(anc_commit, base)
+            if anc_mb is None:
+                continue
+            if sandbox.tree_of(anc_mb) != base_tree:
+                continue
+            cov_anc = _covers_at(
+                sandbox, receipts, anc_commit, anc_mb, depth, memo, in_progress, chain_cache
+            )
+            if cov_anc.hit_depth_limit:
+                any_depth_limit = True
+            if cov_anc.covered:
+                if chain:
+                    cov = _Coverage(
+                        covered=True,
+                        rule=1,
+                        how="reviewed",
+                        receipts=_dedup_preserve(cov_anc.receipts + chain),
+                        reason=f"read chain from covered ancestor {anc_commit[:12]}: {', '.join(chain)}",
+                    )
+                    memo[key] = cov
+                    return cov
+                if empty_fallback is None:
+                    empty_fallback = _Coverage(
+                        covered=True,
+                        rule=1,
+                        how=cov_anc.how,
+                        receipts=list(cov_anc.receipts),
+                        reason=f"same tree and base as covered ancestor {anc_commit[:12]}",
+                    )
+
+        if empty_fallback is not None:
+            memo[key] = empty_fallback
+            return empty_fallback
+
+        # Rules 2 and 3: commit is a merge of exactly two parents, second on main, first covered.
+        parents = sandbox.parents_of(commit)
+        if parents is not None and len(parents) == 2:
+            if depth <= 0:
+                return _not_covered(
+                    f"merge recursion exceeded MERGE_DEPTH ({MERGE_DEPTH})",
+                    hit_depth_limit=True,
+                )
+            p1, p2 = parents
+            ok_p2, p2_on_main = sandbox.is_ancestor(p2, base)
+            if not ok_p2:
+                res = _not_covered("failed to check whether second parent is on main")
+                memo[key] = res
+                return res
+            if p2_on_main:
+                p1_mb = sandbox.unique_merge_base(p1, base)
+                if p1_mb is not None:
+                    cov_p1 = _covers_at(
+                        sandbox,
+                        receipts,
+                        p1,
+                        p1_mb,
+                        depth - 1,
+                        memo,
+                        in_progress,
+                        chain_cache,
+                    )
+                    if cov_p1.hit_depth_limit:
+                        any_depth_limit = True
+                    if cov_p1.covered:
+                        ok_m, clean, merged_tree = sandbox.merge_two_parents(p1, p2)
+                        if ok_m and clean and merged_tree == commit_tree:
+                            cov = _Coverage(
+                                covered=True,
+                                rule=2,
+                                how="clean merge of main",
+                                receipts=list(cov_p1.receipts),
+                                reason=f"clean merge of main {p2[:12]} into covered {p1[:12]}",
+                            )
+                            memo[key] = cov
+                            return cov
+                        if ok_m and merged_tree is not None:
+                            for rid, r in receipts.items():
+                                if (
+                                    r.kind == "integration"
+                                    and r.verdict == "READY"
+                                    and r.base == merged_tree
+                                    and r.tree == commit_tree
+                                ):
+                                    cov = _Coverage(
+                                        covered=True,
+                                        rule=3,
+                                        how="reviewed integration",
+                                        receipts=_dedup_preserve(cov_p1.receipts + [rid]),
+                                        reason=f"integration receipt {rid} covers resolution of {p1[:12]} + {p2[:12]}",
+                                    )
+                                    memo[key] = cov
+                                    return cov
+                            res = _not_covered(
+                                f"rule 3: merge {commit[:12]} differs from git's clean merge of "
+                                f"{p1[:12]} and {p2[:12]} and has no READY integration receipt"
+                            )
+                            if not any_depth_limit:
+                                memo[key] = res
+                            return res
+                        res = _not_covered("git merge-tree failed (missing object or unrelated histories)")
+                        if not any_depth_limit:
+                            memo[key] = res
+                        return res
+
+        # Helpful diagnostic when a receipt ended on commit_tree from a different base tree.
+        for rid, r in receipts.items():
+            if r.verdict == "READY" and r.kind in ("full", "delta") and r.tree == commit_tree and r.base != base_tree:
+                res = _not_covered(
+                    f"rule 1: receipt {rid} covers tree {commit_tree[:12]} from base "
+                    f"{(r.base or '-')[:12]}, not server base {base[:12]} (tree {base_tree[:12]}); "
+                    "`git fetch origin`, then `review-start --full`",
+                    hit_depth_limit=any_depth_limit,
+                )
+                if not any_depth_limit:
+                    memo[key] = res
+                return res
+
+        res = _not_covered(
+            "rule 1: no read chain, clean merge of main, or reviewed integration covers commit",
+            hit_depth_limit=any_depth_limit,
+        )
+        if not any_depth_limit:
+            memo[key] = res
+        return res
+    finally:
+        in_progress.discard(key)
+
+
+def _evaluate_covers(
+    sandbox: _Sandbox, receipts: dict[str, _Receipt], commit: str, base: str
+) -> _Coverage:
+    return _covers_at(sandbox, receipts, commit, base, MERGE_DEPTH, {}, set(), {})
+
+
+def _nearest_receipt_diff(
+    sandbox: _Sandbox, receipts: dict[str, _Receipt], commit_tree: str | None
+) -> tuple[str | None, list[str]]:
+    """For refusal diagnostics (§5 step 3): paths differing from the newest READY receipt."""
+    if not commit_tree or not receipts:
+        return None, []
+    ready = [r for r in receipts.values() if r.verdict == "READY"]
+    if not ready:
+        return None, []
+    ready.sort(key=lambda r: (r.ended, r.id), reverse=True)
+    best_id: str | None = None
+    best_paths: list[str] | None = None
+    for r in ready[:20]:
+        paths = sandbox.diff_paths(r.tree, commit_tree)
+        if best_paths is None or len(paths) < len(best_paths):
+            best_id = r.id
+            best_paths = paths
+            if not paths:
+                break
+    return best_id, best_paths or []
+
+
+def covers(
+    clone: str,
+    commit: str,
+    base: str,
+    mutation: str | None = None,
+    *,
+    machine: str | None = None,
+) -> dict:
+    """Judge whether `commit` is covered against merge base `base` using receipts in `clone`."""
+    if mutation is not None:
+        raise ValueError(f"mutations belong in reference.py, not verify-state.py: {mutation!r}")
+    common_dir = GitPort.common_git_dir(clone)
+    if common_dir is None:
+        return _not_covered("clone is not a git repository").to_public()
+
+    resolved_machine = _resolve_machine(machine)
+    if resolved_machine is None:
+        return _not_covered(
+            "missing machine identifier (/etc/machine-id or IOPlatformUUID); no receipts read"
+        ).to_public()
+
+    with _Sandbox(common_dir) as sandbox:
+        skipped_origins: list[str] = []
+        receipts = _load_receipts(
+            common_dir, machine=resolved_machine, skipped_origins=skipped_origins
+        )
+        cov = _evaluate_covers(sandbox, receipts, commit, base)
+        out = cov.to_public()
+        if not cov.covered and skipped_origins:
+            out["reason"] = (
+                f"{out['reason']} (ignored receipts from other places: {', '.join(skipped_origins)})"
+            )
+        return out
+
+
+# --- publish (§5) -----------------------------------------------------------------
+
+
+def _newest_verdict_status(statuses: list[dict]) -> dict | None:
+    for entry in statuses:
+        if entry.get("context") == CONTEXT:
+            return entry
+    return None
+
+
+def _has_verdict_failure(statuses: list[dict]) -> bool:
+    return any(
+        entry.get("context") == CONTEXT and entry.get("state") == "failure"
+        for entry in statuses
+    )
+
+
+def _newest_verdict_failure(statuses: list[dict]) -> dict | None:
+    for entry in statuses:
+        if entry.get("context") == CONTEXT and entry.get("state") == "failure":
+            return entry
+    return None
+
+
+def _prior_publish_description(statuses: list[dict]) -> str | None:
+    for entry in statuses:
+        if entry.get("context") == CONTEXT and entry.get("state") == "success":
+            desc = entry.get("description")
+            if isinstance(desc, str) and desc:
+                return desc
+    return None
+
+
+def _reviewer_kind(reviewer: str) -> str:
+    if reviewer.startswith("attested:"):
+        parts = reviewer.split(":")
+        return ":".join(parts[:2]) if len(parts) >= 2 else reviewer
+    if reviewer.startswith("reader:"):
+        return "reader"
+    return reviewer or "unknown"
+
+
+def _format_publish_description(
+    how: str | None,
+    receipt_ids: list[str],
+    receipts: dict[str, _Receipt],
+    place_host: str,
+    git_dir: str,
+) -> str:
+    label = how or "reviewed"
+    if not receipt_ids:
+        prefix = f"{label} (no changes from base)"
+    else:
+        root_id = receipt_ids[0]
+        last_receipt = receipts.get(receipt_ids[-1]) or receipts.get(root_id)
+        kind = _reviewer_kind(last_receipt.reviewer if last_receipt else "")
+        prefix = f"{label}; review {root_id}; {kind}"
+
+    marker = f" @ {place_host}:"
+    full = f"{prefix}{marker}{git_dir}"
+    if len(full) <= DESCRIPTION_LIMIT:
+        return full
+
+    avail = DESCRIPTION_LIMIT - len(prefix) - len(marker)
+    if avail >= 4:
+        return f"{prefix}{marker}...{git_dir[-(avail - 3):]}"
+    if avail > 0:
+        return f"{prefix}{marker}{git_dir[-avail:]}"
+    return full[:DESCRIPTION_LIMIT]
+
+
+def _resolve_base_with_server(
+    sandbox: _Sandbox, branch: str, commit: str, server
+) -> tuple[str, str | None, str]:
+    """Step 2 base resolution. Returns (status, base_oid, reason)."""
+    try:
+        cmp = server.compare(branch, commit)
+    except Exception as exc:
+        if _is_error(exc, "NotFound"):
+            return "refused", None, f"commit {commit} not found on server (404)"
+        if _is_error(exc, "Unread"):
+            return "unread", None, f"compare failed: {exc}"
+        raise
+
+    base = cmp.get("merge_base") if isinstance(cmp, dict) else None
+    ahead_by = cmp.get("ahead_by") if isinstance(cmp, dict) else None
+    if not _is_full_oid(base) or not isinstance(ahead_by, int) or ahead_by < 0:
+        return "refused", None, "server compare returned invalid merge_base or ahead_by"
+
+    ok_anc, is_anc = sandbox.is_ancestor(base, commit)
+    if not ok_anc:
+        msg = f"cannot verify ancestry of {base[:12]} and {commit[:12]} in object store"
+        if sandbox.has_shallow_file():
+            msg = f"shallow clone ({msg})"
+        return "refused", None, msg
+    if not is_anc:
+        return "refused", None, f"server merge base {base[:12]} is not an ancestor of {commit[:12]}"
+
+    ok_cnt, local_count, err = sandbox.rev_list_count(base, commit)
+    if not ok_cnt or local_count is None:
+        return "refused", None, f"failed to count {base[:12]}..{commit[:12]}: {err}"
+    if local_count != ahead_by:
+        return (
+            "refused",
+            None,
+            f"commit count mismatch: local {local_count} != server ahead_by {ahead_by} "
+            "(multiple merge bases or missing objects)",
+        )
+    return "ok", base, ""
+
+
+def _publish_core(
+    clone: str,
+    commit: str,
+    server,
+    *,
+    machine: str | None = None,
+) -> tuple[dict, str | None, str | None, list[dict], tuple[str | None, list[str]], bool]:
+    """Run landing-v2.md §5 steps 1-6.
+
+    Returns (answer_dict, head_oid, default_branch, open_head_prs, nearest_diff, not_found_on_server).
+    """
+
+    def reply(
+        outcome: str,
+        *,
+        posted: bool = False,
+        how: str | None = None,
+        receipts_used: list[str] | None = None,
+        reason: str = "",
+    ) -> dict:
+        return {
+            "outcome": outcome,
+            "posted": posted,
+            "how": how,
+            "receipts": list(receipts_used or []),
+            "reason": reason,
+        }
+
+    common_dir = GitPort.common_git_dir(clone)
+    if common_dir is None:
+        return reply("unread", reason="clone is not a git repository"), None, None, [], (None, []), False
+
+    resolved_machine = _resolve_machine(machine)
+    if resolved_machine is None:
+        return (
+            reply(
+                "refused",
+                reason="missing machine identifier (/etc/machine-id or IOPlatformUUID); no receipts read",
+            ),
+            None,
+            None,
+            [],
+            (None, []),
+            False,
+        )
+
+    head = GitPort.resolve_commit(clone, commit) if commit else GitPort.resolve_head(clone)
+    if not head or not _is_full_oid(head):
+        return reply("refused", reason=f"invalid commit id: {commit!r}"), None, None, [], (None, []), False
+
+    # Step 1: default branch from server.
+    try:
+        branch = server.default_branch()
+    except Exception as exc:
+        if _is_error(exc, "Unread"):
+            return reply("unread", reason=f"default_branch failed: {exc}"), head, None, [], (None, []), False
+        raise
+
+    with _Sandbox(common_dir) as sandbox:
+        # Step 2: compare + local base verification.
+        status, base, reason = _resolve_base_with_server(sandbox, branch, head, server)
+        if status != "ok" or base is None:
+            is_404 = status == "refused" and "(404)" in reason
+            return reply(status, reason=reason), head, branch, [], (None, []), is_404
+
+        # Step 3: covers(R, H).
+        skipped_origins: list[str] = []
+        receipts = _load_receipts(
+            common_dir, machine=resolved_machine, skipped_origins=skipped_origins
+        )
+        cov = _evaluate_covers(sandbox, receipts, head, base)
+        if not cov.covered:
+            msg = cov.reason
+            if skipped_origins:
+                msg = f"{msg} (ignored receipts from other places: {', '.join(skipped_origins)})"
+            nearest = _nearest_receipt_diff(sandbox, receipts, sandbox.tree_of(head))
+            return reply("refused", reason=msg), head, branch, [], nearest, False
+
+    # Step 4: pulls(H), fork check, statuses(H).
+    try:
+        prs = server.pulls(head)
+    except Exception as exc:
+        if _is_error(exc, "Unread"):
+            return (
+                reply("unread", how=cov.how, receipts_used=cov.receipts, reason=f"pulls failed: {exc}"),
+                head,
+                branch,
+                [],
+                (None, []),
+                False,
+            )
+        raise
+
+    open_head_prs = [pr for pr in prs if pr.get("state") == "open" and pr.get("head") == head]
+    if any(not pr.get("head_in_repo") for pr in open_head_prs):
+        return (
+            reply(
+                "refused",
+                how=cov.how,
+                receipts_used=cov.receipts,
+                reason="the head lives in a fork",
+            ),
+            head,
+            branch,
+            open_head_prs,
+            (None, []),
+            False,
+        )
+
+    try:
+        statuses = server.statuses(head)
+    except Exception as exc:
+        if _is_error(exc, "Unread"):
+            return (
+                reply("unread", how=cov.how, receipts_used=cov.receipts, reason=f"statuses failed: {exc}"),
+                head,
+                branch,
+                open_head_prs,
+                (None, []),
+                False,
+            )
+        raise
+
+    newest = _newest_verdict_status(statuses)
+    if _has_verdict_failure(statuses):
+        return (
+            reply(
+                "withdrawn",
+                posted=False,
+                how=cov.how,
+                receipts_used=cov.receipts,
+                reason="verify/verdict has a failure (withdrawn); final for this commit",
+            ),
+            head,
+            branch,
+            open_head_prs,
+            (None, []),
+            False,
+        )
+
+    try:
+        me = server.identity()
+    except Exception as exc:
+        if _is_error(exc, "Unread"):
+            return (
+                reply("unread", how=cov.how, receipts_used=cov.receipts, reason=f"identity failed: {exc}"),
+                head,
+                branch,
+                open_head_prs,
+                (None, []),
+                False,
+            )
+        raise
+
+    if newest is not None and newest.get("state") == "success" and newest.get("creator") == me:
+        return (
+            reply(
+                "published",
+                posted=False,
+                how=cov.how,
+                receipts_used=cov.receipts,
+                reason="already published by current identity",
+            ),
+            head,
+            branch,
+            open_head_prs,
+            (None, []),
+            False,
+        )
+
+    # Step 5: POST status.
+    # Product prints the host's name; property suite passes an explicit machine label (INTERFACE.md §4).
+    place_host = machine if machine is not None else (socket.gethostname() or resolved_machine)
+    common_dir_real = os.path.realpath(str(common_dir))
+    description = _format_publish_description(
+        cov.how, cov.receipts, receipts, place_host, common_dir_real
+    )
+    try:
+        server.post_status(head, "success", description)
+    except Exception as exc:
+        if _is_error(exc, "NotFound"):
+            return (
+                reply(
+                    "refused",
+                    posted=False,
+                    how=cov.how,
+                    receipts_used=cov.receipts,
+                    reason=f"commit {head} not found on server (404)",
+                ),
+                head,
+                branch,
+                open_head_prs,
+                (None, []),
+                True,
+            )
+        if _is_error(exc, "Unread"):
+            return (
+                reply(
+                    "unconfirmed",
+                    posted=True,
+                    how=cov.how,
+                    receipts_used=cov.receipts,
+                    reason=f"post_status failed; status may be posted: {exc}",
+                ),
+                head,
+                branch,
+                open_head_prs,
+                (None, []),
+                False,
+            )
+        raise
+
+    # Step 6: readback confirmation.
+    try:
+        after = server.statuses(head)
+    except Exception as exc:
+        if _is_error(exc, "Unread"):
+            return (
+                reply(
+                    "unconfirmed",
+                    posted=True,
+                    how=cov.how,
+                    receipts_used=cov.receipts,
+                    reason=f"readback statuses failed; status may be posted: {exc}",
+                ),
+                head,
+                branch,
+                open_head_prs,
+                (None, []),
+                False,
+            )
+        raise
+
+    newest_after = _newest_verdict_status(after)
+    if newest_after is not None and newest_after.get("state") == "failure":
+        return (
+            reply(
+                "withdrawn",
+                posted=True,
+                how=cov.how,
+                receipts_used=cov.receipts,
+                reason="withdrawal arrived before readback",
+            ),
+            head,
+            branch,
+            open_head_prs,
+            (None, []),
+            False,
+        )
+    if _has_verdict_failure(after):
+        prior_fail = _newest_verdict_failure(after)
+        prior_desc = prior_fail.get("description") if prior_fail is not None else ""
+        restore_desc = (
+            prior_desc[:DESCRIPTION_LIMIT]
+            if isinstance(prior_desc, str) and prior_desc
+            else "withdrawn (restored after publish race)"
+        )
+        try:
+            server.post_status(head, "failure", restore_desc)
+        except Exception as exc:
+            if _is_error(exc, "NotFound") or _is_error(exc, "Unread"):
+                return (
+                    reply(
+                        "unconfirmed",
+                        posted=True,
+                        how=cov.how,
+                        receipts_used=cov.receipts,
+                        reason=f"withdrawal found under posted success, but restoring failure failed: {exc}",
+                    ),
+                    head,
+                    branch,
+                    open_head_prs,
+                    (None, []),
+                    False,
+                )
+            raise
+        try:
+            restored = server.statuses(head)
+        except Exception as exc:
+            if _is_error(exc, "Unread"):
+                return (
+                    reply(
+                        "unconfirmed",
+                        posted=True,
+                        how=cov.how,
+                        receipts_used=cov.receipts,
+                        reason=f"restored failure after race, but readback failed: {exc}",
+                    ),
+                    head,
+                    branch,
+                    open_head_prs,
+                    (None, []),
+                    False,
+                )
+            raise
+        newest_restored = _newest_verdict_status(restored)
+        if newest_restored is not None and newest_restored.get("state") == "failure":
+            return (
+                reply(
+                    "withdrawn",
+                    posted=True,
+                    how=cov.how,
+                    receipts_used=cov.receipts,
+                    reason="withdrawal found under posted success; failure restored and confirmed",
+                ),
+                head,
+                branch,
+                open_head_prs,
+                (None, []),
+                False,
+            )
+        return (
+            reply(
+                "unconfirmed",
+                posted=True,
+                how=cov.how,
+                receipts_used=cov.receipts,
+                reason="withdrawal found under posted success, but readback after restoring failure did not show failure",
+            ),
+            head,
+            branch,
+            open_head_prs,
+            (None, []),
+            False,
+        )
+
+    if (
+        newest_after is not None
+        and newest_after.get("state") == "success"
+        and newest_after.get("creator") == me
+    ):
+        return (
+            reply(
+                "published",
+                posted=True,
+                how=cov.how,
+                receipts_used=cov.receipts,
+                reason="published and confirmed",
+            ),
+            head,
+            branch,
+            open_head_prs,
+            (None, []),
+            False,
+        )
+
+    return (
+        reply(
+            "unconfirmed",
+            posted=True,
+            how=cov.how,
+            receipts_used=cov.receipts,
+            reason="readback did not show success from current identity",
+        ),
+        head,
+        branch,
+        open_head_prs,
+        (None, []),
+        False,
+    )
+
+
+def publish(
+    clone: str,
+    commit: str,
+    server,
+    mutation: str | None = None,
+    *,
+    machine: str | None = None,
+) -> dict:
+    """INTERFACE.md §4 entry point for publish (steps 1-6)."""
+    if mutation is not None:
+        raise ValueError(f"mutations belong in reference.py, not verify-state.py: {mutation!r}")
+    answer, _head, _branch, _prs, _nearest, _is_404 = _publish_core(
+        clone, commit, server, machine=machine
+    )
+    return answer
+
+
+# --- withdraw (§8) ----------------------------------------------------------------
+
+
+def _collect_receipts_to_mark(
+    sandbox: _Sandbox,
+    common_dir: Path,
+    commit: str,
+    base: str,
+    *,
+    machine: str,
+) -> tuple[str, list[str], str]:
+    """Identify every receipt `commit`'s coverage rests on in this clone (§8)."""
+    marked: list[str] = []
+    excluded: set[str] = set()
+    first_skipped: list[str] = []
+
+    while True:
+        skipped: list[str] | None = first_skipped if not marked else None
+        receipts = _load_receipts(
+            common_dir, machine=machine, exclude_ids=excluded, skipped_origins=skipped
+        )
+        cov = _evaluate_covers(sandbox, receipts, commit, base)
+        if not cov.covered:
+            if not marked:
+                detail = f"commit {commit[:12]} has no covering receipt in this clone ({cov.reason})"
+                if first_skipped:
+                    detail += f"; ignored receipts from other places: {', '.join(first_skipped)}"
+                return "uncovered", [], detail
+            return "marked", marked, ""
+
+        if not cov.receipts:
+            if not marked:
+                return (
+                    "no_changes",
+                    [],
+                    f"commit {commit[:12]} is covered with no receipts (no changes from base)",
+                )
+            return "marked", marked, ""
+
+        new_ids = [rid for rid in cov.receipts if rid not in excluded]
+        if not new_ids:
+            return "marked", marked, ""
+        marked.extend(new_ids)
+        excluded.update(new_ids)
+
+
+def _fetch_pointers(server, heads: list[str], pointers: dict[str, str]) -> str | None:
+    """Populate `pointers[head]` with the newest verify/verdict description, verbatim."""
+    for head_oid in heads:
+        try:
+            st_list = server.statuses(head_oid)
+        except Exception as exc:
+            if _is_error(exc, "Unread"):
+                return f"statuses({head_oid[:12]}) failed while reading pointer: {exc}"
+            raise
+        newest = _newest_verdict_status(st_list)
+        desc = newest.get("description") if newest is not None else ""
+        pointers[head_oid] = desc if isinstance(desc, str) else ""
+    return None
+
+
+def _readback_failed(
+    server,
+    failed: list[str],
+    named_commit: str,
+    fail_desc: str,
+    need_prior_pointer: bool,
+) -> tuple[str | None, list[str], str | None]:
+    """Read back newest verify/verdict on every failed commit, retrying up to WITHDRAW_POST_LIMIT."""
+    unconfirmed: list[str] = []
+    commit_prior_pointer: str | None = None
+    for head_oid in failed:
+        confirmed = False
+        for attempt in range(1, WITHDRAW_POST_LIMIT + 1):
+            try:
+                st_list = server.statuses(head_oid)
+            except Exception as exc:
+                if _is_error(exc, "Unread"):
+                    return (
+                        f"readback statuses({head_oid[:12]}) failed: {exc}",
+                        unconfirmed,
+                        commit_prior_pointer,
+                    )
+                raise
+            if head_oid == named_commit and need_prior_pointer and commit_prior_pointer is None:
+                commit_prior_pointer = _prior_publish_description(st_list)
+            newest = _newest_verdict_status(st_list)
+            if newest is not None and newest.get("state") == "failure":
+                confirmed = True
+                break
+            if attempt < WITHDRAW_POST_LIMIT:
+                try:
+                    server.post_status(head_oid, "failure", fail_desc)
+                except Exception as exc:
+                    if _is_error(exc, "Unread"):
+                        return (
+                            f"retry post_status(failure) failed for {head_oid[:12]}: {exc}",
+                            unconfirmed,
+                            commit_prior_pointer,
+                        )
+                    if _is_error(exc, "NotFound"):
+                        break
+                    raise
+        if not confirmed:
+            unconfirmed.append(head_oid)
+    return None, unconfirmed, commit_prior_pointer
+
+
+def withdraw(
+    clone: str,
+    commit: str,
+    reason: str,
+    server,
+    mutation: str | None = None,
+    *,
+    machine: str | None = None,
+) -> dict:
+    """Run the landing-v2.md §8 withdrawal rule against `server`."""
+    if mutation is not None:
+        raise ValueError(f"mutations belong in reference.py, not verify-state.py: {mutation!r}")
+
+    def reply(
+        outcome: str,
+        *,
+        marked: list[str] | None = None,
+        failed: list[str] | None = None,
+        kept: list[str] | None = None,
+        not_judged: list[str] | None = None,
+        pointers: dict[str, str] | None = None,
+        msg: str = "",
+    ) -> dict:
+        return {
+            "outcome": outcome,
+            "marked": list(marked or []),
+            "failed": list(failed or []),
+            "kept": list(kept or []),
+            "not_judged": list(not_judged or []),
+            "pointers": dict(pointers or {}),
+            "reason": msg,
+        }
+
+    common_dir = GitPort.common_git_dir(clone)
+    if common_dir is None:
+        return reply("unread", msg="clone is not a git repository")
+    if not _is_full_oid(commit):
+        return reply("refused", msg=f"invalid commit id: {commit!r}")
+
+    resolved_machine = _resolve_machine(machine)
+    fail_desc = f"withdrawn: {reason}"[:DESCRIPTION_LIMIT]
+    reviews_dir = common_dir / "verify-reviews"
+
+    # Step 1 (What it posts first): post failure on the named commit before any mark.
+    failed: list[str] = []
+    marked_written: list[str] = []
+    kept: list[str] = []
+    not_judged: list[str] = []
+    pointers: dict[str, str] = {}
+
+    try:
+        server.post_status(commit, "failure", fail_desc)
+    except Exception as exc:
+        if _is_error(exc, "NotFound"):
+            return reply("refused", msg=f"commit {commit} not found on server (404)")
+        if _is_error(exc, "Unread"):
+            return reply("unread", msg=f"post_status(failure) failed for {commit[:12]}: {exc}")
+        raise
+    failed.append(commit)
+
+    # Step 2 (What it marks): find every receipt `commit`'s coverage rests on in this clone.
+    no_mark_kind = "uncovered"
+    no_mark_detail = ""
+    to_fail: list[str] = []
+
+    if resolved_machine is None:
+        no_mark_kind = "uncovered"
+        no_mark_detail = "missing machine identifier (/etc/machine-id or IOPlatformUUID); no receipts read"
+    else:
+        with _Sandbox(common_dir) as sandbox:
+            if not sandbox.is_commit(commit):
+                no_mark_kind = "uncovered"
+                no_mark_detail = f"commit {commit[:12]} is not in this clone; review is elsewhere"
+            else:
+                try:
+                    branch = server.default_branch()
+                except Exception as exc:
+                    if _is_error(exc, "Unread"):
+                        return reply("unread", failed=failed, msg=f"default_branch failed: {exc}")
+                    raise
+
+                status, base, err = _resolve_base_with_server(sandbox, branch, commit, server)
+                if status == "unread":
+                    return reply("unread", failed=failed, msg=err)
+                if status != "ok" or base is None:
+                    no_mark_kind = "uncovered"
+                    no_mark_detail = (
+                        f"cannot judge commit {commit[:12]} in this clone ({err}); review is unmarked"
+                    )
+                else:
+                    receipts_before = _load_receipts(common_dir, machine=resolved_machine)
+                    mark_kind, to_mark, mark_detail = _collect_receipts_to_mark(
+                        sandbox, common_dir, commit, base, machine=resolved_machine
+                    )
+                    if mark_kind != "marked" or not to_mark:
+                        no_mark_kind = mark_kind
+                        no_mark_detail = mark_detail
+                    else:
+                        timestamp = _now_utc()
+                        for rid in to_mark:
+                            _write_json_atomic(
+                                reviews_dir / f"{rid}.withdrawn.json",
+                                {"id": rid, "reason": reason, "at": timestamp},
+                            )
+                            marked_written.append(rid)
+
+                        # Step 3 (What it reaches): judge every other green open PR head with and without marks.
+                        try:
+                            open_prs = server.open_heads()
+                        except Exception as exc:
+                            if _is_error(exc, "Unread"):
+                                return reply(
+                                    "unread",
+                                    marked=marked_written,
+                                    failed=failed,
+                                    msg=f"open_heads failed: {exc}",
+                                )
+                            raise
+
+                        green_heads: list[str] = []
+                        seen_heads: set[str] = {commit}
+                        for entry in open_prs:
+                            head_oid = entry.get("head")
+                            if (
+                                entry.get("verdict") == "success"
+                                and isinstance(head_oid, str)
+                                and head_oid not in seen_heads
+                            ):
+                                seen_heads.add(head_oid)
+                                green_heads.append(head_oid)
+
+                        receipts_after = _load_receipts(common_dir, machine=resolved_machine)
+                        for head_oid in green_heads:
+                            if not sandbox.is_commit(head_oid):
+                                not_judged.append(head_oid)
+                                continue
+                            h_status, h_base, _h_err = _resolve_base_with_server(
+                                sandbox, branch, head_oid, server
+                            )
+                            if h_status == "unread":
+                                return reply(
+                                    "unread",
+                                    marked=marked_written,
+                                    failed=failed,
+                                    kept=kept,
+                                    not_judged=not_judged,
+                                    pointers=pointers,
+                                    msg=f"compare failed for open head {head_oid[:12]}",
+                                )
+                            if h_status != "ok" or h_base is None:
+                                not_judged.append(head_oid)
+                                continue
+                            cov_before = _evaluate_covers(sandbox, receipts_before, head_oid, h_base)
+                            cov_after = _evaluate_covers(sandbox, receipts_after, head_oid, h_base)
+                            if cov_before.covered and not cov_after.covered:
+                                to_fail.append(head_oid)
+                            elif cov_before.covered and cov_after.covered:
+                                kept.append(head_oid)
+                            else:
+                                not_judged.append(head_oid)
+
+    for head_oid in to_fail:
+        try:
+            server.post_status(head_oid, "failure", fail_desc)
+        except Exception as exc:
+            if _is_error(exc, "NotFound"):
+                not_judged.append(head_oid)
+                continue
+            if _is_error(exc, "Unread"):
+                return reply(
+                    "unread",
+                    marked=marked_written,
+                    failed=failed,
+                    kept=kept,
+                    not_judged=not_judged,
+                    pointers=pointers,
+                    msg=f"post_status(failure) failed for {head_oid[:12]}: {exc}",
+                )
+            raise
+        failed.append(head_oid)
+
+    ptr_err = _fetch_pointers(server, not_judged, pointers)
+    if ptr_err is not None:
+        return reply(
+            "unread",
+            marked=marked_written,
+            failed=failed,
+            kept=kept,
+            not_judged=not_judged,
+            pointers=pointers,
+            msg=ptr_err,
+        )
+
+    # Step 4 (What it reads back): verify failure is newest verify/verdict on every commit in `failed`.
+    rb_err, unconfirmed_heads, commit_prior_pointer = _readback_failed(
+        server, failed, commit, fail_desc, need_prior_pointer=(not marked_written)
+    )
+    if rb_err is not None:
+        return reply(
+            "unread",
+            marked=marked_written,
+            failed=failed,
+            kept=kept,
+            not_judged=not_judged,
+            pointers=pointers,
+            msg=rb_err,
+        )
+    if unconfirmed_heads:
+        return reply(
+            "unconfirmed",
+            marked=marked_written,
+            failed=failed,
+            kept=kept,
+            not_judged=not_judged,
+            pointers=pointers,
+            msg=f"readback did not show failure on: {', '.join(h[:12] for h in unconfirmed_heads)}",
+        )
+
+    if not marked_written:
+        msg = no_mark_detail
+        if no_mark_kind == "uncovered" and commit_prior_pointer:
+            msg = f"{msg}; review pointer: {commit_prior_pointer}"
+        return reply(
+            "withdrawn",
+            marked=[],
+            failed=failed,
+            kept=kept,
+            not_judged=not_judged,
+            pointers=pointers,
+            msg=msg,
+        )
+
+    return reply(
+        "withdrawn",
+        marked=marked_written,
+        failed=failed,
+        kept=kept,
+        not_judged=not_judged,
+        pointers=pointers,
+        msg=f"marked {len(marked_written)} receipt(s), failed {len(failed)} commit(s)",
+    )
+
+
+# --- CLI wrappers (step 7 reporting and exit codes) -------------------------------
+
+
+def _classify_branch_rules(rules: list[dict]) -> tuple[str, str]:
+    queue = "yes" if any(isinstance(r, dict) and r.get("type") == "merge_queue" for r in rules) else "no"
+    required = "no"
+    for r in rules:
+        if not isinstance(r, dict) or r.get("type") != "required_status_checks":
+            continue
+        checks = (r.get("parameters") or {}).get("required_status_checks") or []
+        if any(isinstance(c, dict) and c.get("context") == CONTEXT for c in checks):
+            required = "yes"
+            break
+    return queue, required
+
+
+def _build_real_server(
+    clone: str,
+    *,
+    verdict_app_path: str | None = None,
+    urlopen=urllib.request.urlopen,
+) -> tuple[str | None, GitHubServer | None, str | None]:
+    url = GitPort.origin_url(clone)
+    repo = parse_github_repo(url)
+    if not repo:
+        return None, None, f"cannot parse GitHub owner/repo from remote.origin.url ({url or 'missing'})"
+    try:
+        token, identity_override = TokenPort.resolve(
+            repo, verdict_app_path=verdict_app_path, urlopen=urlopen
+        )
+    except (ConfigError, Unread) as exc:
+        return repo, None, str(exc)
+    return repo, GitHubServer(repo, token, identity_override=identity_override, urlopen=urlopen), None
+
+
+def publish_cli(
+    clone: str,
+    commit: str | None = None,
+    *,
+    server=None,
+    repo: str | None = None,
+    machine: str | None = None,
+    verdict_app_path: str | None = None,
+    urlopen=urllib.request.urlopen,
+) -> tuple[int, list[str]]:
+    """CLI publish: steps 1-7 with landing-v2.md §5 exit codes (0, 2, 3, 4, 5)."""
+    if server is None:
+        repo, server, err = _build_real_server(
+            clone, verdict_app_path=verdict_app_path, urlopen=urlopen
+        )
+        if err or server is None or repo is None:
+            return 2, [f"verdict=unread reason={err}"]
+    else:
+        repo = repo or getattr(server, "repo", None) or parse_github_repo(GitPort.origin_url(clone)) or "unknown/repo"
+
+    answer, head, branch, open_head_prs, nearest_diff, is_404 = _publish_core(
+        clone, commit or "", server, machine=machine
+    )
+    outcome = answer["outcome"]
+
+    if outcome == "published":
+        assert head is not None
+        how = answer.get("how") or "reviewed"
+        lines: list[str] = []
+        queue_val = "unread"
+        req_val = "unread"
+        rules_ok = False
+        rules_err = ""
+        if branch and hasattr(server, "branch_rules"):
+            try:
+                rules = server.branch_rules(branch)
+                queue_val, req_val = _classify_branch_rules(rules)
+                rules_ok = True
+            except Exception as exc:
+                if _is_error(exc, "Unread") or _is_error(exc, "NotFound"):
+                    rules_err = str(exc)
+                else:
+                    raise
+        else:
+            rules_err = "branch rules port unavailable"
+
+        first = (
+            f"verdict=published repo={repo} commit={head} base={branch or '-'} how={how} "
+            f"queue={queue_val} required={req_val}"
+        )
+        if not rules_ok and rules_err:
+            first += f" reason={rules_err}"
+        lines.append(first)
+        if rules_ok and branch:
+            for pr in open_head_prs:
+                if pr.get("base") == branch and pr.get("number"):
+                    lines.append(
+                        f"merge: gh pr merge {pr['number']} -R {repo} --squash --match-head-commit {head}"
+                    )
+        return 0, lines
+
+    if outcome == "refused":
+        lines = [f"verdict=refused repo={repo} commit={head or commit or 'HEAD'} reason={answer['reason']}"]
+        if is_404:
+            push_url = GitPort.push_url(clone)
+            if push_url:
+                lines.append(f"push_url={push_url}")
+        nearest_id, diff_paths = nearest_diff
+        if nearest_id and diff_paths:
+            lines.append(f"differs from nearest receipt {nearest_id} ({len(diff_paths)} path(s)):")
+            for p in diff_paths[:50]:
+                lines.append(f"  {p}")
+            if len(diff_paths) > 50:
+                lines.append(f"  ... and {len(diff_paths) - 50} more")
+        return 3, lines
+
+    if outcome == "withdrawn":
+        return 4, [f"verdict=withdrawn repo={repo} commit={head or commit or 'HEAD'} reason={answer['reason']}"]
+
+    if outcome == "unconfirmed":
+        return 5, [
+            f"verdict=unconfirmed repo={repo} commit={head or commit or 'HEAD'} "
+            f"reason={answer['reason']}; the status may be posted; run `publish` again"
+        ]
+
+    return 2, [f"verdict=unread repo={repo} commit={head or commit or 'HEAD'} reason={answer['reason']}"]
+
+
+def withdraw_cli(
+    clone: str,
+    commit_rev: str,
+    reason: str,
+    *,
+    server=None,
+    repo: str | None = None,
+    machine: str | None = None,
+    verdict_app_path: str | None = None,
+    urlopen=urllib.request.urlopen,
+) -> tuple[int, list[str]]:
+    """CLI withdraw: landing-v2.md §8 with exit codes (0, 2, 3, 5)."""
+    if not reason or not reason.strip():
+        return 2, ["refused: --reason must be non-empty"]
+    oid = commit_rev if _is_full_oid(commit_rev) else GitPort.resolve_commit(clone, commit_rev)
+    if not oid:
+        return 3, [f"withdraw=refused commit={commit_rev} reason=invalid or unknown commit id"]
+
+    if server is None:
+        repo, server, err = _build_real_server(
+            clone, verdict_app_path=verdict_app_path, urlopen=urlopen
+        )
+        if err or server is None or repo is None:
+            return 2, [f"withdraw=unread commit={oid} reason={err}"]
+    else:
+        repo = repo or getattr(server, "repo", None) or parse_github_repo(GitPort.origin_url(clone)) or "unknown/repo"
+
+    answer = withdraw(clone, oid, reason, server, machine=machine)
+    outcome = answer["outcome"]
+    lines = [
+        f"withdraw={outcome} repo={repo} commit={oid} "
+        f"marked={','.join(answer['marked']) or '-'} "
+        f"failed={','.join(h[:12] for h in answer['failed']) or '-'} "
+        f"kept={','.join(h[:12] for h in answer['kept']) or '-'} "
+        f"not_judged={','.join(h[:12] for h in answer['not_judged']) or '-'}"
+    ]
+    if answer["reason"]:
+        lines.append(f"reason: {answer['reason']}")
+    for h in answer["not_judged"]:
+        ptr = answer["pointers"].get(h, "")
+        lines.append(f"not_judged {h}: {ptr or '(no verify/verdict description)'}")
+
+    if outcome == "withdrawn":
+        return 0, lines
+    if outcome == "refused":
+        return 3, lines
+    if outcome == "unconfirmed":
+        return 5, lines
+    return 2, lines

@@ -5,10 +5,6 @@ where main requires the merge queue, **the queue's required check, which is the
 proof**. Through the queue, landing runs that same check once more, on the PR merged
 with current main. Nothing is dispatched for a PR head.
 
-`<REPO>` is the `<owner>/<name>` in `git remote get-url origin`, the repository every
-push here goes to. Every `gh` call and script below names it (`-R <REPO>`,
-`repos/<REPO>/…`, `--repo <REPO>`), so none reads gh's default repository.
-
 ## 1. Which command
 
 Read this checkout's own `package.json` (never a remote branch's):
@@ -41,33 +37,29 @@ body's validation evidence names the command, the commit it ran on and its resul
 
 ## 3. Integrating main
 
-Read `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode --repo <REPO>` once for the
-landing.
+`verify-state.py publish` prints `queue=yes|no` from the default branch's active rules.
 
-- **Through the merge queue** (`0` `merge_queue=required`): landing integrates main
-  once, when the head lacks current main, and runs the check of section 1 on that
-  merged tree before the PR enters the queue (ship, "Before (a)"). VERIFY's run saw
-  the PR on its own base; this one sees what main gained since, which is where a red
-  group that discards every group behind it comes from. A head that fails it is
-  fixed, never queued. Skipped when the approval is the owner's GitHub review,
-  which a new head would spend. Any other integration of main runs **no new check**
-  when it is
-  - a clean merge (`verify-state.py integrate` exits `0`), or
+- **Through the merge queue** (`queue=yes`): landing integrates main once, when the
+  head lacks current main, and runs the check of section 1 on that merged tree before
+  the PR enters the queue (`/ship` step 1). VERIFY's run saw the PR on its own base;
+  this one sees what main gained since, which is where a red group that discards every
+  group behind it comes from. A head that fails it is fixed, never queued. Skipped when
+  the approval is only the owner's GitHub review, which a new head would spend. Any
+  other integration of main runs **no new check** when it is
+  - a clean merge (`publish` accepts it under rule 2 without another review), or
   - conflict-only: its only change beyond git's merge is a resolution that keeps both
-    sides (an index line, a generated file, adjacent edits). It still gets the
-    integration review `integrate` asks for (`verify-state.py review-start
-    --integration`).
+    sides. It still gets an integration review (`verify-state.py review-start
+    --integration`) before `publish` accepts it.
 
   The queue's required check builds the PR on current main and proves that merge
   result before main moves. A red queue entry is fixed on the branch and queued
   again. A resolution that writes new code to make the two sides work together is
-  author work: treat it as a fix (VERIFY step 4).
-- **Directly** (`1` `merge_queue=none`, or a direct push to main): nothing else
-  proves the merge result, so the merged tree is checked once after the
-  integration, with the command of section 1.
-- `2`: GitHub could not be read. Report it and STOP; never guess.
+  author work: treat it as a fix (VERIFY step 4, `review-start --delta --from <merge>`).
+- **Directly** (`queue=no`): nothing else proves the merge result, so the merged tree
+  is checked once after the integration, with the command of section 1.
+- **`queue=unread`**: GitHub could not be read; run `publish` again before deciding.
 
 ## 4. What stays
 
-VERIFY's independent review and runtime verification, `verify-state.py`'s binding of
-the verdict to the exact contents, and the merge queue's required check.
+VERIFY's independent review and runtime verification, `verify-state.py publish`'s
+server-backed `verify/verdict` status, and the merge queue's required check.

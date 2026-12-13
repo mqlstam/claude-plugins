@@ -162,7 +162,7 @@ reasoned rejection unless you can show the scenario still happens.
 
 ## End the review
 
-Your verdict is what the VERIFY verdict is made from: the author cannot record one
+Your verdict is what the VERIFY verdict is made from: the author cannot publish one
 without it. As your last step, after the report, run the command the review request
 gave, with your verdict and who you are:
 
