@@ -24,8 +24,9 @@ production (`/promote`, `/release`, `/hotfix`) need their own approval.
 
 1. **Only main, in the primary checkout.** Otherwise STOP and use /ship from the
    feature branch. Never switch branches in a shared tree. If nothing changed, STOP.
-   **Which landing path:** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode`;
-   it prints `repo=<REPO>`, which step 7's waits and `dequeue` take as `--repo <REPO>`.
+   **Which landing path:** `<REPO>` is the `<owner>/<name>` in `git remote get-url
+   origin`, where step 7 pushes; every script here takes it as `--repo <REPO>`.
+   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode --repo <REPO>`.
    `1` `merge_queue=none` → push to main (step 7). `0` `merge_queue=required` →
    GitHub refuses every push to main (`GH013 … Changes must be made through the
    merge queue`), so step 7 lands through a PR instead. `2` → GitHub could not be

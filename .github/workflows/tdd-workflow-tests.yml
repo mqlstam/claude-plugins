@@ -1,0 +1,37 @@
+# The plugin's suite on both systems it runs on. A merge here is the rollout to every
+# machine (marketplace autoUpdate), and 1.22.3 merged after running on Linux only: two
+# of its tests failed on macOS (fixed in 1.22.4). No secrets; read-only token.
+name: tdd-workflow tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    # The suite takes under a minute on a laptop; ten leaves room for a slow runner and
+    # ends a hung test instead of GitHub's six hours.
+    timeout-minutes: 10
+    steps:
+      # GitHub's own checkout, pinned to the commit of v7.0.1.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Identity for the tests' own git commits
+        run: |
+          git config --global user.name "tdd-workflow tests"
+          git config --global user.email "tests@invalid"
+      - name: Suite
+        run: |
+          python3 --version
+          openssl version
+          python3 -m unittest discover -s tdd-workflow/scripts/tests

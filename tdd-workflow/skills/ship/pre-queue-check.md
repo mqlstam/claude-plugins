@@ -37,7 +37,8 @@ body's validation evidence names the command, the commit it ran on and its resul
 
 ## 3. Integrating main
 
-Read `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode` once for the landing.
+Read `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode --repo <REPO>` once for the
+landing (`<REPO>` as ship step 4 takes it).
 
 - **Through the merge queue** (`0` `merge_queue=required`): landing integrates main
   once, when the head lacks current main, and runs the check of section 1 on that

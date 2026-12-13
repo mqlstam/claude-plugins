@@ -34,7 +34,12 @@ class Checkouts(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.mkdtemp()
+        # Everything is built under a symlink to the real directory, as macOS's temp
+        # directory is (/var/folders -> /private/var/folders): git writes the resolved
+        # form into `.git` files, a command names the other.
+        cls.real = tempfile.mkdtemp()
+        cls.tmp = cls.real + ".link"
+        os.symlink(cls.real, cls.tmp)
         home = os.path.join(cls.tmp, "home")
         cls.primary = os.path.join(home, "Endoxia")
         cls.lane = os.path.join(home, ".t3", "worktrees", "Endoxia", "lane")
@@ -58,7 +63,8 @@ class Checkouts(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         sr.SCRATCH_ROOTS = cls.saved
-        shutil.rmtree(cls.tmp)
+        os.unlink(cls.tmp)
+        shutil.rmtree(cls.real)
 
     def refusal(self, command, cwd=None):
         return sr.refusal(command, cwd or self.lane, sr.Resolver(GUARDED))
@@ -81,14 +87,36 @@ class PrimaryCheckoutTest(Checkouts):
     def test_the_checkouts_are_read_from_git_files(self):
         r = sr.Resolver(GUARDED)
         lane, own, clone, primary = (r.checkout(p) for p in (self.lane, self.own, self.clone, self.primary))
-        self.assertEqual((lane.root, lane.primary, lane.guarded), (self.lane, self.primary, True))
+        real = os.path.realpath
+        self.assertEqual((lane.root, lane.primary, lane.guarded), (real(self.lane), real(self.primary), True))
+        self.assertEqual(primary.root, real(self.primary), "one form for the path given and what git wrote")
         self.assertTrue(primary.is_primary)
         self.assertFalse(lane.is_primary or own.is_primary)
         self.assertFalse(clone.is_primary, "a separate clone under a scratch root is no one else's primary")
         self.assertTrue(clone.guarded, "an scp-style remote names the repository too")
         self.assertFalse(r.checkout(self.other).guarded)
         os.makedirs(os.path.join(self.primary, "packages", "core"), exist_ok=True)
-        self.assertEqual(r.checkout(os.path.join(self.primary, "packages", "core")).root, self.primary)
+        self.assertEqual(r.checkout(os.path.join(self.primary, "packages", "core")).root, real(self.primary))
+
+    def test_the_agents_own_clone_by_its_resolved_path_is_its_own(self):
+        r = sr.Resolver(GUARDED)
+        # The agent's own clone named by its resolved path is still under the scratch root
+        # (named through the link): its own, and no one's primary. Before: a refusal there.
+        self.assertFalse(r.checkout(os.path.realpath(self.clone)).is_primary)
+        self.allowed("git switch -c x", cwd=os.path.realpath(self.clone))
+
+    def test_the_primary_reached_through_a_scratch_link_is_still_the_primary(self):
+        # Before: a missed refusal.
+        r = sr.Resolver(GUARDED)
+        link = os.path.join(os.path.dirname(self.clone), "primary-link")
+        os.symlink(self.primary, link)
+        try:
+            self.assertTrue(r.checkout(link).is_primary)
+            self.refused("git switch main", cwd=link, word="primary checkout")
+            self.refused(f"rm -rf {self.lane}/", cwd=link)
+            self.refused(f"rm -rf {os.path.realpath(self.lane)}", cwd=link)
+        finally:
+            os.unlink(link)
 
     def test_moving_or_discarding_in_the_primary_checkout_is_refused(self):
         for command in ("git switch -c hotfix/x abc123", "git switch main", "git checkout -b x",

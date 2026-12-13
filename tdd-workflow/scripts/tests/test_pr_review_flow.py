@@ -115,7 +115,7 @@ class LandsExactlyTheReviewedHeadTest(unittest.TestCase):
 
     def test_version(self):
         manifest = json.loads(read(os.path.join(ROOT, ".claude-plugin", "plugin.json")))
-        self.assertEqual(manifest["version"], "1.22.3")
+        self.assertEqual(manifest["version"], "1.22.4")
 
 
 class AppSetupDocTest(unittest.TestCase):

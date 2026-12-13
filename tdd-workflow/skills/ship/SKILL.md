@@ -82,10 +82,11 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
      in the bullet above (when its sole approval is a GitHub review of the older head, it STOPS).
      Never land a head no verdict covers.
 
-4. **Which landing path.** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode`
-   reads main's active rules on GitHub. It prints `repo=<REPO>`: every
-   `wait-mergeable.py`, `await` and `dequeue` below takes `--repo <REPO>`, so it reads
-   the PR's own repository and never gh's default one:
+4. **Which landing path.** `<REPO>` is the `<owner>/<name>` in `git remote get-url
+   origin`, the repository every push here goes to; every script below takes it as
+   `--repo <REPO>`, so none reads gh's default repository.
+   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode --repo <REPO>` reads main's
+   active rules on GitHub:
    - `0` `merge_queue=required` → land through the queue: "Land through the merge
      queue" below replaces steps 4 to 6, then continue at (7).
    - `1` `merge_queue=none` → land directly, steps 4 to 6 as they stand.
@@ -169,7 +170,7 @@ more than its own run: GitHub discards every group behind it, and the PR queues
 again after its fix. VERIFY's check ran on the PR's own base, so it cannot see a
 clash with what main gained since (Endoxia, 2026-11-28..12-06: 58 of 83 red groups
 were the PR's own fault or such a clash).
-- `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py queued <PR>`. `0` → the PR
+- `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py queued <PR> --repo <REPO>`. `0` → the PR
   is already queued (a /ship run again after (c) stopped): never push to it; go to
   (c). `2` → run it again once; a second `2`, report it and STOP. `1` → go on.
 - The approval is the owner's GitHub review of `<SHA>`: go to (a). A new head would

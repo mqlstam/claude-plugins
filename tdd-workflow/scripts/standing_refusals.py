@@ -38,6 +38,7 @@ machine are left alone: their sessions keep their own habits.
 """
 from __future__ import annotations
 
+import functools
 import itertools
 import json
 import os
@@ -50,9 +51,10 @@ from shell_text import inert_regions, mask_inert, simple_commands
 HOME = os.path.expanduser("~")
 # Directories that hold what an agent makes for itself: a checkout or worktree there
 # is its own. `~/scratch` is the convention the repository's sweep reads; the rest
-# are the system's temporary and cache roots.
+# are the system's temporary and cache roots. Listed in any form: they are compared
+# canonically (`_canon`), so macOS's /tmp and /var/folders are their /private targets.
 SCRATCH_ROOTS = tuple(os.path.join(p, "") for p in (
-    os.path.join(HOME, "scratch"), os.path.join(HOME, ".cache"), "/tmp", "/private/tmp", "/var/folders"))
+    os.path.join(HOME, "scratch"), os.path.join(HOME, ".cache"), "/tmp", "/var/folders"))
 _CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "release-approval-gate.json")
 
 
@@ -68,7 +70,16 @@ _REMOTE_URL = re.compile(r"^\s*url\s*=\s*(\S+)", re.M)
 _REPO_NAME = re.compile(r"[:/]([\w.-]+/[\w.-]+?)(?:\.git)?/?$")
 
 
+def _canon(path: str) -> str:
+    """The one form a path takes inside the resolver: absolute, symlinks resolved. git
+    writes resolved paths into `.git` files and `commondir`; a path given by a command
+    or the harness need not be resolved (macOS's /var/folders is /private/var/folders).
+    Every comparison of checkouts and roots is made in this form."""
+    return os.path.realpath(path)
+
+
 class Checkout(NamedTuple):
+    """Both paths are canonical (`_canon`)."""
     root: str  # the working tree's top directory
     primary: str  # the working tree of the repository's primary checkout
     guarded: bool
@@ -80,8 +91,14 @@ class Checkout(NamedTuple):
         return self.root == self.primary and not _is_scratch(self.root)
 
 
+@functools.lru_cache(maxsize=4)
+def _canon_roots(roots: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(os.path.join(_canon(r), "") for r in roots)
+
+
 def _is_scratch(path: str) -> bool:
-    return os.path.join(path, "").startswith(SCRATCH_ROOTS)
+    """`path` (canonical) lies under a scratch root."""
+    return os.path.join(path, "").startswith(_canon_roots(SCRATCH_ROOTS))
 
 
 class Resolver:
@@ -101,7 +118,7 @@ class Resolver:
         return self._cache[path]
 
     def _read(self, path: str) -> Checkout | None:
-        d = os.path.abspath(path)
+        d = _canon(path)
         while True:
             dot = os.path.join(d, ".git")
             if os.path.isdir(dot):
@@ -110,11 +127,11 @@ class Resolver:
                 try:
                     with open(dot) as f:
                         gitdir = f.read().split("gitdir:", 1)[1].strip()
-                    gitdir = os.path.join(d, gitdir)
+                    gitdir = _canon(os.path.join(d, gitdir))
                     common = gitdir
                     if os.path.isfile(os.path.join(gitdir, "commondir")):
                         with open(os.path.join(gitdir, "commondir")) as f:
-                            common = os.path.normpath(os.path.join(gitdir, f.read().strip()))
+                            common = _canon(os.path.join(gitdir, f.read().strip()))
                 except (OSError, IndexError):
                     return None
                 primary = os.path.dirname(common) if os.path.basename(common) == ".git" else common
@@ -636,7 +653,7 @@ def worktree_rm_rule(cmd: Cmd, resolver: Resolver) -> str | None:
         if not path or (os.path.islink(path) and not a.endswith("/")):
             continue
         co = resolver.checkout(path) if os.path.isdir(path) else None
-        if co and co.guarded and co.root == path:
+        if co and co.guarded and co.root == _canon(path):
             return _FORCED_REMOVAL.format(what=f"`rm {' '.join(args)}`")
     return None
 

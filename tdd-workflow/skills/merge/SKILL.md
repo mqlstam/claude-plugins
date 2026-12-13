@@ -70,12 +70,12 @@ PR: the queue proves the merge result before main moves.
    inspecting the new remote head and validating the integrated tree; never force
    the push. Keep this PR; do not create another one.
 
-   **Which landing path.** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode`
+   **Which landing path.** `<REPO>` is the `<owner>/<name>` in `git remote get-url
+   origin`; every script below takes it as `--repo <REPO>`, so none reads gh's default
+   repository. `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode --repo <REPO>`
    reads main's active rules: `0` `merge_queue=required` → "Through the merge
    queue" below replaces steps 2 to 4; `1` `merge_queue=none` → steps 2 to 4 as
-   they stand; `2` → GitHub could not be read: report it and STOP, never guess. It
-   prints `repo=<REPO>`: every `wait-mergeable.py`, `await` and `dequeue` below takes
-   `--repo <REPO>`.
+   they stand; `2` → GitHub could not be read: report it and STOP, never guess.
 
 2. **Wait for GitHub to settle its mergeability**, in the background
    (`run_in_background: true`), and act on the completion notification (its
