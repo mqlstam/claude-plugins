@@ -927,7 +927,8 @@ def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | No
 _UNREADABLE = ("{what} would run in a directory this guard cannot read ({form}), and it moves or discards a "
                "checkout or removes a worktree, so it may act on the primary checkout every lane shares. Put "
                "the directory in the command itself ({instead}) and run it as a command of its own, or after "
-               "`cd` only to literal paths")
+               "`cd` only to literal paths. A directory computed in the same line (`D=$(mktemp -d); cd $D`) "
+               "cannot be read: make it in one call and name its literal path in the next")
 
 
 # Why only these two (owner, 2026-12-12): git already refuses what would overwrite
