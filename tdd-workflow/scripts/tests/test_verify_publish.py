@@ -930,6 +930,86 @@ class NamedTestsSection11Test(unittest.TestCase):
             w = _run_world(fn)
             self.assertEqual(w.problems, [])
 
+    def test_description_keeps_the_place(self):
+        # §5 step 5 & INTERFACE.md §4: whole when it fits; else path cut from left down to
+        # MIN_PATH_TAIL (24); if still too long, reader name cut from right as `<start>...`;
+        # only an overlong host falls back to a plain 140-char cut.
+        rid = "0123456789abcdef"
+        long_path = "/Users/miquelstam/worktrees/Endoxia/t3-d455f0cd/repo-step1/.git"
+        short_path = "/tmp/repo/.git"
+        long_reader = "attested:openrouter-enterprise:anthropic/claude-opus-4.6-thinking:tier-max-extended-2026:req-99"
+        long_reader_kind = vv._reviewer_kind(long_reader)
+
+        def make_receipts(reviewer: str):
+            return {
+                rid: vv._Receipt(
+                    id=rid,
+                    kind="full",
+                    base="b" * 40,
+                    tree="a" * 40,
+                    predecessor=None,
+                    merge=None,
+                    parents=(),
+                    verdict="READY",
+                    reviewer=reviewer,
+                    ended="2026-12-13T00:00:00Z",
+                )
+            }
+
+        # 1. Short case: unchanged, whole.
+        short_desc = vv._format_publish_description(
+            "reviewed", [rid], make_receipts("native"), "desktop", short_path
+        )
+        self.assertEqual(short_desc, f"reviewed; review {rid}; native @ desktop:{short_path}")
+
+        # 2. Long reader name (would leave < 24 chars of path under old code):
+        #    <= 140 chars, holds ` @ desktop:`, ends with `...` + last 24 chars of path, reader ends with `...`.
+        desc = vv._format_publish_description(
+            "reviewed integration", [rid], make_receipts(long_reader), "desktop", long_path
+        )
+        self.assertLessEqual(len(desc), vv.DESCRIPTION_LIMIT)
+        self.assertIn(" @ desktop:", desc)
+        before_place, after_place = desc.split(" @ desktop:", 1)
+        self.assertEqual(after_place, f"...{long_path[-24:]}")
+        self.assertTrue(before_place.endswith("..."), before_place)
+        self.assertIn(long_reader_kind[:16], before_place)
+
+        # 3. Long reader name with a short path (< 24 chars): keeps the whole path (no `...` on path).
+        desc_short_path = vv._format_publish_description(
+            "reviewed integration", [rid], make_receipts(long_reader), "desktop", short_path
+        )
+        self.assertLessEqual(len(desc_short_path), vv.DESCRIPTION_LIMIT)
+        before_s, after_s = desc_short_path.split(" @ desktop:", 1)
+        self.assertEqual(after_s, short_path)
+        self.assertTrue(before_s.endswith("..."), before_s)
+
+        # 4. Path cut alone suffices (tail >= 24): reader name stays whole.
+        mid_reader = "attested:gemini:gemini-4-neon:req-1"
+        deep_path = "/var/folders/ab/cd/ef/gh/ij/kl/mn/op/qr/st/uv/wx/yz/endoxia-worktree/.git"
+        desc_mid = vv._format_publish_description(
+            "reviewed", [rid], make_receipts(mid_reader), "desktop", deep_path
+        )
+        self.assertLessEqual(len(desc_mid), vv.DESCRIPTION_LIMIT)
+        before_m, after_m = desc_mid.split(" @ desktop:", 1)
+        self.assertEqual(before_m, f"reviewed; review {rid}; attested:gemini:gemini-4-neon")
+        self.assertTrue(after_m.startswith("..."))
+        self.assertGreaterEqual(len(after_m) - 3, 24)
+        self.assertTrue(deep_path.endswith(after_m[3:]))
+
+        # 5. "No changes from base" form (no reader name): cuts path down to >= 24, plain cut only on huge host.
+        desc_empty = vv._format_publish_description(
+            "reviewed", [], {}, "desktop", "/x" * 60 + "/repo/.git"
+        )
+        self.assertLessEqual(len(desc_empty), vv.DESCRIPTION_LIMIT)
+        _, after_e = desc_empty.split(" @ desktop:", 1)
+        self.assertTrue(after_e.startswith("..."))
+        self.assertGreaterEqual(len(after_e) - 3, 24)
+
+        desc_huge_host = vv._format_publish_description(
+            "reviewed", [rid], make_receipts(long_reader), "h" * 130, long_path
+        )
+        self.assertEqual(len(desc_huge_host), vv.DESCRIPTION_LIMIT)
+
     def test_empty_commit_on_covered_head(self):
         def flow(w: World):
             a = w.change(w.base, "A", {"f": "v1"})
