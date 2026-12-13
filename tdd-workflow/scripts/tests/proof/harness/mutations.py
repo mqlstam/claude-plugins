@@ -498,7 +498,8 @@ MUTATIONS = {
 # numbers and fixed cases' names. The first of each was found by `run.py --seeds ...
 # --mutation NAME --first`; section 6 pins the seed lists of receipt-believed-anywhere,
 # withdraw-own-receipts and withdraw-reads-back-once, and seed 422 is the cut-off class's
-# own history for publish-leaves-overwritten. Held by `run.py --regressions` and the unit run.
+# own history for publish-leaves-overwritten. Held by `run.py --regressions --mutation all`,
+# the proof workflow's mutations job.
 WITNESSES = {
     "tree-binds": (0,),
     "tracking-ref-base": (5,),

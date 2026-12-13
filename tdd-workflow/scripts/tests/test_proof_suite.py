@@ -1,15 +1,17 @@
 """The property suite (proof/) inside the unit run.
 
 Every fixed case is judged on verify_verdict.py as it is, with its renamed replay and, for
-the cut-off class, every cut of it. Every mutation of INTERFACE.md section 6 applies to a
-copy of the rule and turns each of its pinned worlds red while the rule keeps that world
-green. The seed range runs in .github/workflows/tdd-workflow-proof.yml, in shards the
-runner plans; what that job's verdict rests on is held here too."""
+the cut-off class, every cut of it, on both systems. The seed range and every mutation's
+pinned worlds run in .github/workflows/tdd-workflow-proof.yml, the range in shards the
+runner plans; what those jobs' verdicts rest on, and when that workflow runs at all, is
+held here."""
 
+import ast
 import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -47,19 +49,6 @@ class ProofSuiteTest(unittest.TestCase):
             with self.subTest(case=name):
                 world = run.judge(name, build, rule, rename=True)
                 self.assertEqual(self.ordinary(world), [])
-
-    def test_every_mutation_is_red_on_its_pinned_worlds(self):
-        rule = mutations.load(None)
-        for name in mutations.MUTATIONS:
-            with self.subTest(mutation=name):
-                mutant = mutations.load(name)  # DoesNotApply names the replacement
-                self.assertTrue(mutations.WITNESSES.get(name), f"{name} has no pinned world")
-                for witness in mutations.WITNESSES[name]:
-                    world, build = run.world_of(witness)
-                    red = run.judge(world, build, mutant, rename=False)
-                    self.assertTrue(self.ordinary(red), f"{name} is green on {witness}")
-                    green = run.judge(world, build, rule, rename=False)
-                    self.assertEqual(green.problems, [], f"the rule is red on {witness}")
 
 
 class SeedRangeJobTest(unittest.TestCase):
@@ -161,6 +150,199 @@ class SeedRangeJobTest(unittest.TestCase):
         status, summary = self.shard("3-4", [(3, broken), (4, self.quiet)])
         self.assertEqual(status, 2)
         self.assertIn("planted harness error", summary)
+
+
+class RegressionsJobTest(unittest.TestCase):
+    """The proof workflow's mutations job runs `--regressions --mutation all`: red when a
+    replacement does not apply exactly once, a mutation has no pinned world, a mutation is
+    green on one of its pinned worlds, or the rule is red on one; green when every mutation
+    is red on each of its pinned worlds and the rule green on each, which its summary says.
+    Planted mutations and worlds stand in for section 6's."""
+
+    PLANTED = "planted-mutation"
+
+    def setUp(self):
+        saved = os.environ.copy()
+
+        def restore():
+            os.environ.clear()
+            os.environ.update(saved)
+
+        self.addCleanup(restore)
+        run.isolate()
+        self.rule = mutations.load(None)
+        # A replacement that applies and changes nothing the rule does: its first line again.
+        first = mutations.RULE.read_text(encoding="utf-8").splitlines(keepends=True)[0]
+        self.harmless = [(first, first + "# planted\n")]
+        for patcher in (mock.patch.dict(mutations.MUTATIONS), mock.patch.dict(mutations._loaded)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def caught(self, world):
+        """Red under the mutation, green on the rule as it is: a pinned world that holds."""
+        if world.rule is not self.rule:
+            world.red("planted: red under the mutation")
+
+    @staticmethod
+    def quiet(world):
+        pass
+
+    @staticmethod
+    def always_red(world):
+        world.red("planted: red on the rule too")
+
+    def regress(self, replacements, witnesses):
+        """Run the job's command over the planted mutation: the exit status and summary."""
+        mutations.MUTATIONS[self.PLANTED] = replacements
+        worlds = {"caught": self.caught, "quiet": self.quiet, "always-red": self.always_red}
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary.md"
+            argv = ["run.py", "--regressions", "--mutation", "all", "--summary", str(summary)]
+            with mock.patch.object(sys, "argv", argv):
+                args = run.arguments()
+            with contextlib.redirect_stdout(io.StringIO()):
+                status = run.regressions(args, [self.PLANTED], witnesses=witnesses,
+                                         resolve=lambda name: (name, worlds[name]))
+            return status, summary.read_text()
+
+    def test_a_mutation_red_on_every_pinned_world_leaves_the_job_green(self):
+        status, summary = self.regress(self.harmless, {self.PLANTED: ("caught",)})
+        self.assertEqual(status, 0)
+        self.assertIn("1 mutations: 1 red on every pinned world, 0 not. 1 distinct pinned "
+                      "worlds judged, the rule green on 1.", summary)
+        self.assertIn(f"| `{self.PLANTED}` | caught | red on every pinned world |", summary)
+
+    def test_a_mutation_green_on_a_pinned_world_turns_the_job_red(self):
+        status, summary = self.regress(self.harmless, {self.PLANTED: ("caught", "quiet")})
+        self.assertEqual(status, 1)
+        self.assertIn(f"| `{self.PLANTED}` | caught, quiet | green on quiet |", summary)
+        self.assertIn(f"--regressions --mutation {self.PLANTED}`", summary)
+
+    def test_the_rule_red_on_a_pinned_world_turns_the_job_red(self):
+        status, summary = self.regress(self.harmless, {self.PLANTED: ("caught", "always-red")})
+        self.assertEqual(status, 1)
+        self.assertIn("the rule is red on always-red: planted: red on the rule too", summary)
+        self.assertIn("the rule green on 1.", summary)
+
+    def test_a_replacement_that_does_not_apply_exactly_once_turns_the_job_red(self):
+        for old, found in (("planted text the rule does not hold\n", 0), ("\n\n", "times")):
+            with self.subTest(found=found):
+                mutations._loaded.pop(self.PLANTED, None)
+                status, summary = self.regress([(old, "")], {self.PLANTED: ("caught",)})
+                self.assertEqual(status, 1)
+                self.assertRegex(summary, rf"{self.PLANTED} does not apply: replacement 1 "
+                                          rf"\(.*\) is found \d+ times, not once")
+                if found == 0:
+                    self.assertIn("is found 0 times", summary)
+
+    def test_a_mutation_without_a_pinned_world_turns_the_job_red(self):
+        for witnesses in ({}, {self.PLANTED: ()}):
+            with self.subTest(witnesses=witnesses):
+                status, summary = self.regress(self.harmless, witnesses)
+                self.assertEqual(status, 1)
+                self.assertIn(f"| `{self.PLANTED}` | none | {self.PLANTED} has no pinned world |",
+                              summary)
+
+    def test_a_world_that_errors_stops_the_job_as_an_error(self):
+        def broken(world):
+            raise RuntimeError("planted harness error")
+
+        mutations.MUTATIONS[self.PLANTED] = self.harmless
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary.md"
+            argv = ["run.py", "--regressions", "--mutation", "all", "--summary", str(summary)]
+            with mock.patch.object(sys, "argv", argv):
+                args = run.arguments()
+            with contextlib.redirect_stdout(io.StringIO()):
+                status = run.regressions(args, [self.PLANTED], witnesses={self.PLANTED: (3,)},
+                                         resolve=lambda name: (name, broken))
+            self.assertEqual(status, 2)
+            self.assertIn("error on 3: RuntimeError: planted harness error", summary.read_text())
+
+
+class RangeTriggerTest(unittest.TestCase):
+    """The proof workflow runs when its path filter names a changed file: for pull requests
+    and for pushes, the filter names every file under tdd-workflow/scripts/ outside tests/
+    that a world loads or runs. That set is computed, not listed: from the harness's own
+    modules and the rule `mutations.load` copies, every local module each imports and every
+    script each names outside its docstrings (a script run as a subprocess is named), then
+    the same for each Python file reached, by AST."""
+
+    WORKFLOW = mutations.SCRIPTS.parents[1] / ".github" / "workflows" / "tdd-workflow-proof.yml"
+
+    @staticmethod
+    def reached():
+        scripts = mutations.SCRIPTS
+        files = {path.name: path for path in scripts.iterdir() if path.is_file()}
+        modules = {path.stem: path for path in files.values() if path.suffix == ".py"}
+        named = re.compile(r"(?<![\w.-])(" + "|".join(map(re.escape, sorted(files))) + r")(?![\w.-])")
+        todo, seen, found = [*sorted(HARNESS.glob("*.py")), mutations.RULE], set(), set()
+        while todo:
+            path = todo.pop()
+            if path in seen:
+                continue
+            seen.add(path)
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            docstrings = {id(node.body[0].value) for node in ast.walk(tree)
+                          if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef,
+                                               ast.AsyncFunctionDef))
+                          and node.body and isinstance(node.body[0], ast.Expr)
+                          and isinstance(node.body[0].value, ast.Constant)}
+            for node in ast.walk(tree):
+                hits = []
+                if isinstance(node, ast.Import):
+                    hits = [alias.name.partition(".")[0] for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+                    hits = [node.module.partition(".")[0]]
+                # A module beside the importing file is found first (sys.path[0]).
+                hits = [modules[name] for name in hits if name in modules and (
+                    path.parent == scripts or not (path.parent / f"{name}.py").exists())]
+                if (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                        and id(node) not in docstrings):
+                    hits += [files[name] for name in named.findall(node.value)]
+                for hit in hits:
+                    found.add(hit)
+                    if hit.suffix == ".py":
+                        todo.append(hit)
+        return found
+
+    def filters(self):
+        """The `paths:` lists of the workflow's `on:` events, read line by line."""
+        events, event, listing, inside = {}, None, False, False
+        for line in self.WORKFLOW.read_text(encoding="utf-8").splitlines():
+            if re.fullmatch(r"\S.*", line):
+                event, listing = None, False
+                inside = line.rstrip() == "on:"
+            elif inside and re.fullmatch(r"  (\w+):.*", line):
+                event, listing = line.strip().split(":")[0], False
+            elif event and line.strip() == "paths:":
+                listing = True
+                events[event] = []
+            elif event and listing and line.strip().startswith("- "):
+                events[event].append(line.strip()[2:].strip())
+            elif listing and line.strip():
+                listing = False
+        return events
+
+    @staticmethod
+    def matches(pattern, path):
+        """GitHub's filter glob: `**` crosses directories, `*` does not."""
+        regex = "".join(".*" if part == "**" else "[^/]*" if part == "*" else re.escape(part)
+                        for part in re.split(r"(\*\*|\*)", pattern))
+        return re.fullmatch(regex, path) is not None
+
+    def test_the_proof_workflow_runs_on_every_file_a_world_loads_or_runs(self):
+        reached = self.reached()
+        self.assertIn(mutations.RULE, reached)
+        root = mutations.SCRIPTS.parents[1]
+        needed = sorted(path.relative_to(root).as_posix() for path in reached)
+        filters = self.filters()
+        self.assertEqual(sorted(filters), ["pull_request", "push"])
+        for event, patterns in filters.items():
+            with self.subTest(event=event):
+                missed = [path for path in needed
+                          if not any(self.matches(pattern, path) for pattern in patterns)]
+                self.assertEqual(missed, [], f"{event} paths miss what a world loads or runs")
 
 
 if __name__ == "__main__":

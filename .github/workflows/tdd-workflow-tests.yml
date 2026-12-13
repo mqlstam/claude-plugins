@@ -16,13 +16,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Each bound ends a hung test instead of GitHub's six hours. The property suite's
+        # seed range and mutation witnesses run in tdd-workflow-proof.yml.
+        include:
+          - os: ubuntu-latest
+            # 4m54 at d6922bc, witnesses included; they were 92 of 266 s on a workstation,
+            # so ~3m10 without them: ten is three times that.
+            timeout: 10
+          - os: macos-latest
+            # macOS took 3.6 times ubuntu's time at a17d9c92 (249 against 69 s): 3.6 x ~3m10
+            # is ~11.5 minutes, and twice that is 23.
+            timeout: 23
     runs-on: ${{ matrix.os }}
-    # The suite takes four and a half minutes on a loaded workstation (about half of it the
-    # property suite's fixed cases and 23 mutation witnesses; its seed range runs in
-    # tdd-workflow-proof.yml); ten leaves room for a slow runner and ends a hung test
-    # instead of GitHub's six hours.
-    timeout-minutes: 10
+    timeout-minutes: ${{ matrix.timeout }}
     steps:
       # GitHub's own checkout, pinned to the commit of v7.0.1.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -36,4 +42,6 @@ jobs:
         run: |
           python3 --version
           openssl version
-          python3 -m unittest discover -s tdd-workflow/scripts/tests
+          # -v names each test as it starts, so a test cut off by the bound shows; the
+          # ten slowest are listed at the end, for the next time a bound is set.
+          python3 -m unittest discover -s tdd-workflow/scripts/tests -v --durations 10

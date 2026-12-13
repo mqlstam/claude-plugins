@@ -28,8 +28,8 @@ COMMAND = "~/.endoxia-ops/heavy-slot.sh --line light python3 harness/run.py"
 # several heads. Exceptional reds need a direct push or merge on main and cannot witness a
 # mutation. On the rule as it is, exit 1 signals an ordinary red and a run whose only reds
 # are exceptional exits 0. With --mutation, exit 1 signals a mutation that does not apply or
-# that no world in the selection turned red while the rule kept it green. Exit 2 is a
-# harness error.
+# that no world in the selection turned red while the rule kept it green; with
+# --regressions, one of the four faults `regressions` names. Exit 2 is a harness error.
 
 
 def isolate():
@@ -109,14 +109,11 @@ class Report:
     def __init__(self, args, digest):
         label = args.mutation or "verify_verdict.py"
         self.option = " --mutation " + args.mutation if args.mutation else ""
-        self.title = label + " / " + ("regressions" if args.regressions
-                                       else args.case or args.seeds or "fixed cases")
+        self.title = label + " / " + (args.case or args.seeds or "fixed cases")
         # Keep runs distinct if the rule changes during development.
         self.title += " @ " + digest[:12]
         selection = f" --case {args.case}" if args.case else (
             f" --seeds {args.seeds}" if args.seeds else "")
-        if args.regressions:
-            selection = " --regressions"
         self.command = COMMAND + self.option + selection
         self.stats = {"Seeds": Counter(), "Cases": Counter()}
         self.shapes = Counter()
@@ -354,6 +351,71 @@ def world_of(name):
     return (name, CASES[name]) if isinstance(name, str) else (name, generate)
 
 
+def regressions(args, names, witnesses=WITNESSES, resolve=world_of):
+    """INTERFACE.md section 6, held: each named mutation is red on every one of its pinned
+    worlds, and the rule as it is is green on each. Red (1) when a replacement does not
+    apply exactly once, a mutation has no pinned world, a mutation is green on one of its
+    pinned worlds, or the rule is red on one; 2 when a world or a mutant errors. Prints a
+    line per mutation and, with --summary, appends the table as Markdown."""
+    started = time.monotonic()
+    real = load(None)
+    # The rule's verdict on a pinned world, judged once however many mutations pin it.
+    on_rule = {}
+    rows, status = [], 0
+    for name in names:
+        pinned, faults = tuple(witnesses.get(name) or ()), []
+        try:
+            mutant = load(name)
+        except DoesNotApply as exc:
+            mutant, faults = None, [str(exc)]
+        except Exception as exc:
+            mutant, status = None, 2
+            faults = [f"{name} does not load: {type(exc).__name__}: {exc}"]
+        if mutant and not pinned:
+            faults.append(f"{name} has no pinned world")
+        for witness in pinned if mutant else ():
+            try:
+                world, build = resolve(witness)
+                if witness not in on_rule:
+                    on_rule[witness] = judge(world, build, real, rename=False).problems
+                if on_rule[witness]:
+                    faults.append(f"the rule is red on {witness}: {on_rule[witness][0][1]}")
+                elif not any(not exceptional for exceptional, _
+                             in judge(world, build, mutant, rename=False).problems):
+                    faults.append(f"green on {witness}")
+            except Exception as exc:
+                status = 2
+                faults.append(f"error on {witness}: {type(exc).__name__}: {exc}")
+        status = max(status, int(bool(faults)))
+        rows.append((name, pinned, faults))
+        print(f"- {name}: " + ("; ".join(faults) if faults else "red on " + ", ".join(
+            map(str, pinned))), flush=True)
+    held = sum(not faults for _, _, faults in rows)
+    clean = sum(not problems for problems in on_rule.values())
+    state = "Stopped on error" if status == 2 else "Complete"
+    head = (f"{state}. {len(rows)} mutations: {held} red on every pinned world, "
+            f"{len(rows) - held} not. {len(on_rule)} distinct pinned worlds judged, the rule "
+            f"green on {clean}.")
+    timing = f"Run time {time.monotonic() - started:.0f} s."
+    print("", head, timing, sep="\n", flush=True)
+    if args.summary:
+        digest = hashlib.sha256(RULE.read_bytes()).hexdigest()
+        lines = [f"### Property suite: mutations / regressions @ {digest[:12]}", "", head, "",
+                 "| Mutation | Pinned worlds | Verdict |", "|---|---|---|"]
+        lines.extend(f"| `{name}` | {', '.join(map(str, pinned)) or 'none'} | "
+                     + ("; ".join(faults).replace("|", "\\|") if faults
+                        else "red on every pinned world") + " |"
+                     for name, pinned, faults in rows)
+        rebuild = [f"- `{COMMAND} --regressions --mutation {name}`"
+                   for name, _, faults in rows if faults]
+        if rebuild:
+            lines.extend(["", "Rebuild:", "", *rebuild])
+        lines.extend(["", timing])
+        with open(args.summary, "a", encoding="utf-8") as out:
+            out.write("\n".join(lines) + "\n")
+    return status
+
+
 def main():
     args = arguments()
     if args.plan is not None:
@@ -368,6 +430,8 @@ def main():
         rule = load(None)
         digest = hashlib.sha256(RULE.read_bytes()).hexdigest()
         return run(args, jobs, rule, digest)[0]
+    if args.regressions:
+        return regressions(args, list(MUTATIONS) if args.mutation == "all" else [args.mutation])
     status, table = 0, []
     for name in MUTATIONS if args.mutation == "all" else [args.mutation]:
         args.mutation = name
@@ -379,23 +443,14 @@ def main():
             table.append((name, "does not apply"))
             continue
         digest = hashlib.sha256(source(name).encode()).hexdigest()
-        if args.regressions and not WITNESSES.get(name):
-            print(f"{name} red: no pinned witness", flush=True)
-            status = max(status, 1)
-            table.append((name, "no pinned witness"))
-            continue
-        selected = [world_of(w) for w in WITNESSES[name]] if args.regressions else jobs
-        code, caught = run(args, selected, rule, digest)
+        code, caught = run(args, jobs, rule, digest)
         if code == 2:
             return 2
-        # A mutation is caught only by a world it turns red that the rule keeps green, and
-        # every pinned world must still be one.
-        lost = [str(w) for w in WITNESSES[name] if str(w) not in caught] if args.regressions else []
-        if not caught or lost:
+        # A mutation is caught only by a world it turns red that the rule keeps green.
+        if not caught:
             status = max(status, 1)
-        table.append((name, ("red on " + ", ".join(caught) if caught
-                             else "not turned red on a world the rule keeps green")
-                      + ("; no longer red on pinned " + ", ".join(lost) if lost else "")))
+        table.append((name, "red on " + ", ".join(caught) if caught
+                      else "not turned red on a world the rule keeps green"))
     print("\nMutations:", flush=True)
     for name, verdict in table:
         print(f"- {name}: {verdict}", flush=True)

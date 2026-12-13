@@ -182,7 +182,11 @@ the completion rule above judges it instead of the comparison.
 in the rule's place; the rule has no switch. A replacement whose old text is not
 found exactly once makes that mutation red by its name. A mutation is caught only
 by a world it turns red while the rule as it is keeps that world green; each has
-pinned worlds that must stay so.
+pinned worlds that must stay so. `run.py --regressions --mutation all` holds them, in
+the proof workflow's mutations job beside the seed shards: red when a replacement does
+not apply exactly once, a mutation has no pinned world, a mutation is green on one of
+them, or the rule is red on one. The unit run judges the fixed cases, on Linux and
+macOS.
 
 **Scope.** Mode 1 only: one-token files. Within-file clean merges, rename
 detection, submodules and multi-slot conflict regions are not modelled. Mode 2 is

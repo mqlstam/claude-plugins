@@ -1,24 +1,32 @@
-# The property suite's whole seed range (tdd-workflow/scripts/tests/proof) against the
-# publish rule, when the rule, the script that writes the receipts it reads, the suite or
-# this file changes; tdd-workflow-tests.yml runs on every change, on both systems, and
-# judges the fixed cases and every mutation's pinned worlds. A file of its own so that
+# The property suite (tdd-workflow/scripts/tests/proof) against the publish rule: its
+# whole seed range, and every mutation of INTERFACE.md section 6 on its pinned worlds,
+# when a file a world loads or runs, the script that writes the receipts it reads, the
+# suite or this file changes. The witnesses depend on the rule's logic only, so they run
+# here, on Linux; tdd-workflow-tests.yml runs on every change, on both systems, and judges
+# the fixed cases, which carry what depends on the system. A file of its own so that
 # GitHub's own path filter decides when it runs. Not a required check: a run the filter
 # skips never reports, so a required one would hold every other pull request; making it
-# required means one workflow that always runs and skips its shards with `if:` instead.
+# required means one workflow that always runs and skips its jobs with `if:` instead.
 # No secrets; read-only token.
 name: tdd-workflow proof range
 
 on:
   pull_request:
+    # What a world loads or runs (RangeTriggerTest in test_proof_suite.py computes that
+    # set and is red when one is missing here), and the script that writes the receipts.
     paths:
       - tdd-workflow/scripts/verify_verdict.py
+      - tdd-workflow/scripts/bounded.py
       - tdd-workflow/scripts/verify-state.py
       - tdd-workflow/scripts/tests/proof/**
       - .github/workflows/tdd-workflow-proof.yml
   push:
     branches: [main]
+    # What a world loads or runs (RangeTriggerTest in test_proof_suite.py computes that
+    # set and is red when one is missing here), and the script that writes the receipts.
     paths:
       - tdd-workflow/scripts/verify_verdict.py
+      - tdd-workflow/scripts/bounded.py
       - tdd-workflow/scripts/verify-state.py
       - tdd-workflow/scripts/tests/proof/**
       - .github/workflows/tdd-workflow-proof.yml
@@ -32,7 +40,8 @@ env:
   # every family once more.
   SEEDS: 0-672
   # Most of the time is the 21 cut-off worlds of 405-432; eight shards put a boundary at
-  # 420, inside them, so the slowest two take four minutes on a laptop, the rest one to two.
+  # 420, inside them, so the slowest two take about five minutes, the rest one to two
+  # (1m07 to 4m50 on GitHub at d6922bc).
   SHARDS: 8
   RUNNER: tdd-workflow/scripts/tests/proof/harness/run.py
 
@@ -62,8 +71,8 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     runs-on: ubuntu-latest
-    # The slowest shard takes four minutes on a laptop; fifteen leaves over three times
-    # that for a slow runner and ends a hung world instead of GitHub's six hours.
+    # The slowest shard took 4m50 on GitHub at d6922bc; fifteen leaves three times that
+    # for a slow runner and ends a hung world instead of GitHub's six hours.
     timeout-minutes: 15
     steps:
       # GitHub's own checkout, pinned to the commit of v7.0.1.
@@ -79,3 +88,21 @@ jobs:
           python3 --version
           git --version
           python3 "$RUNNER" --seeds "$SHARD" --no-cases --summary "$GITHUB_STEP_SUMMARY"
+
+  mutations:
+    runs-on: ubuntu-latest
+    # The 43 pinned worlds take 60 s on a loaded workstation, and GitHub ran the shards about
+    # 1.5 times as long as here: ten ends a hung world with room for a slow runner.
+    timeout-minutes: 10
+    steps:
+      # GitHub's own checkout, pinned to the commit of v7.0.1.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # Red when a replacement does not apply exactly once, a mutation has no pinned world,
+      # a mutation is green on one of its pinned worlds, or the rule is red on one.
+      - name: Every mutation on its pinned worlds
+        run: |
+          python3 --version
+          git --version
+          python3 "$RUNNER" --regressions --mutation all --summary "$GITHUB_STEP_SUMMARY"
