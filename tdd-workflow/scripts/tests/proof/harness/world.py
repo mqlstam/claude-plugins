@@ -7,7 +7,7 @@ import random
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
-from oracle import (Review, answered_posts, contested, explain, final, landing,
+from oracle import (Review, answered_posts, contested, explain, final, landing, pointed,
                     published_where)
 from server import NotFound, Server, Unread, blobs, exists, git, merge, tree
 
@@ -64,12 +64,11 @@ def review_dir(repo):
 
 
 class World:
-    def __init__(self, root, seed, rule, mutation, reader_shift=0, cut=None):
+    def __init__(self, root, seed, rule, reader_shift=0, cut=None):
         self.root, self.seed = root, seed
         self.rand = random.Random(seed)
-        self.rule, self.mutation = rule, mutation
-        # The rule takes no mutation argument (section 4); only the reference's switches do.
-        self.switch = {"mutation": mutation} if mutation else {}
+        # The rule's module, or a mutant of it (mutations.load): the rule takes no switch.
+        self.rule = rule
         self.reader_shift = reader_shift
         # The cut-off class: the request of the class's command that fails, as
         # (method, occurrence, mode), or None for the uncut world.
@@ -264,7 +263,7 @@ class World:
         """Call the rule. A server error it lets escape is red, answered as `raised`."""
         try:
             with self.caller():
-                return getattr(self.rule, command)(*args, **kwargs, **self.switch)
+                return getattr(self.rule, command)(*args, **kwargs)
         except (Unread, NotFound) as exc:
             self.red(f"{command} let the server's {type(exc).__name__} escape instead of "
                      "answering")
@@ -344,8 +343,9 @@ class World:
                 self.red("published without a current success")
             else:
                 description = self.server.newest(head)["description"]
-                if not description.endswith(f" @ {machine}:{git_dir}"):
-                    self.red("published status lacks the publishing machine and Git directory")
+                if not pointed(description, machine, git_dir):
+                    self.red("published status lacks the publishing machine and Git directory: "
+                             + repr(description))
                 self.mark("published")
                 self.published[head] = self.server.newest(head)
                 self.check("at publication", fresh=head)

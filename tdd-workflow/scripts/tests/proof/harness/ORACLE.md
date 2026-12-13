@@ -82,6 +82,10 @@ nothing absent from disk. `failed` holds every commit given `failure` whose post
 was answered. A `publish` that got an answer for a post says `posted` and not
 `unread`. A post whose answer was lost binds neither field: its poster cannot know.
 
+**Where a description points.** A published description is at most 140
+characters and holds ` @ <machine>:`. After it comes the git directory whole,
+or `...` and a tail of it of at least 24 characters.
+
 **Readers renamed.** Each world without a mutation is built twice; the second
 time every receipt names another reader. The pool mixes `native` with
 `attested:` and `reader:` names, unknown families, and model ids holding colons
@@ -98,6 +102,13 @@ match the uncut world. Another caller's post rides the server's one-shot post
 hooks: it lands inside the cut call if it got that far, else inside the rerun.
 In the completion world, a withdrawal of an unrelated commit replaces the rerun;
 the completion rule above judges it instead of the comparison.
+
+**Mutations.** Each earlier form is a list of exact text replacements
+(`mutations.py`) applied to a copy of `verify_verdict.py` under `/tmp` and loaded
+in the rule's place; the rule has no switch. A replacement whose old text is not
+found exactly once makes that mutation red by its name. A mutation is caught only
+by a world it turns red while the rule as it is keeps that world green; each has
+pinned worlds that must stay so.
 
 **Scope.** Mode 1 only: one-token files. Within-file clean merges, rename
 detection, submodules and multi-slot conflict regions are not modelled. Mode 2 is

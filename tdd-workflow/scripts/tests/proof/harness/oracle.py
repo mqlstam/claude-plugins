@@ -82,14 +82,26 @@ def explain(missing):
 
 def answered_posts(events, actor):
     """The statuses the actor posted and was told were recorded. A POST whose answer was
-    lost (cut off after it was recorded) is not among them: its poster cannot know."""
-    result = []
-    for event, following in zip(events, [*events[1:], None]):
-        if event.action == "post" and event.actor == actor and not (
-                following and following.action == "unread" and following.actor == actor
-                and following.state == "post_status"):
-            result.append(event)
-    return result
+    lost (cut off after it was recorded) is not among them: its poster cannot know. The
+    lost answer is the actor's own next event; another caller's post may land between."""
+    mine = [event for event in events if event.actor == actor]
+    return [event for event, following in zip(mine, [*mine[1:], None])
+            if event.action == "post" and not (
+                following and following.action == "unread"
+                and following.state == "post_status" and following.commit == event.commit)]
+
+
+def pointed(description, machine, git_dir):
+    """Section 4: at most 140 characters, holding ` @ <machine>:` and after it the git
+    directory whole, or `...` and a tail of it of at least 24 characters."""
+    marker = f" @ {machine}:"
+    at = description.rfind(marker)
+    if len(description) > 140 or at < 0:
+        return False
+    place = description[at + len(marker):]
+    tail = place[3:]
+    return place == git_dir or (place.startswith("...") and git_dir.endswith(tail)
+                                and len(tail) >= min(24, len(git_dir)))
 
 
 def published_where(events, actor):

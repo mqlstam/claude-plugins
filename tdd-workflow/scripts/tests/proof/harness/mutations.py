@@ -1,0 +1,491 @@
+"""The earlier forms of the rule (INTERFACE.md section 6), applied to the rule from outside.
+
+Each mutation is a named list of exact text replacements. They are applied in order to a
+copy of `verify_verdict.py` in a temporary directory under /tmp, and that copy is loaded in
+the rule's place. A replacement whose old text is not found exactly once makes the
+mutation red by its name: it does not apply. The rule itself has no switch for any of them.
+"""
+
+import importlib.util
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parents[3]
+RULE = SCRIPTS / "verify_verdict.py"
+
+
+class DoesNotApply(Exception):
+    """A replacement's old text is not in the rule exactly once."""
+
+
+# 1.22.1's integration requests name the review they followed as `coveringReview`; the
+# rule no longer reads it, so the two forms that did read it carry it again.
+COVERING_REVIEW = [
+    ("    reviewer: str\n    ended: str\n",
+     "    reviewer: str\n    ended: str\n    covering_review: str | None = None\n"),
+    ('            ended=ended if isinstance(ended, str) else "",\n',
+     '            ended=ended if isinstance(ended, str) else "",\n'
+     '            covering_review=request.get("coveringReview")\n'
+     '            if isinstance(request.get("coveringReview"), str)\n'
+     '            else None,\n'),
+]
+
+TREE_BINDS = '''def _predecessor_chain_to_full(receipts, start_id):
+    """1.22.1: follow predecessors (an integration's covered review) down to a full review."""
+    chain, seen, cur_id = [], set(), start_id
+    while cur_id:
+        if cur_id in seen or cur_id not in receipts:
+            return None
+        seen.add(cur_id)
+        cur = receipts[cur_id]
+        chain.append(cur_id)
+        if cur.kind == "full":
+            return chain[::-1]
+        cur_id = (cur.covering_review or cur.predecessor) if cur.kind == "integration" else cur.predecessor
+    return None
+
+
+def _covers_tree_binds(sandbox, receipts, commit, base, depth, in_progress):
+    """1.22.1's rule: the tree binds; no base is compared."""
+    if commit in in_progress:
+        return _not_covered("cycle in commit ancestry")
+    tree = sandbox.tree_of(commit)
+    if tree is None:
+        return _not_covered(f"commit {commit} not found in object store")
+    in_progress.add(commit)
+    try:
+        for rid, r in receipts.items():
+            if r.verdict == "READY" and r.kind in ("full", "delta") and r.tree == tree:
+                chain = _predecessor_chain_to_full(receipts, rid)
+                if chain is not None:
+                    return _Coverage(covered=True, rule=1, how="reviewed", receipts=chain,
+                                     reason=f"tree matches READY receipt {rid}")
+        parents = sandbox.parents_of(commit)
+        if parents is not None and len(parents) == 2 and depth > 0:
+            p1, p2 = parents
+            ok_main, on_main = sandbox.is_ancestor(p2, base)
+            if ok_main and on_main:
+                cov_p1 = _covers_tree_binds(sandbox, receipts, p1, base, depth - 1, in_progress)
+                if cov_p1.covered:
+                    ok_m, clean, merged = sandbox.merge_two_parents(p1, p2)
+                    if ok_m and clean and merged == tree:
+                        return _Coverage(covered=True, rule=2, how="clean merge of main",
+                                         receipts=list(cov_p1.receipts),
+                                         reason="clean merge of main onto a covered commit")
+                    for rid, r in receipts.items():
+                        if (r.kind == "integration" and r.verdict == "READY"
+                                and r.merge == commit and r.tree == tree):
+                            return _Coverage(covered=True, rule=3, how="reviewed integration",
+                                             receipts=_dedup_preserve(cov_p1.receipts + [rid]),
+                                             reason=f"integration receipt {rid} names the merge")
+        for rid, r in receipts.items():
+            if (r.kind == "integration" and r.verdict == "READY"
+                    and r.merge == commit and r.tree == tree):
+                return _Coverage(covered=True, rule=3, how="reviewed integration",
+                                 receipts=[rid], reason=f"integration receipt {rid} names the commit")
+        return _not_covered("no READY receipt covers this tree")
+    finally:
+        in_progress.discard(commit)
+
+
+def _evaluate_covers('''
+
+FIRST_READ_RESTORE = """        return _restore_overwritten_withdrawal(
+            head,
+            statuses,
+            server,
+            how=cov.how,
+            receipts=cov_receipts,
+            branch=branch,
+            open_head_prs=open_head_prs,
+        )
+"""
+
+WITHDRAWN_UNPOSTED = """        return _PublishResult(
+            outcome="withdrawn",
+            posted=False,
+            how=cov.how,
+            receipts=cov_receipts,
+            head=head,
+            branch=branch,
+            open_head_prs=open_head_prs,
+            reason="verify/verdict has a failure (withdrawn); final for this commit",
+        )
+"""
+
+FIRST_READ = """    newest = _newest_verdict_status(statuses)
+    if _has_verdict_failure(statuses):
+        if newest is not None and newest.get("state") == "failure":
+            return _PublishResult(
+                outcome="withdrawn",
+                posted=False,
+                how=cov.how,
+                receipts=cov_receipts,
+                head=head,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                reason="verify/verdict has a failure (withdrawn); final for this commit",
+            )
+""" + FIRST_READ_RESTORE
+
+JUDGED_BY_COVERAGE = """                    cov_unmarked = _evaluate_covers(sandbox, receipts_unmarked, head_oid, h_res.base)
+                    cov_current = _evaluate_covers(sandbox, receipts_current, head_oid, h_res.base)
+                    if cov_unmarked.covered and not cov_current.covered:
+                        to_fail.append(head_oid)
+                    elif cov_current.covered:
+                        kept.append(head_oid)
+                    else:
+                        not_judged.append(head_oid)
+"""
+
+NEEDS_FIX_LINK = ('        return nxt.kind == "delta" and nxt.predecessor == prev.id '
+                  'and nxt.base == prev.tree\n')
+
+MUTATIONS = {
+    "tree-binds": COVERING_REVIEW + [
+        ("def _evaluate_covers(", TREE_BINDS),
+        ("    return _covers_at(sandbox, receipts, commit, base, MERGE_DEPTH, {}, set(), {})\n",
+         "    return _covers_tree_binds(sandbox, receipts, commit, base, MERGE_DEPTH, set())\n"),
+    ],
+    "tracking-ref-base": [
+        ('    base = cmp.get("merge_base") if isinstance(cmp, dict) else None\n',
+         '    tracking = GitPort.resolve_commit(str(sandbox.common_dir), f"refs/remotes/origin/{branch}")\n'
+         '    base = sandbox.unique_merge_base(tracking, commit) if tracking else None\n'
+         '    if base is None:\n'
+         '        return _BaseResolution(status="refused", reason="no unique merge base with the tracking ref")\n'
+         '    return _BaseResolution(status="ok", base=base)\n'),
+    ],
+    "merge-in-clone": [
+        ('        key = (p1, p2)\n'
+         '        if key not in self._merge_tree_cache:\n'
+         '            res = self.git("merge-tree", "--write-tree", "--name-only", "--no-messages", p1, p2)\n',
+         '        key = (p1, p2)\n'
+         '        if key not in self._merge_tree_cache:\n'
+         '            written = Path(self._tmp.name) / "clone-objects"\n'
+         '            written.mkdir(exist_ok=True)\n'
+         '            env = {k: v for k, v in os.environ.items() if k not in (\n'
+         '                "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",\n'
+         '                "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")}\n'
+         '            env["GIT_OBJECT_DIRECTORY"] = str(written)\n'
+         '            env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(self.common_dir / "objects")\n'
+         '            res = bounded.run(\n'
+         '                ["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", p1, p2],\n'
+         '                GIT_TIMEOUT_S,\n'
+         '                cwd=self.common_dir.parent,\n'
+         '                env=env,\n'
+         '            )\n'),
+    ],
+    "integration-in-chain": COVERING_REVIEW + [
+        ('def _can_follow(prev: _Receipt, nxt: _Receipt) -> bool:\n'
+         '    """Whether receipt `nxt` may immediately follow `prev` in a read chain (§4)."""\n'
+         '    if nxt.kind == "integration":\n'
+         '        return False\n',
+         'def _can_follow(prev: _Receipt, nxt: _Receipt, sandbox=None) -> bool:\n'
+         '    """Whether receipt `nxt` may immediately follow `prev` in a read chain (§4)."""\n'
+         '    if nxt.kind == "integration":\n'
+         '        if prev.verdict == "NEEDS_FIX" and nxt.predecessor != prev.id:\n'
+         '            return False\n'
+         '        return (\n'
+         '            nxt.base == prev.tree\n'
+         '            or prev.id in (nxt.covering_review, nxt.predecessor)\n'
+         '            or (len(nxt.parents) == 2 and sandbox.tree_of(nxt.parents[0]) == prev.tree)\n'
+         '        )\n'),
+        ('    receipts: dict[str, _Receipt], start_tree: str, target_tree: str\n'
+         ') -> list[str] | None:\n',
+         '    receipts: dict[str, _Receipt], start_tree: str, target_tree: str, sandbox=None\n'
+         ') -> list[str] | None:\n'),
+        ('        if r.kind in ("full", "delta") and r.base == start_tree:\n',
+         '        if (r.kind in ("full", "delta") and r.base == start_tree) or (\n'
+         '            r.kind == "integration"\n'
+         '            and (r.base == start_tree or (\n'
+         '                len(r.parents) == 2 and sandbox.tree_of(r.parents[0]) == start_tree))\n'
+         '        ):\n'),
+        ("            if _can_follow(prev, nxt):\n",
+         "            if _can_follow(prev, nxt, sandbox):\n"),
+        ("            chain_cache[ckey] = _find_read_chain(receipts, start_t, target_t)\n",
+         "            chain_cache[ckey] = _find_read_chain(receipts, start_t, target_t, sandbox)\n"),
+    ],
+    "rule3-no-base": [
+        ("                                    and r.base == merged_tree\n",
+         "                                    and r.merge == commit\n"
+         "                                    and list(r.parents) == [p1, p2]\n"),
+    ],
+    "withdraw-by-ancestry": [
+        (JUDGED_BY_COVERAGE,
+         "                    ok_anc, contains = sandbox.is_ancestor(commit, head_oid)\n"
+         "                    if not ok_anc:\n"
+         "                        not_judged.append(head_oid)\n"
+         "                    elif contains:\n"
+         "                        to_fail.append(head_oid)\n"
+         "                    else:\n"
+         "                        kept.append(head_oid)\n"),
+    ],
+    "withdraw-by-description": [
+        (JUDGED_BY_COVERAGE,
+         "                    try:\n"
+         "                        named = _newest_verdict_status(server.statuses(head_oid)) or {}\n"
+         "                    except Exception as exc:\n"
+         '                        if _is_error(exc, "Unread"):\n'
+         "                            return reply(\n"
+         '                                "unread",\n'
+         "                                marked=marked_written,\n"
+         "                                failed=failed,\n"
+         "                                kept=kept,\n"
+         "                                not_judged=not_judged,\n"
+         "                                pointers=pointers,\n"
+         '                                msg=f"statuses({head_oid[:12]}) failed: {exc}",\n'
+         "                            )\n"
+         "                        raise\n"
+         '                    if any(rid in (named.get("description") or "") for rid in marked_written):\n'
+         "                        to_fail.append(head_oid)\n"
+         "                    else:\n"
+         "                        kept.append(head_oid)\n"),
+    ],
+    "chain-by-pointer": [
+        (NEEDS_FIX_LINK,
+         '        return nxt.kind == "delta" and nxt.predecessor == prev.id\n'),
+        ("    return nxt.base == prev.tree\n",
+         '    return nxt.base == prev.tree or (nxt.kind == "delta" and nxt.predecessor == prev.id)\n'),
+    ],
+    "adjacent-without-continuing": [
+        (NEEDS_FIX_LINK,
+         "        return nxt.base == prev.tree and (\n"
+         '            (nxt.kind == "delta" and nxt.predecessor == prev.id) or nxt.verdict == "READY"\n'
+         "        )\n"),
+    ],
+    "receipt-believed-anywhere": [
+        ('        origin = receipt.get("origin")\n'
+         "        if not isinstance(origin, dict):\n"
+         "            if skipped_origins is not None:\n"
+         '                skipped_origins.append(f"{rid} (no origin)")\n'
+         "            continue\n"
+         '        orig_machine = origin.get("machine")\n'
+         '        orig_git_dir = origin.get("git_dir")\n'
+         "        if (\n"
+         "            not isinstance(orig_machine, str)\n"
+         "            or not orig_machine\n"
+         "            or not isinstance(orig_git_dir, str)\n"
+         "            or not orig_git_dir\n"
+         "        ):\n"
+         "            if skipped_origins is not None:\n"
+         '                skipped_origins.append(f"{rid} (invalid origin)")\n'
+         "            continue\n"
+         "        if orig_machine != machine or orig_git_dir != common_dir_real:\n"
+         "            if skipped_origins is not None:\n"
+         '                skipped_origins.append(f"{rid} @ {orig_machine}:{orig_git_dir}")\n'
+         "            continue\n",
+         ""),
+    ],
+    "withdraw-needs-receipt": [
+        ("    # Step 1 (What it posts first): post failure on the named commit before any mark.\n",
+         "    if resolved_machine is None:\n"
+         '        return reply("refused", msg="missing machine identifier; no receipt read")\n'
+         "    with _Sandbox(common_dir) as sandbox:\n"
+         "        if not sandbox.is_commit(commit):\n"
+         '            return reply("refused", msg=f"commit {commit[:12]} is not in this clone")\n'
+         "        try:\n"
+         "            needed_branch = server.default_branch()\n"
+         "        except Exception as exc:\n"
+         '            if _is_error(exc, "Unread"):\n'
+         '                return reply("unread", msg=f"default_branch failed: {exc}")\n'
+         "            raise\n"
+         "        needed_base = _resolve_base_with_server(sandbox, needed_branch, commit, server)\n"
+         '        if needed_base.status == "unread":\n'
+         '            return reply("unread", msg=needed_base.reason)\n'
+         '        if needed_base.status != "ok" or needed_base.base is None:\n'
+         '            return reply("refused", msg=needed_base.reason)\n'
+         "        needed = _collect_receipts_to_mark(\n"
+         "            sandbox, common_dir, commit, needed_base.base, machine=resolved_machine\n"
+         "        )\n"
+         '        if needed.kind != "marked":\n'
+         '            return reply("refused", msg=needed.detail)\n'
+         "\n"
+         "    # Step 1 (What it posts first): post failure on the named commit before any mark.\n"),
+    ],
+    "withdraw-own-receipts": [
+        ("    hit_depth_limit: bool = False\n\n    def to_public(self) -> dict:\n",
+         "    hit_depth_limit: bool = False\n    own_receipts: tuple = ()\n\n"
+         "    def to_public(self) -> dict:\n"),
+        ("                receipts=list(direct_chain),\n",
+         "                receipts=list(direct_chain),\n"
+         "                own_receipts=tuple(direct_chain),\n"),
+        ("                        receipts=_dedup_preserve(cov_anc.receipts + chain),\n",
+         "                        receipts=_dedup_preserve(cov_anc.receipts + chain),\n"
+         "                        own_receipts=tuple(chain),\n"),
+        ("                                        receipts=_dedup_preserve(cov_p1.receipts + [rid]),\n",
+         "                                        receipts=_dedup_preserve(cov_p1.receipts + [rid]),\n"
+         "                                        own_receipts=(rid,),\n"),
+        ("        if not cov.receipts:\n            if not marked:\n",
+         "        if not cov.own_receipts:\n            if not marked:\n"),
+        ("        new_ids = [rid for rid in cov.receipts if rid not in excluded]\n",
+         "        new_ids = [rid for rid in cov.own_receipts if rid not in excluded]\n"),
+    ],
+    "withdraw-reads-back-once": [
+        ("        for attempt in range(1, WITHDRAW_POST_LIMIT + 1):\n",
+         "        for attempt in range(1, 2):\n"),
+        ("            if attempt < WITHDRAW_POST_LIMIT:\n",
+         "            if attempt < 1:\n"),
+    ],
+    "fork-by-pr-list": [
+        ("    try:\n"
+         "        branch_names = server.branch_heads(head)\n"
+         "    except Exception as exc:\n"
+         '        if _is_error(exc, "NotFound"):\n'
+         "            branch_names = []\n"
+         '        elif _is_error(exc, "Unread"):\n'
+         "            return _PublishResult(\n"
+         '                outcome="unread",\n'
+         "                how=cov.how,\n"
+         "                receipts=cov_receipts,\n"
+         "                head=head,\n"
+         "                branch=branch,\n"
+         '                reason=f"branch_heads failed: {exc}",\n'
+         "            )\n"
+         "        else:\n"
+         "            raise\n"
+         "\n"
+         "    if not branch_names:\n"
+         "        return _PublishResult(\n"
+         '            outcome="refused",\n'
+         "            how=cov.how,\n"
+         "            receipts=cov_receipts,\n"
+         "            head=head,\n"
+         "            branch=branch,\n"
+         '            reason="not the head of a branch of R: push the branch to R, then `publish` again",\n'
+         "        )\n"
+         "\n",
+         ""),
+        ('        if pr.get("state") == "open" and pr.get("head") == head and pr.get("head_in_repo")\n'
+         "    )\n",
+         '        if pr.get("state") == "open" and pr.get("head") == head and pr.get("head_in_repo")\n'
+         "    )\n"
+         "    if any(\n"
+         '        pr.get("state") == "open" and pr.get("head") == head and not pr.get("head_in_repo")\n'
+         "        for pr in prs\n"
+         "    ):\n"
+         "        return _PublishResult(\n"
+         '            outcome="refused",\n'
+         "            how=cov.how,\n"
+         "            receipts=cov_receipts,\n"
+         "            head=head,\n"
+         "            branch=branch,\n"
+         '            reason="the head of a pull request from a fork",\n'
+         "        )\n"),
+    ],
+    "withdraw-this-run-only": [
+        ('            has_any_marks = reviews_dir.is_dir() and any(reviews_dir.glob("*.withdrawn.json"))\n',
+         "            has_any_marks = bool(marked_written)\n"),
+        ("                receipts_unmarked = _load_receipts(\n"
+         "                    common_dir, machine=resolved_machine, include_withdrawn=True\n"
+         "                )\n"
+         "                receipts_current = _load_receipts(\n"
+         "                    common_dir, machine=resolved_machine, include_withdrawn=False\n"
+         "                )\n",
+         "                receipts_current = _load_receipts(\n"
+         "                    common_dir, machine=resolved_machine, include_withdrawn=False\n"
+         "                )\n"
+         "                receipts_unmarked = dict(receipts_current)\n"
+         "                receipts_unmarked.update(\n"
+         "                    (rid, r)\n"
+         "                    for rid, r in _load_receipts(\n"
+         "                        common_dir, machine=resolved_machine, include_withdrawn=True\n"
+         "                    ).items()\n"
+         "                    if rid in marked_written\n"
+         "                )\n"),
+    ],
+    "publish-newest-only": [
+        (FIRST_READ,
+         "    newest = _newest_verdict_status(statuses)\n"
+         '    if newest is not None and newest.get("state") == "failure":\n'
+         + WITHDRAWN_UNPOSTED),
+        ("    if _has_verdict_failure(after):\n"
+         "        return _restore_overwritten_withdrawal(\n"
+         "            head,\n"
+         "            after,\n"
+         "            server,\n"
+         "            how=cov.how,\n"
+         "            receipts=cov_receipts,\n"
+         "            branch=branch,\n"
+         "            open_head_prs=open_head_prs,\n"
+         "        )\n"
+         "\n",
+         ""),
+    ],
+    "publish-leaves-overwritten": [
+        (FIRST_READ_RESTORE, WITHDRAWN_UNPOSTED),
+    ],
+}
+
+# The worlds that turn each mutation red while the rule as it is stays green on them: seed
+# numbers and fixed cases' names. The first of each was found by `run.py --seeds ...
+# --mutation NAME --first`; section 6 pins the seed lists of receipt-believed-anywhere,
+# withdraw-own-receipts and withdraw-reads-back-once, and seed 422 is the cut-off class's
+# own history for publish-leaves-overwritten. Held by `run.py --regressions` and the unit run.
+WITNESSES = {
+    "tree-binds": (0,),
+    "tracking-ref-base": (5,),
+    "merge-in-clone": (2,),
+    "integration-in-chain": (6,),
+    "rule3-no-base": (3,),
+    "withdraw-by-ancestry": (7,),
+    "withdraw-by-description": (4,),
+    "chain-by-pointer": (0,),
+    "adjacent-without-continuing": (1,),
+    "receipt-believed-anywhere": (23, 62, 101, 140, 179, 218, 257, 296),
+    "withdraw-needs-receipt": (303,),
+    "withdraw-own-receipts": (304, 315, 326, 337, 348, 359, 370),
+    "withdraw-reads-back-once": (307, 318, 329, 340, 351, 362, 373),
+    "fork-by-pr-list": (19,),
+    "withdraw-this-run-only": ("cut-withdraw",),
+    "publish-newest-only": (377, 378),
+    "publish-leaves-overwritten": ("publish-over-failure", 422),
+}
+
+_loaded = {}
+
+
+def source(name):
+    """The rule's text with the mutation applied; DoesNotApply names the replacement."""
+    text = RULE.read_text(encoding="utf-8")
+    for number, (old, new) in enumerate(MUTATIONS[name], 1):
+        found = text.count(old)
+        if found != 1:
+            first = old.strip().splitlines()[0] if old.strip() else repr(old)
+            raise DoesNotApply(f"{name} does not apply: replacement {number} "
+                               f"({first!r}) is found {found} times, not once")
+        text = text.replace(old, new)
+    return text
+
+
+def load(name=None):
+    """The rule's module, or a mutant of it loaded from a temporary copy under /tmp."""
+    if name in _loaded:
+        return _loaded[name]
+    if str(SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS))
+    if name is None:
+        import verify_verdict
+        module = verify_verdict
+    else:
+        load(None)  # its `import bounded` resolves to the scripts directory's module
+        text = source(name)
+        label = "verify_verdict_mutant_" + re.sub(r"\W", "_", name)
+        saved = list(sys.path)
+        with tempfile.TemporaryDirectory(prefix="rule-mutant-", dir="/tmp") as tmp:
+            path = Path(tmp) / "verify_verdict.py"
+            path.write_text(text, encoding="utf-8")
+            spec = importlib.util.spec_from_file_location(label, path)
+            module = importlib.util.module_from_spec(spec)
+            # Dataclasses resolve their annotations through the module's entry here.
+            sys.modules[label] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                del sys.modules[label]
+                raise
+            finally:
+                sys.path[:] = saved
+    _loaded[name] = module
+    return module

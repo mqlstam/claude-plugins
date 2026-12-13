@@ -4,7 +4,6 @@ It writes no file in the tree: every world lives in its own directory under /tmp
 
 import argparse
 import hashlib
-import importlib.util
 import os
 import sys
 import tempfile
@@ -16,32 +15,18 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 from cases import CASES
+from generator import generate
+from mutations import MUTATIONS, RULE, WITNESSES, DoesNotApply, load, source
 from world import World
 
 HERE = Path(__file__).resolve().parent
-# Small replay selection from the first two runs and the new histories. The
-# full generator and oracle are shared by all runs, including these replays.
-MUTATIONS = {
-    "tree-binds": (0,),
-    "tracking-ref-base": (5,),
-    "merge-in-clone": (2,),
-    "integration-in-chain": (6,),
-    "rule3-no-base": (3,),
-    "withdraw-by-ancestry": (7,),
-    "withdraw-by-description": (4,),
-    "chain-by-pointer": (0,),
-    "adjacent-without-continuing": (1,),
-    "receipt-believed-anywhere": (23, 62, 101, 140, 179, 218, 257, 296),
-    "withdraw-needs-receipt": (303,),
-    "withdraw-own-receipts": (304, 315, 326, 337, 348, 359, 370, 380),
-    "withdraw-reads-back-once": (307, 318, 329, 340, 351, 362, 373, 379),
-    "publish-newest-only": (377, 378),
-}
 COMMAND = "~/.endoxia-ops/heavy-slot.sh --line light python3 harness/run.py"
 # Counts of shapes and honest refusals are by distinct world, even when a world publishes
 # several heads. Exceptional reds need a direct push or merge on main and cannot witness a
-# mutation. Exit 1 signals an ordinary red, exit 2 a harness error; a run whose only reds
-# are exceptional exits 0.
+# mutation. On the rule as it is, exit 1 signals an ordinary red and a run whose only reds
+# are exceptional exits 0. With --mutation, exit 1 signals a mutation that does not apply or
+# that no world in the selection turned red while the rule kept it green. Exit 2 is a
+# harness error.
 
 
 def isolate():
@@ -65,18 +50,15 @@ def arguments():
     parser.add_argument("--mutation", choices=(*MUTATIONS, "all"),
                         help="run one mutation, or repeat the selection for all mutations")
     parser.add_argument("--regressions", action="store_true",
-                        help="run only the recorded seed witnesses for each selected mutation")
+                        help="run only the pinned worlds of each selected mutation")
+    parser.add_argument("--first", action="store_true",
+                        help="stop each mutation at the first world it turns red on a green rule")
     parser.add_argument("--mode", choices=["1"], default="1")
-    parser.add_argument("--stand-in", action="store_true", help="use the tree-binds stand-in")
-    parser.add_argument("--target", choices=["reference", "verify-state"], default="reference",
-                        help="rule implementation to test (default: reference)")
     args = parser.parse_args()
-    if args.stand_in and args.mutation:
-        parser.error("the stand-in already implements tree-binds")
-    if args.target == "verify-state" and (args.stand_in or args.mutation):
-        parser.error("--target verify-state tests the real script without mutations")
     if args.regressions and (not args.mutation or args.case or args.seeds):
-        parser.error("--regressions takes --mutation NAME or all and selects its own seeds")
+        parser.error("--regressions takes --mutation NAME or all and selects its own worlds")
+    if args.first and not args.mutation:
+        parser.error("--first searches for a mutation's witness: give --mutation")
     args.selections = []
     if args.seeds:
         try:
@@ -97,14 +79,8 @@ def counts(values):
 
 class Report:
     def __init__(self, args, digest):
-        label = "stand-in" if args.stand_in else (
-            "verify-state" if args.target == "verify-state" else args.mutation or "reference"
-        )
-        self.option = " --stand-in" if args.stand_in else (
-            " --target verify-state" if args.target == "verify-state" else ""
-        )
-        if args.mutation:
-            self.option = " --mutation " + args.mutation
+        label = args.mutation or "verify_verdict.py"
+        self.option = " --mutation " + args.mutation if args.mutation else ""
         self.title = label + " / " + ("regressions" if args.regressions
                                        else args.case or args.seeds or "fixed cases")
         # Keep runs distinct if the rule changes during development.
@@ -122,6 +98,8 @@ class Report:
         self.kinds = {"Seeds": Counter(), "Cases": Counter()}
         self.first = {}
         self.witnesses = {"Seeds": [], "Cases": []}
+        # Worlds red under the mutation and green on the rule, in run order.
+        self.caught = []
         self.mutation = args.mutation
         self.errors = 0
         # The cut-off class: per command, how many worlds were cut at each request.
@@ -147,6 +125,7 @@ class Report:
                 self.first.setdefault(label, str(name))
                 if comparison == "green":
                     self.witnesses[label].append(str(name))
+                    self.caught.append(str(name))
             reasons = list(dict.fromkeys(msg for _, msg in world.problems))
             trace = " → ".join(world.events)
             paired = f" (rule {comparison})" if comparison else ""
@@ -203,12 +182,12 @@ class Report:
         print("\n".join(lines), flush=True)
 
 
-def exercise(name, build, rule, mutation, reader_shift=0, cut=None):
+def exercise(name, build, rule, reader_shift=0, cut=None):
     with tempfile.TemporaryDirectory(prefix="review-world-", dir="/tmp") as root:
         # Keep host-level attributes and configuration out of every baseline world.
         os.environ.update(HOME=root, XDG_CONFIG_HOME=str(Path(root) / ".config"))
         seed = name if isinstance(name, int) else 0
-        world = World(Path(root), seed, rule, mutation, reader_shift=reader_shift, cut=cut)
+        world = World(Path(root), seed, rule, reader_shift=reader_shift, cut=cut)
         build(world)
         return world
 
@@ -230,11 +209,11 @@ def differences(uncut, cut):
     return found
 
 
-def judge(name, build, rule, mutation, *, rename, report=None):
+def judge(name, build, rule, *, rename, report=None):
     """One world, its renamed replay, and, for the cut-off class, every cut of it."""
-    world = exercise(name, build, rule, mutation)
+    world = exercise(name, build, rule)
     if rename:
-        renamed = exercise(name, build, rule, mutation, reader_shift=1)
+        renamed = exercise(name, build, rule, reader_shift=1)
         if renamed.outcomes != world.outcomes:
             changed = next(f"{a} became {b}" for a, b in zip(world.outcomes, renamed.outcomes)
                            if a != b) if len(world.outcomes) == len(renamed.outcomes) else (
@@ -243,7 +222,7 @@ def judge(name, build, rule, mutation, *, rename, report=None):
     for cut in world.trace or ():
         method, occurrence, mode = cut
         label = f"cut at {method}#{occurrence}" + ("" if mode == "unanswered" else f" ({mode})")
-        other = exercise(name, build, rule, mutation, cut=cut)
+        other = exercise(name, build, rule, cut=cut)
         common = next((i for i, (a, b) in enumerate(zip(world.events, other.events)) if a != b),
                       min(len(world.events), len(other.events)))
         trail = " | then " + " → ".join(other.events[common:]) if other.events[common:] else ""
@@ -261,66 +240,78 @@ def judge(name, build, rule, mutation, *, rename, report=None):
 
 def run(args, jobs, rule, digest):
     report = Report(args, digest)
+    real = load(None)
     for name, build in jobs:
         error = comparison = world = None
         try:
-            world = judge(name, build, rule, args.mutation, report=report,
-                          rename=not args.mutation and not args.stand_in)
+            world = judge(name, build, rule, report=report, rename=not args.mutation)
             if args.mutation and any(not exceptional for exceptional, _ in world.problems):
-                # Only a green run of the identical history can witness a mutation.
-                baseline = judge(name, build, rule, None, rename=False)
+                # Only a green run of the identical history on the rule as it is can
+                # witness a mutation.
+                baseline = judge(name, build, real, rename=False)
                 comparison = "red" if baseline.problems else "green"
         except Exception as exc:
-            # Keep the two implementations separate even on an unsupported mutation.
-            # A full traceback would copy lines of the reference into this report.
             frames = [f"{Path(frame.f_code.co_filename).name}:{line} in {frame.f_code.co_name}"
-                      for frame, line in traceback.walk_tb(exc.__traceback__)
-                      if Path(frame.f_code.co_filename).parent.resolve() == HERE]
+                      for frame, line in traceback.walk_tb(exc.__traceback__)]
             error = "\n".join([*frames, f"{type(exc).__name__}: {exc}"])
         report.add(name, world, error, comparison)
         if world is None:
+            break
+        if args.first and comparison == "green":
             break
         # Show progress without streaming a line per passing seed.
         if report.stats["Seeds"]["run"] and report.stats["Seeds"]["run"] % 25 == 0:
             print("Seeds", counts(report.stats["Seeds"]), flush=True)
     report.save("Stopped on error" if report.errors else "Complete")
-    return 2 if report.errors else int(bool(report.first))
+    return (2 if report.errors else int(bool(report.first))), report.caught
+
+
+def world_of(name):
+    """A pinned world: a fixed case by its name, or a seed by its number."""
+    return (name, CASES[name]) if isinstance(name, str) else (name, generate)
 
 
 def main():
     args = arguments()
     isolate()
-    if args.stand_in:
-        import standin as rule
-        digest = hashlib.sha256(Path(rule.__file__).read_bytes()).hexdigest()
-    elif args.target == "verify-state":
-        scripts_dir = HERE.parents[2]
-        script_path = scripts_dir / "verify-state.py"
-        spec = importlib.util.spec_from_file_location("verify_state_real", script_path)
-        rule = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(rule)
-        h = hashlib.sha256(script_path.read_bytes())
-        verdict_path = scripts_dir / "verify_verdict.py"
-        if verdict_path.is_file():
-            h.update(verdict_path.read_bytes())
-        digest = h.hexdigest()
-    else:
-        sys.path.insert(0, str(HERE.parent / "reference"))
-        import reference as rule
-        digest = hashlib.sha256(Path(rule.__file__).read_bytes()).hexdigest()
     jobs = [(name, CASES[name]) for name in ([args.case] if args.case else CASES)]
-    if args.regressions or args.selections:
-        from generator import generate
     if not args.case and args.selections:
         jobs.extend((n, generate) for group in args.selections for n in group)
-    status = 0
-    for mutation in MUTATIONS if args.mutation == "all" else [args.mutation]:
-        args.mutation = mutation
-        if args.regressions:
-            jobs = [(n, generate) for n in MUTATIONS[mutation]]
-        status = max(status, run(args, jobs, rule, digest))
-        if status == 2:
-            break
+    if not args.mutation:
+        rule = load(None)
+        digest = hashlib.sha256(RULE.read_bytes()).hexdigest()
+        return run(args, jobs, rule, digest)[0]
+    status, table = 0, []
+    for name in MUTATIONS if args.mutation == "all" else [args.mutation]:
+        args.mutation = name
+        try:
+            rule = load(name)
+        except DoesNotApply as exc:
+            print(f"{name} red: {exc}", flush=True)
+            status = max(status, 1)
+            table.append((name, "does not apply"))
+            continue
+        digest = hashlib.sha256(source(name).encode()).hexdigest()
+        if args.regressions and not WITNESSES.get(name):
+            print(f"{name} red: no pinned witness", flush=True)
+            status = max(status, 1)
+            table.append((name, "no pinned witness"))
+            continue
+        selected = [world_of(w) for w in WITNESSES[name]] if args.regressions else jobs
+        code, caught = run(args, selected, rule, digest)
+        if code == 2:
+            return 2
+        # A mutation is caught only by a world it turns red that the rule keeps green, and
+        # every pinned world must still be one.
+        lost = [str(w) for w in WITNESSES[name] if str(w) not in caught] if args.regressions else []
+        if not caught or lost:
+            status = max(status, 1)
+        table.append((name, ("red on " + ", ".join(caught) if caught
+                             else "not turned red on a world the rule keeps green")
+                      + ("; no longer red on pinned " + ", ".join(lost) if lost else "")))
+    print("\nMutations:", flush=True)
+    for name, verdict in table:
+        print(f"- {name}: {verdict}", flush=True)
     return status
 
 

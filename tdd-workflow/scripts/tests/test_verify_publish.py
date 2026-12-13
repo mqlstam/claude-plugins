@@ -20,15 +20,14 @@ HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent
 PROOF_DIR = HERE / "proof"
 HARNESS_DIR = PROOF_DIR / "harness"
-REFERENCE_DIR = PROOF_DIR / "reference"
 
-for p in (str(SCRIPTS), str(HARNESS_DIR), str(REFERENCE_DIR)):
+for p in (str(SCRIPTS), str(HARNESS_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
 import verify_verdict as vv  # noqa: E402
-import reference as ref_rule  # noqa: E402
 import cases as proof_cases  # noqa: E402
+import mutations as proof_mutations  # noqa: E402
 from server import NotFound as HarnessNotFound, Server as HarnessServer, Unread as HarnessUnread, git as hgit, tree as htree  # noqa: E402
 from world import World, commit as hcommit, edit as hedit, review_dir as hreview_dir  # noqa: E402
 
@@ -67,33 +66,7 @@ def _clean_env() -> dict[str, str]:
     return env
 
 
-def _attach_branch_heads_if_absent(w: World) -> None:
-    """Until proof/harness/server.py gains branch_heads (owned by the suite writer), derive
-    branch heads from the bare server's refs/heads and non-fork open PRs so existing tests run."""
-    if hasattr(w.server, "branch_heads"):
-        return
-
-    def _branch_heads(commit_id: str) -> list[str]:
-        w.server.request("branch_heads")
-        out = hgit(w.remote, "for-each-ref", "--format=%(objectname) %(refname:short)", "refs/heads")
-        names = [
-            name
-            for line in out.splitlines()
-            if line
-            for oid, name in [line.split(" ", 1)]
-            if oid == commit_id
-        ]
-        if names:
-            return names
-        # Existing proof/harness/world.py pushes non-fork PR heads to refs/world/<sha>.
-        if any(pr.get("head") == commit_id and pr.get("head_in_repo") for pr in w.server.prs):
-            return [f"pr-{commit_id[:8]}"]
-        return []
-
-    w.server.branch_heads = _branch_heads
-
-
-def _run_world(builder, *, rule=vs, mutation=None, seed=0):
+def _run_world(builder, *, rule=vs, seed=0):
     saved = os.environ.copy()
     with tempfile.TemporaryDirectory(prefix="named-world-", dir="/tmp") as root:
         try:
@@ -101,8 +74,7 @@ def _run_world(builder, *, rule=vs, mutation=None, seed=0):
             env.update(HOME=root, XDG_CONFIG_HOME=str(Path(root) / ".config"))
             os.environ.clear()
             os.environ.update(env)
-            w = World(Path(root), seed, rule, mutation)
-            _attach_branch_heads_if_absent(w)
+            w = World(Path(root), seed, rule)
             builder(w)
             return w
         finally:
@@ -266,11 +238,12 @@ class AstPortBoundaryTest(unittest.TestCase):
 
 class NamedTestsSection11Test(unittest.TestCase):
     """Every named test in landing-v2.md §11's table, shown green on the real verify-state.py
-    and red on its past mistake / corresponding mutation in reference.py."""
+    and red on its past mistake: the corresponding mutation (proof/harness/mutations.py)
+    applied to a copy of verify_verdict.py."""
 
     def _assert_case(self, case_name: str, *, mutation: str | None = None, expect_red: bool = False):
-        rule = ref_rule if mutation is not None else vs
-        w = _run_world(proof_cases.CASES[case_name], rule=rule, mutation=mutation)
+        rule = proof_mutations.load(mutation) if mutation is not None else vs
+        w = _run_world(proof_cases.CASES[case_name], rule=rule)
         ordinary_red = [msg for exc, msg in w.problems if not exc]
         if expect_red:
             self.assertTrue(ordinary_red, f"expected {case_name} to be RED under mutation={mutation}")
@@ -412,7 +385,7 @@ class NamedTestsSection11Test(unittest.TestCase):
             w.publish(empty)
             w.withdraw(empty, rid)
 
-        w_mut = _run_world(empty_on_clean_merge, rule=ref_rule, mutation="withdraw-own-receipts")
+        w_mut = _run_world(empty_on_clean_merge, rule=proof_mutations.load("withdraw-own-receipts"))
         self.assertTrue([m for exc, m in w_mut.problems if not exc])
         w_ok = _run_world(empty_on_clean_merge)
         self.assertEqual(w_ok.problems, [])
@@ -580,8 +553,7 @@ class NamedTestsSection11Test(unittest.TestCase):
                 env.update(HOME=root_td, XDG_CONFIG_HOME=str(Path(root_td) / ".config"))
                 os.environ.clear()
                 os.environ.update(env)
-                w1 = World(Path(root_td), 7, vs, None, reader_shift=1)
-                _attach_branch_heads_if_absent(w1)
+                w1 = World(Path(root_td), 7, vs, reader_shift=1)
                 flow(w1)
             finally:
                 os.environ.clear()
@@ -646,22 +618,21 @@ class NamedTestsSection11Test(unittest.TestCase):
             # 1. Fork PR head: compare answers, pulls is empty (S6), branch_heads is empty -> refused, no POST.
             a = w.change(w.base, "A", {"f": "v1"})
             w.review(a)
-            w.send(a)  # refs/world/<a> only (not under refs/heads/)
-            orig_pulls = w.server.pulls
-            w.server.pulls = lambda _c: []
-            w.server.branch_heads = lambda _c: []
+            w.open_pull(a, fork=True)  # R holds a only as refs/pull/<n>/head
+            self.assertEqual(w.server.pulls(a), [])
+            self.assertEqual(w.server.branch_heads(a), [])
             ans = vs.publish(str(w.dev), a, w.server, machine="desktop")
             self.assertEqual(ans["outcome"], "refused")
             self.assertFalse(ans["posted"])
             self.assertIn("not the head of a branch of R", ans["reason"])
             self.assertIn("push the branch to R, then `publish` again", ans["reason"])
             self.assertIsNone(w.server.verdict(a))
-            w.server.pulls = orig_pulls
 
             # 2. Commit strictly under a branch's head: branch moved on -> branch_heads is empty -> refused, no POST.
             b = w.change(a, "B", {"f": "v2"})
             w.send(b, branch="feature")
-            w.server.branch_heads = lambda c: ["feature"] if c == b else []
+            self.assertEqual(w.server.branch_heads(b), ["feature"])
+            self.assertEqual(w.server.branch_heads(a), [])
             ans2 = vs.publish(str(w.dev), a, w.server, machine="desktop")
             self.assertEqual(ans2["outcome"], "refused")
             self.assertFalse(ans2["posted"])
@@ -683,7 +654,7 @@ class NamedTestsSection11Test(unittest.TestCase):
             w.publish(cm)
 
             # First withdraw writes mark, then open_heads fails -> unread, cm still green.
-            w.server.fail_next = "open_heads"
+            w.server.arm("open_heads", 1)
             ans1 = vs.withdraw(str(w.dev), a, "defect", w.server, machine="desktop")
             self.assertEqual(ans1["outcome"], "unread")
             self.assertEqual(ans1["marked"], [ra])
@@ -713,7 +684,7 @@ class NamedTestsSection11Test(unittest.TestCase):
             w.review(c)
             w.publish(c)
 
-            w.server.fail_next = "open_heads"
+            w.server.arm("open_heads", 1)
             ans1 = vs.withdraw(str(w.dev), a, "defect-a", w.server, machine="desktop")
             self.assertEqual(ans1["outcome"], "unread")
             self.assertEqual(ans1["marked"], [ra])
@@ -1073,18 +1044,6 @@ class NamedTestsSection11Test(unittest.TestCase):
 
         w = _run_world(flow)
         self.assertEqual(w.problems, [])
-
-    def test_all_31_fixed_cases_green_on_real_verify_state(self):
-        self.assertEqual(len(proof_cases.CASES), 31)
-        for name, fn in proof_cases.CASES.items():
-            with self.subTest(case=name):
-                w = _run_world(fn, rule=vs)
-                ordinary = [msg for exc, msg in w.problems if not exc]
-                self.assertEqual(ordinary, [], f"case {name} red: {ordinary}")
-                if name == "movedirect":
-                    self.assertTrue(any(exc for exc, _ in w.problems))
-                else:
-                    self.assertEqual(w.problems, [])
 
 
 class _FakeHTTPResponse:

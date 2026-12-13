@@ -196,10 +196,19 @@ in this clone, and `reason` says where its review is or which commit it rests on
 the call had posted `failure` on it three times. `refused`: R does not hold the commit, and nothing was written, no mark
 either. `unread`: a request failed; `failed` and `marked` say what was written before it.
 
-The description `publish` posts ends with ` @ <machine>:<git_dir>`: where it was
-published from (the product prints the host's name where the suite has the machine's
-label). It is a pointer for a reader and `withdraw` copies it into `pointers`
-for the heads it does not judge; neither function may decide anything from a description.
+The description `publish` posts is `<how>; review <root id>; <reader> @ <machine>:<git_dir>`
+(`<reader>` is the receipt's reader name without its last part): it ends with where it
+was published from (the product prints the host's name where the suite has the machine's
+label). GitHub keeps 140 characters. When the whole is longer, the place gives way first
+and the reader's name second, and the place is never lost: `<git_dir>` is cut from the
+left and shown as `...<tail>`, the tail no shorter than 24 characters (or the whole path
+when it is shorter than that); when that is still too long, the reader's name is cut from
+the right and shown as `<start>...`. So a description is at most 140 characters, holds
+` @ <machine>:`, and after it either `<git_dir>` whole or `...` and a tail of it of at
+least 24 characters. (A machine label so long that this cannot fit is outside the claim;
+the generator's labels are short.) It is a pointer for a reader and `withdraw` copies it
+into `pointers` for the heads it does not judge; neither function may decide anything from
+a description.
 
 ## 5. The server's answers, each a named assumption
 
