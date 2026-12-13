@@ -1359,8 +1359,12 @@ def _covers_at(
             p1, p2 = parents
             ok_p2, p2_on_main = sandbox.is_ancestor(p2, base)
             if not ok_p2:
-                res = _not_covered("failed to check whether second parent is on main")
-                memo[key] = res
+                res = _not_covered(
+                    "failed to check whether second parent is on main",
+                    hit_depth_limit=any_depth_limit,
+                )
+                if not any_depth_limit:
+                    memo[key] = res
                 return res
             if p2_on_main:
                 p1_mb = sandbox.unique_merge_base(p1, base)
@@ -1408,12 +1412,16 @@ def _covers_at(
                                     return cov
                             res = _not_covered(
                                 f"rule 3: merge {commit[:12]} differs from git's clean merge of "
-                                f"{p1[:12]} and {p2[:12]} and has no READY integration receipt"
+                                f"{p1[:12]} and {p2[:12]} and has no READY integration receipt",
+                                hit_depth_limit=any_depth_limit,
                             )
                             if not any_depth_limit:
                                 memo[key] = res
                             return res
-                        res = _not_covered("git merge-tree failed (missing object or unrelated histories)")
+                        res = _not_covered(
+                            "git merge-tree failed (missing object or unrelated histories)",
+                            hit_depth_limit=any_depth_limit,
+                        )
                         if not any_depth_limit:
                             memo[key] = res
                         return res

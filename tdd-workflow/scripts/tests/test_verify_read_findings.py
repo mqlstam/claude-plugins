@@ -490,5 +490,51 @@ class TokenThroughPipeTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 20)
 
 
+class DepthLimitTest(unittest.TestCase):
+    def test_depth_limit_on_one_path_leaves_another_open(self):
+        """The reader's doubt on MERGE_DEPTH: a commit first reached at the end of a long run
+        of merges, where its answer depends on the limit, is answered again on a shorter
+        path. Real depth: a run of MERGE_DEPTH - 2 reviewed integrations under A.
+
+        F has two read routes, M (older) and M2. Through M, P sits two merges deeper than
+        through M2; at that depth A is past the limit, so C falls to its rule-3 refusal.
+        Through M2 everything is within the limit and F is covered."""
+
+        def build(w: World):
+            seconds = iter(range(10_000))
+
+            def at_next_second():
+                # The rule reads ancestors oldest first; the dates put M before M2.
+                os.environ["GIT_COMMITTER_DATE"] = f"@{981_173_106 + next(seconds)} +0000"
+
+            def change(parent, subject, *others):
+                at_next_second()
+                return w.change(parent, subject, {subject: f"token-{subject}"}, *others)
+
+            r = change(w.base, "R")
+            covering = w.review(r)
+            below = r
+            for level in range(vv.MERGE_DEPTH - 2):
+                below = change(below, f"T{level}", w.base)
+                w.review(below, integration=covering)
+            a = below
+            q = change(a, "Q")
+            w.review(q)
+            c = change(q, "C", w.base)  # differs from the clean merge, no integration review
+            w.review(c, start=a)
+            p = change(c, "P", w.base)
+            w.review(p, integration=covering)
+            m = change(change(p, "M1", w.base), "M", w.base)
+            m2 = change(p, "M2", w.base)
+            w.review(m2, integration=covering)
+            f = change(m, "F", m2)
+            w.review(f, start=m)
+            w.review(f, start=m2)
+            cov = vs.covers(str(w.dev), f, w.base, machine="desktop")
+            self.assertTrue(cov["covered"], cov["reason"])
+
+        _run_world(build)
+
+
 if __name__ == "__main__":
     unittest.main()
