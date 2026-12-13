@@ -223,7 +223,9 @@ def head_is_clean(root: Path) -> bool:
 
 
 def now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    # Microseconds: `newest_receipt` takes the review that ended last, and a re-read or a
+    # delta often ends within the same second as the review before it.
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 def common_git_dir(root: Path) -> Path:

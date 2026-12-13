@@ -148,19 +148,42 @@ class Binding(unittest.TestCase):
         full, _ = start(self.run_)
         end(self.run_, full, "NEEDS_FIX")
         (self.root / "app.py").write_text("a = 'fixed'\n")
-        # Each continued review is named: receipts ended within one second tie on `ended`.
-        delta, _ = start(self.run_, "--delta", full)
+        delta, _ = start(self.run_, "--delta")
         end(self.run_, delta, "NEEDS_FIX")
-        first, out = start(self.run_, "--delta", delta)
+        first, out = start(self.run_, "--delta")
+        self.assertIn(f"after review {delta}", out)
         self.assertIn("re-reads its findings", out)
         end(self.run_, first, "NEEDS_FIX")
-        second, out = start(self.run_, "--delta", first)
+        second, out = start(self.run_, "--delta")
+        self.assertIn(f"after review {first}", out)
         self.assertIn("re-reads its findings", out)
         end(self.run_, second, "READY")
         head = self.commit("fix: findings answered")
         cov = vs.covers(str(self.root), head, self.base)
         self.assertTrue(cov["covered"], cov["reason"])
         self.assertEqual(cov["receipts"], [full, delta, first, second])
+
+    def test_the_full_readers_course_is_covered_with_all_three_receipts(self):
+        """The full read's exp1, by the plain commands: full NEEDS_FIX, the fix committed and
+        read as a delta that ends NEEDS_FIX, then `review-start --delta` with nothing changed,
+        a re-read, READY. Each plain `--delta` continues the review that ended last, also
+        when the two ended within one second; the head is covered with all three named."""
+        full, _ = start(self.run_)
+        end(self.run_, full, "NEEDS_FIX")
+        (self.root / "app.py").write_text("a = 'fixed'\n")
+        self.commit("fix")
+        delta, out = start(self.run_, "--delta")
+        self.assertIn(f"after review {full}", out)
+        self.assertNotIn("re-reads its findings", out)
+        end(self.run_, delta, "NEEDS_FIX")
+        reread, out = start(self.run_, "--delta")
+        self.assertIn(f"after review {delta}", out)
+        self.assertIn("re-reads its findings", out)
+        end(self.run_, reread, "READY")
+        head = git(self.root, "rev-parse", "HEAD")
+        cov = vs.covers(str(self.root), head, self.base)
+        self.assertTrue(cov["covered"], cov["reason"])
+        self.assertEqual(cov["receipts"], [full, delta, reread])
 
     def test_a_hidden_gitlink_is_no_reread_and_shows_in_overflow(self):
         review_id, _ = start(self.run_)
