@@ -33,12 +33,18 @@ Immediately after every withdrawal, if the server holds the named commit
 and the call could read and write, its newest verify/verdict must be failure.
 This applies from every clone, even one that holds no reviews.
 
-The only exception requires `unconfirmed`. On the same commit, the call
+Two exceptions require `unconfirmed`. First: on the same commit, the call
 must have posted three failures, each superseded by another poster's success
 before the next attempt or final readback. The last readback must show
 success. Check this from the server's ordered record of posts and reads.
-One competing success still requires newest failure and `withdrawn`.
-The open-head check below applies when the answer is `withdrawn`.
+Second: the server refused a failure the call posted after its first POST
+(over a success on an open head, or posted again at its readback), so that
+success is still the newest; the refused commit is excused, the named one
+still owes failure when its own post was recorded. One competing success
+still requires newest failure and `withdrawn`. When the server refuses the
+call's first POST, on the named commit, nothing was written: the answer is
+`unread` and no marker may be written. The open-head check below applies when
+the answer is `withdrawn`.
 
 A failure is final for its commit. If a withdrawal lands between a publish
 read and its post, the newest verdict must end as failure and the answer
@@ -86,10 +92,12 @@ generator never moves a branch while a call runs, so "at that post" is the whole
 `success` posts no `success`. It answers `withdrawn` with `failure` newest, or
 `unconfirmed` when its one failure post or the read after it failed, or that
 read still showed a `success`. An `unread` answer is allowed only before any post.
-A publish that was cut off is judged on its rerun, not by the race rule.
+A publish that raced a withdrawal owes `failure` newest and `withdrawn`, with the
+same exception. A publish that was cut off is judged on its rerun, not by the race
+rule.
 
-**Withdrawals complete each other.** Marks written by a call that did not end
-`withdrawn` are pending for that clone and machine. Standing successes may
+**Withdrawals complete each other.** Marks written by a call that ended `unread`
+or `unconfirmed` are pending for that clone and machine. Standing successes may
 still rest on them; a new publication may not. The next `withdrawn` call in that
 place owes them too: after it, no open green head may need any of them.
 
@@ -143,9 +151,11 @@ caller again on the rerun, so only each call's report is judged.
 **Refused.** A POST the server refuses records nothing and is no `post` event. It
 does not make `posted` true. The success of `publish` or the first failure of
 `withdraw` refused: the answer is `unread`. A failure put back over a success
-refused: `unconfirmed`, which the Final and contest rules then excuse. A refused
-commit is not in `failed`. The withdrawn-commit rule (a) does not apply after a
-refusal, as it does not after an `Unread`.
+refused: `unconfirmed`, which the Final rule and the second exception of
+Withdrawn (a) then excuse. A refused commit is not in `failed`. The
+withdrawn-commit rule (a) does not apply when the call's first POST was refused,
+as it does not after an `Unread`; after a later refusal it applies to the named
+commit.
 
 **Between two requests.** A world of this class names two commands of two sessions
 of one person (one token: statuses name the token's owner). Uncut, the waiting

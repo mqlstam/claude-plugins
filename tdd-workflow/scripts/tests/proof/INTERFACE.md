@@ -45,11 +45,15 @@ Terms the sentence rests on (the product's, not the rule's):
 - *Withdrawn*: `withdraw <commit>` is a reader saying that commit's verdict is wrong. Two
   things follow. (a) From whichever clone it is said: when R holds the commit, the commit
   itself has no `success` afterwards (its newest `verify/verdict` is `failure`), whether
-  or not that clone holds any review of it. One exception, which the answer must state as
+  or not that clone holds any review of it. Two exceptions, which the answer must state as
   `unconfirmed`: another poster's `success` followed each of three failures the call
-  posted (S7: a status cannot hold against a poster who answers every one). A single
-  `success` posted between the call's post and its readback is not that exception: the
-  call posts again. (b) Said in the clone where the reviews that commit's verdict rests
+  posted (S7: a status cannot hold against a poster who answers every one); or the
+  server refused a `failure` the call posted over a `success` after its first post (on
+  an open head, or posting again at its readback; section 4, `Refused`), so that
+  `success` is still the newest. A single `success` posted between the call's post and
+  its readback is not an exception: the call posts again. When the server refuses the
+  call's first post, on the named commit, nothing was written and nothing is marked: the
+  answer is `unread`, with the server's reason. (b) Said in the clone where the reviews that commit's verdict rests
   on were made, those reviews are withdrawn, every one its success needs, also the
   reviews of commits under it (a clean merge of the default branch rests on the review of
   the commit it merged onto). Afterwards, when the answer is `withdrawn`, no open pull
@@ -74,8 +78,8 @@ Terms the sentence rests on (the product's, not the rule's):
 - *Published where*: a `success` is posted only on a commit that is the head of a branch
   of R at that moment. A commit that lives only in a fork of R, or under a branch's head,
   gets none, whatever reviews cover it.
-- *A withdrawal is completed by the next one*: a `withdraw` that ends `unread` after
-  writing marks may leave an open head green on a marked review. The next `withdraw` in
+- *A withdrawal is completed by the next one*: a `withdraw` that ends `unread` or
+  `unconfirmed` after writing marks may leave an open head green on a marked review. The next `withdraw` in
   that clone that ends `withdrawn`, of any commit, leaves none.
 - *Cut off, then run again*: a `publish` or a `withdraw` in which one request to the
   server fails (`Unread` at that request, whichever request it is; for a POST, with the

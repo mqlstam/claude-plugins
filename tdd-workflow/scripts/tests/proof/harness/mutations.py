@@ -25,11 +25,11 @@ class DoesNotApply(Exception):
 COVERING_REVIEW = [
     ("    reviewer: str\n    ended: str\n",
      "    reviewer: str\n    ended: str\n    covering_review: str | None = None\n"),
-    ('            ended=ended if isinstance(ended, str) else "",\n',
-     '            ended=ended if isinstance(ended, str) else "",\n'
-     '            covering_review=request.get("coveringReview")\n'
-     '            if isinstance(request.get("coveringReview"), str)\n'
-     '            else None,\n'),
+    ('        ended=ended if isinstance(ended, str) else "",\n',
+     '        ended=ended if isinstance(ended, str) else "",\n'
+     '        covering_review=request.get("coveringReview")\n'
+     '        if isinstance(request.get("coveringReview"), str)\n'
+     '        else None,\n'),
 ]
 
 TREE_BINDS = '''def _predecessor_chain_to_full(receipts, start_id):
@@ -94,12 +94,13 @@ def _evaluate_covers('''
 
 FIRST_READ_RESTORE = """        return _restore_overwritten_withdrawal(
             head,
-            statuses,
+            _overwritten_failure_description(statuses),
             server,
             how=cov.how,
             receipts=cov_receipts,
             branch=branch,
             open_head_prs=open_head_prs,
+            posted_before=False,
         )
 """
 
@@ -142,6 +143,24 @@ JUDGED_BY_COVERAGE = """                    cov_unmarked = _evaluate_covers(sand
 
 NEEDS_FIX_LINK = ('        return nxt.kind == "delta" and nxt.predecessor == prev.id '
                   'and nxt.base == prev.tree\n')
+
+# The re-read lineage's walk (b5748a3): a review continuing a NEEDS_FIX with that review's
+# own two trees stands in its place, and the chain names both.
+REREAD_LINEAGE = """    lineage = [r.id]
+    cur = r
+    while cur.kind == "delta" and cur.predecessor in receipts and cur.predecessor not in lineage:
+        link = receipts[cur.predecessor]
+        if not (
+            link.kind in ("full", "delta")
+            and link.verdict == "NEEDS_FIX"
+            and link.base == cur.base
+            and link.tree == cur.tree
+        ):
+            break
+        lineage.insert(0, link.id)
+        cur = link
+    return lineage
+"""
 
 MUTATIONS = {
     "tree-binds": COVERING_REVIEW + [
@@ -202,8 +221,8 @@ MUTATIONS = {
          '            and (r.base == start_tree or (\n'
          '                len(r.parents) == 2 and sandbox.tree_of(r.parents[0]) == start_tree))\n'
          '        ):\n'),
-        ("            if _can_follow(prev, nxt):\n",
-         "            if _can_follow(prev, nxt, sandbox):\n"),
+        ("            if any(_can_follow(prev, receipts[link]) for link in lineages[rid]):\n",
+         "            if any(_can_follow(prev, receipts[link], sandbox) for link in lineages[rid]):\n"),
         ("            chain_cache[ckey] = _find_read_chain(receipts, start_t, target_t)\n",
          "            chain_cache[ckey] = _find_read_chain(receipts, start_t, target_t, sandbox)\n"),
     ],
@@ -403,18 +422,75 @@ MUTATIONS = {
         ("    if _has_verdict_failure(after):\n"
          "        return _restore_overwritten_withdrawal(\n"
          "            head,\n"
-         "            after,\n"
+         "            _overwritten_failure_description(after),\n"
          "            server,\n"
          "            how=cov.how,\n"
          "            receipts=cov_receipts,\n"
          "            branch=branch,\n"
          "            open_head_prs=open_head_prs,\n"
+         "            posted_before=True,\n"
          "        )\n"
          "\n",
          ""),
     ],
     "publish-leaves-overwritten": [
         (FIRST_READ_RESTORE, WITHDRAWN_UNPOSTED),
+    ],
+    "publish-reads-marks-once": [
+        ("            cov_unmarked = _coverage_without_marks(\n"
+         "                sandbox, common_dir, resolved_machine, head, base_res.base\n"
+         "            )\n"
+         "            if cov_unmarked.covered:\n"
+         "                return _withdrawn_here(\n"
+         "                    head,\n"
+         "                    server,\n"
+         "                    _mark_description(common_dir, cov_unmarked.receipts)\n"
+         '                    or _withdrawal_description("a review this commit needs was withdrawn in this clone"),\n'
+         "                    how=cov_unmarked.how,\n"
+         "                    receipts=tuple(cov_unmarked.receipts),\n"
+         "                    branch=branch,\n"
+         "                )\n",
+         ""),
+        ("    description = _mark_description(common_dir, cov.receipts)\n"
+         "    if description is None:\n"
+         "        return None\n"
+         "    with _Sandbox(common_dir) as sandbox:\n"
+         "        now = _evaluate_covers(sandbox, _load_receipts(common_dir, machine=machine), head, base)\n"
+         "    return None if now.covered else description\n",
+         "    return None\n"),
+    ],
+    "reread-as-delta": [
+        (REREAD_LINEAGE, "    return [r.id]\n"),
+    ],
+    # Two places: the lineage stops comparing trees, and a lineage joins at the start where
+    # its first link does (the rule's own test, the review's base, is the same there only
+    # while the trees are compared).
+    "reread-any-trees": [
+        (REREAD_LINEAGE,
+         REREAD_LINEAGE.replace("            and link.base == cur.base\n"
+                                "            and link.tree == cur.tree\n", "")),
+        ('        if r.kind in ("full", "delta") and r.base == start_tree:\n',
+         '        if r.kind in ("full", "delta") and receipts[lineages[rid][0]].base == start_tree:\n'),
+    ],
+    "reread-closes-course": [
+        ("            if any(_can_follow(prev, receipts[link]) for link in lineages[rid]):\n",
+         "            settled = len(lineages[rid]) > 1 and nxt.verdict == \"READY\"\n"
+         "            if any(_can_follow(prev, receipts[link]) for link in lineages[rid]) or (\n"
+         "                settled and receipts[lineages[rid][0]].base == prev.tree\n"
+         "            ):\n"),
+    ],
+    "reread-drops-the-rejected": [
+        ("            queue.append((rid, lineages[rid]))\n",
+         "            queue.append((rid, [rid]))\n"),
+        ("                queue.append((rid, _dedup_preserve(path + lineages[rid])))\n",
+         "                queue.append((rid, _dedup_preserve(path + [rid])))\n"),
+    ],
+    "refused-post-unconfirmed": [
+        ("def _is_error(exc: BaseException, name: str) -> bool:\n"
+         "    return type(exc).__name__ == name\n",
+         "def _is_error(exc: BaseException, name: str) -> bool:\n"
+         '    kind = "Unread" if type(exc).__name__ == "Refused" else type(exc).__name__\n'
+         "    return kind == name\n"),
     ],
 }
 
@@ -441,6 +517,12 @@ WITNESSES = {
     "withdraw-this-run-only": ("cut-withdraw",),
     "publish-newest-only": (377, 378),
     "publish-leaves-overwritten": ("publish-over-failure", 422),
+    "publish-reads-marks-once": ("withdraw-inside-publish",),
+    "reread-as-delta": ("reread-later",),
+    "reread-any-trees": ("reread-astray",),
+    "reread-closes-course": ("course-left-open",),
+    "reread-drops-the-rejected": (8,),
+    "refused-post-unconfirmed": ("cut-publish",),
 }
 
 _loaded = {}

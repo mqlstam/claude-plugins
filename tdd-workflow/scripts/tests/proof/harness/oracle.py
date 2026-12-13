@@ -133,8 +133,8 @@ def refused_report(command, head, events, actor, answer):
     if answer.get("posted") and not sent:
         found.append(f"{command} {head[:10]} answered posted=True when its only POSTs were "
                      "refused")
-    opening = first.state == "success" if command == "publish" else not any(
-        e.action in ("post", "refused") and e.state == "failure" for e in mine[:mine.index(first)])
+    opening = (first.state == "success" if command == "publish"
+               else posts_of(events, actor)[0] is first)
     expected = "unread" if opening else "unconfirmed"
     if outcome != expected:
         what = ("its success" if command == "publish" else "its first failure") if opening else (
@@ -148,6 +148,32 @@ def refused_report(command, head, events, actor, answer):
             found.append(f"{command} {head[:10]} listed {e.commit[:10]} in failed, but the "
                          "server refused that failure")
     return found
+
+
+def posts_of(events, actor):
+    """The POSTs the actor sent, in order: recorded (`post`), refused, or cut off before it
+    was recorded (`unread` with nothing recorded). A lost answer is its own `post`."""
+    mine = [e for e in events if e.actor == actor]
+    return [e for before, e in zip([None, *mine], mine)
+            if e.action in ("post", "refused") or (
+                e.action == "unread" and e.state == "post_status" and not (
+                    before and before.action == "post" and before.commit == e.commit))]
+
+
+def refused_first(events, actor, head):
+    """Section 1, Withdrawn (a): the server refused the call's first POST, on the named
+    commit. Nothing was written and nothing is marked; the answer is `unread`."""
+    sent = posts_of(events, actor)
+    return bool(sent) and sent[0].action == "refused" and sent[0].commit == head
+
+
+def put_back_refused(events, actor):
+    """Section 1, Withdrawn (a), the second exception: the commits on which the server
+    refused a `failure` the call posted after its first POST (over a `success` on an open
+    head, or posting again at its readback). That `success` is still the newest, and the
+    answer is `unconfirmed`."""
+    return {e.commit for e in posts_of(events, actor)[1:]
+            if e.action == "refused" and e.state == "failure"}
 
 
 def answered_posts(events, actor):
@@ -247,7 +273,10 @@ def final(before, events, actor, head, newest, answer):
             return "publish left success over a previous failure"
     elif not cut and any(e.action == "post" and e.commit == head and e.state == "failure"
                          and e.actor != actor for e in events):
-        # A call that was cut off is judged by its rerun (section 1, Cut off).
-        if newest != "failure" or outcome != "withdrawn":
+        # A call that was cut off is judged by its rerun (section 1, Cut off). Final's one
+        # exception holds here too: the failure it put back, or the read after it, failed
+        # or was refused (section 4, Refused), or that read still showed a success.
+        if (newest != "failure" or outcome != "withdrawn") and not (
+                outcome == "unconfirmed" and excused(mine)):
             return (f"publish raced a withdrawal and left {newest!r} "
                     f"({outcome}), expected failure and withdrawn")

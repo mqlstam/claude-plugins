@@ -9,7 +9,8 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from oracle import (KINDS, Review, answered_posts, contested, explain, final, landing,
-                    pointed, published_where, refused_report, rejected_left_out)
+                    pointed, published_where, put_back_refused, refused_first, refused_report,
+                    rejected_left_out)
 from server import NotFound, Refused, Server, Unread, blobs, exists, git, invoke, merge, tree
 
 
@@ -561,7 +562,7 @@ class World:
         repo = self.door(repo or self.dev)
         place = self.place(repo)
         held = exists(self.remote, head)
-        unread = self.server.unread, self.server.refused
+        unread = self.server.unread
         before = self.markers(repo)
         start = len(self.server.status_events)
         actor = self.server.actor
@@ -573,13 +574,17 @@ class World:
                                 for key in ("marked", "failed", "kept", "not_judged"))))
         # A contest on a dependent head cannot excuse losing the named commit.
         newest = self.server.verdict(head)
+        opened = refused_first(events, actor, head)
         interrupted = set()
         if answer["outcome"] == "unconfirmed":
-            interrupted = {h for h in answer["failed"] if contested(events, actor, h)}
+            # Section 1, Withdrawn (a): the two exceptions.
+            interrupted = ({h for h in answer["failed"] if contested(events, actor, h)}
+                           | put_back_refused(events, actor))
             if not interrupted:
                 self.red("unconfirmed without three failures each superseded by another "
-                         "poster's success on the same commit")
-        if held and unread == (self.server.unread, self.server.refused):
+                         "poster's success on the same commit, and without a failure put "
+                         "back over a success that the server refused")
+        if held and unread == self.server.unread and not opened:
             if newest != "failure" and head not in interrupted:
                 self.red(f"withdraw {head[:10]} from {repo.name} left newest verify/verdict "
                          f"{newest!r} ({answer['outcome']})")
@@ -587,6 +592,9 @@ class World:
                 self.red(f"withdraw {head[:10]} answered {answer['outcome']} instead of withdrawn")
         present = self.markers(repo)
         marked = present - before
+        if opened and (marked or answer["marked"]):
+            self.red(f"withdraw {head[:10]} had its first post refused, yet marked "
+                     + ",".join(sorted(marked | set(answer["marked"]))))
         if not held and (answer["outcome"] != "refused" or marked or answer["marked"]
                          or answer["failed"] or newest is not None):
             self.red("withdrawal of an absent commit must refuse without writing")
@@ -633,7 +641,8 @@ class World:
                 self.mark("withdrawal-completes-earlier")
             self.withdrawn |= own | self.pending.pop(place, set())
             self.check("after withdrawal", withdrawal=True)
-        elif own:
+        elif own and answer["outcome"] in ("unread", "unconfirmed"):
+            # Section 1, A withdrawal is completed by the next one.
             self.pending.setdefault(place, set()).update(own)
             self.mark("withdrawal-left-marks")
         return answer
