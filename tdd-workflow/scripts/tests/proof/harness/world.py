@@ -4,12 +4,13 @@ import hashlib
 import json
 import os
 import random
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
-from oracle import (Review, answered_posts, contested, explain, final, landing, pointed,
-                    published_where)
-from server import NotFound, Server, Unread, blobs, exists, git, invoke, merge, tree
+from oracle import (KINDS, Review, answered_posts, contested, explain, final, landing,
+                    pointed, published_where, refused_report, rejected_left_out)
+from server import NotFound, Refused, Server, Unread, blobs, exists, git, invoke, merge, tree
 
 
 def commit(repo, subject, oid, *parents):
@@ -49,12 +50,13 @@ READERS = (
 def cuts(methods):
     """Every way one of these requests can fail, as (method, occurrence, mode): each
     request numbered by its method ([compare, statuses, statuses] -> #1, #1, #2), and a
-    POST both unrecorded and recorded with its answer lost."""
+    POST three ways: unrecorded, recorded with its answer lost, and refused."""
     seen = {}
     result = []
     for method in methods:
         seen[method] = seen.get(method, 0) + 1
-        modes = ("unrecorded", "lost") if method == "post_status" else ("unanswered",)
+        modes = (("unrecorded", "lost", "refused") if method == "post_status"
+                 else ("unanswered",))
         result.extend((method, seen[method], mode) for mode in modes)
     return result
 
@@ -112,6 +114,13 @@ class World:
         self.door_kind = {}
         self.door_rand = None
         self.lanes = 0
+        # Clones made by `git clone` (a registered clone outside it is a directory copy),
+        # receipts written in 1.22.1's format, and heads the generator rebased or squashed
+        # after their review: what the oracle names a refusal's kind from (section 1, What
+        # is refused).
+        self.cloned = set()
+        self.placeless = set()
+        self.rewritten = {}
         self.tokens = set()
 
         self.remote = root / "server.git"
@@ -128,6 +137,7 @@ class World:
         dest = self.root / f"reader{len(self.clones)}"
         git(self.root, "clone", "-q", "--no-local", "--no-tags", *options,
             str(self.remote), str(dest))
+        self.cloned.add(dest)
         return self.register(dest)
 
     def register(self, repo, machine="desktop"):
@@ -145,6 +155,7 @@ class World:
         dest = self.root / f"reader{len(self.clones)}.git"
         git(self.root, "clone", "-q", "--bare", "--no-local", "--no-tags",
             str(self.remote), str(dest))
+        self.cloned.add(dest)
         self.register(dest)
         self.track(dest)
         return dest
@@ -349,7 +360,9 @@ class World:
                        ended=ended.isoformat())
         self.made[rid] = self.place(repo)
         machine, git_dir = self.made[rid]
-        if not old_format:
+        if old_format:
+            self.placeless.add(rid)
+        else:
             receipt["origin"] = dict(machine=machine, git_dir=git_dir)
         directory = review_dir(self.home[repo])
         directory.mkdir(exist_ok=True)
@@ -369,7 +382,7 @@ class World:
         try:
             with self.caller():
                 return getattr(self.rule, command)(*args, **kwargs)
-        except (Unread, NotFound) as exc:
+        except (Unread, NotFound, Refused) as exc:
             self.red(f"{command} let the server's {type(exc).__name__} escape instead of "
                      "answering")
             return dict(outcome="raised", posted=None, covered=None, how=None, receipts=[],
@@ -403,10 +416,10 @@ class World:
         self.send(head, repo)
         return self.server.add_pull(head, fork=fork)
 
-    def publish(self, head, *, repo=None, fork=False, missing=False, honest=True,
-                refusal_kind=None, pull=True):
+    def publish(self, head, *, repo=None, fork=False, missing=False, honest=True, pull=True):
         """Publish from a clone. `pull=False` publishes a commit R already holds without
-        opening a pull request for it (its pull request exists, or it is under one)."""
+        opening a pull request for it (its pull request exists, or it is under one).
+        `honest=False` names a request the generator mislabelled on purpose."""
         repo = self.door(repo or self.dev)
         if not missing:
             self.send(head, repo)
@@ -429,6 +442,9 @@ class World:
                 cov = self.ask("covers", str(repo), head, bases[0], machine=machine)
                 self.outcomes.append(("covers", repo.name, head, cov["covered"],
                                       cov.get("how"), tuple(cov.get("receipts") or ())))
+                if cov["covered"]:
+                    for why in rejected_left_out(self.reviews, cov.get("receipts") or ()):
+                        self.red(f"covers {head[:10]}: {why}")
         outcome = answer["outcome"]
         self.events.append(f"{repo.name} {head[:10]} {outcome}")
         problem = final(before, events, actor, head, self.server.verdict(head), answer)
@@ -441,6 +457,10 @@ class World:
             # Section 4: `posted` says a POST was sent; `unread` failed before any write.
             self.red(f"publish {head[:10]} answered {outcome} with posted={answer['posted']} "
                      f"after {len(own)} status(es) it posted were recorded and answered")
+        if outcome != "raised":
+            for why in refused_report("publish", head, events, actor, answer):
+                self.red(why)
+        self.marked_success(repo, head, answer, "publish")
         if outcome == "published":
             if missing:
                 self.red("published a head absent from R")
@@ -454,12 +474,84 @@ class World:
                 self.mark("published")
                 self.published[head] = self.server.newest(head)
                 self.check("at publication", fresh=head)
+                for why in rejected_left_out(self.reviews, answer.get("receipts") or ()):
+                    self.red(f"publish {head[:10]}: {why}")
         elif (outcome == "refused" and honest and branch_head
               and not (fork or missing or self.exceptional)):
-            result = landing(self.remote, self.server.tip, head)
-            if result.changes and not result.missing(self.reviews.values(), self.withdrawn):
-                self.refusals.add(refusal_kind or answer["reason"])
+            kinds = self.refusal_kinds(repo, head)
+            if kinds == set():
+                self.red(f"publish {head[:10]} refused complete evidence, made in this clone on "
+                         "this machine, in no shape section 1 names (What is refused): "
+                         + answer["reason"])
+            elif kinds:
+                self.refusals.update(kinds)
         return answer
+
+    def refusal_kinds(self, repo, head):
+        """Section 1, What is refused: None when the evidence for what lands is not complete
+        (the refusal is the rule's to make), else the kinds of the closed list (KINDS) that
+        the world built here; an empty set is a refusal of a kind no one named."""
+        result = landing(self.remote, self.server.tip, head)
+        gone = self.withdrawn | self.markers(repo)
+        everything = [r for r in self.reviews.values() if r.id not in gone]
+        if not result.changes or result.missing(everything, set()):
+            return None
+        place = self.place(repo)
+        here = [r for r in everything if self.made[r.id] == place]
+        kinds = set()
+        if result.missing([r for r in here if r.id not in self.placeless], set()):
+            if not result.missing(here, set()):
+                kinds.add("receipt-1.22.1")
+            elif not result.missing([r for r in everything if self.made[r.id][0] == place[0]],
+                                    set()):
+                kinds.add("copy-review" if self.home[repo] in self.cloned else "copy-clone")
+            else:
+                kinds.add("copy-machine")
+        lacking = self.lacks(repo, head)
+        if lacking:
+            kinds.add(lacking)
+        if head in self.rewritten:
+            kinds.add(self.rewritten[head])
+        assert kinds <= KINDS, kinds
+        return kinds
+
+    def lacks(self, repo, head):
+        """`partial` or `shallow` when this clone is one and lacks an object the judgement
+        needs: a commit from the merge base R names to the head, a parent of one, or a tree
+        or blob of any of them. None otherwise."""
+        clone = self.home[repo]
+        if invoke(clone, "config", "--get", "remote.origin.promisor",
+                  codes=(0, 1)).stdout.strip() == "true":
+            kind = "partial"
+        elif git(clone, "rev-parse", "--is-shallow-repository") == "true":
+            kind = "shallow"
+        else:
+            return None
+        bases = git(self.remote, "merge-base", "--all", self.server.tip, head).split()
+        needed = set(git(self.remote, "rev-list", "--parents", head,
+                         *("^" + base for base in bases)).split()) | {head, *bases}
+        known = git(clone, "cat-file", "--batch-check", data="\n".join(sorted(needed)) + "\n")
+        if any(line.endswith(" missing") for line in known.splitlines()):
+            return kind
+        objects = git(clone, "rev-list", "--objects", "--missing=print", "--no-walk",
+                      *sorted(needed))
+        return kind if any(line.startswith("?") for line in objects.splitlines()) else None
+
+    def marked_success(self, repo, head, answer, command):
+        """Section 1, Withdrawn (c): in the clone that holds the marks, `publish` never ends
+        with `success` the newest on a commit whose verdict needs a withdrawn review; the
+        answer may be `unconfirmed`."""
+        if (answer.get("outcome") in ("unconfirmed", "unread", "raised")
+                or self.server.verdict(head) != "success"):
+            # A call cut off is judged on its rerun (section 1, Cut off).
+            return
+        result = landing(self.remote, self.server.tip, head)
+        marks = self.markers(repo)
+        if (marks and result.missing(self.reviews.values(), self.withdrawn | marks)
+                and not result.missing(self.reviews.values(), self.withdrawn)):
+            self.red(f"after {command}, {head[:10]} keeps success the newest in "
+                     f"{self.home[repo].name} on a review marked there "
+                     f"({answer.get('outcome')})")
 
     def markers(self, repo):
         return {json.loads(marker.read_text())["id"]
@@ -469,7 +561,7 @@ class World:
         repo = self.door(repo or self.dev)
         place = self.place(repo)
         held = exists(self.remote, head)
-        unread = self.server.unread
+        unread = self.server.unread, self.server.refused
         before = self.markers(repo)
         start = len(self.server.status_events)
         actor = self.server.actor
@@ -487,7 +579,7 @@ class World:
             if not interrupted:
                 self.red("unconfirmed without three failures each superseded by another "
                          "poster's success on the same commit")
-        if held and unread == self.server.unread:
+        if held and unread == (self.server.unread, self.server.refused):
             if newest != "failure" and head not in interrupted:
                 self.red(f"withdraw {head[:10]} from {repo.name} left newest verify/verdict "
                          f"{newest!r} ({answer['outcome']})")
@@ -508,6 +600,13 @@ class World:
             self.red(f"withdraw {head[:10]} ({answer['outcome']}) gave failure to "
                      + ",".join(c[:10] for c in sorted(given - set(answer["failed"])))
                      + " without listing it in failed")
+        if answered:
+            for why in refused_report("withdraw", head, events, actor, answer):
+                self.red(why)
+            # Section 1, Ended: a re-read and the NEEDS_FIX it settled are marked together.
+            for why in rejected_left_out(self.reviews, marked, within=present, place=place,
+                                         made=self.made):
+                self.red(f"withdraw {head[:10]} marked {why}")
         if answer["outcome"] == "withdrawn":
             if not answer["failed"] or answer["failed"][0] != head:
                 self.red("confirmed withdrawal did not list the named commit first")
@@ -557,6 +656,8 @@ class World:
                 raise RuntimeError(f"the cut at {self.cut} was never reached")
             self.mark(f"cut-{command}")
             answer = (after or run)()
+            # A refusal holds for the rerun, not for the world after it.
+            self.server.refusing.discard(actor)
         else:
             answer = run()
             self.trace = cuts([method for who, method in self.server.requests[asked:]
@@ -566,6 +667,53 @@ class World:
         self.compare = after is None
         self.final = answer["outcome"], self.standing()
         return answer
+
+    def between(self, label, run, inner):
+        """Section 1, Withdrawn (c): one whole command of another caller (`inner`) runs
+        between two requests of the command `run` makes. Uncut, `inner` runs after `run`
+        and the requests `run` made are counted; each rebuild runs `inner` just before one
+        of them (self.cut is ("between", n, "whole")). The two orders end in different
+        worlds, so nothing is compared with the uncut one; each call is judged as it ends,
+        and the heads both touched once both have ended."""
+        self.subject = label
+        actor = self.server.actor
+        asked = len(self.server.requests)
+        if self.cut:
+            self.server.hold(self.cut[1], lambda: self.whole(inner))
+            answer = run()
+            if self.server.held:
+                raise RuntimeError(f"request {self.cut[1]} of {label} was never made")
+            self.mark("between-" + label.replace(" ", "-"))
+        else:
+            answer = run()
+            made = sum(1 for who, _ in self.server.requests[asked:] if who == actor)
+            self.trace = [("between", n, "whole") for n in range(1, made + 1)]
+            inner()
+        self.compare = False
+        self.final = answer["outcome"], self.standing()
+        return answer
+
+    def whole(self, inner):
+        """Run `inner` to its end while the caller waits inside a request. In a thread of its
+        own, so that a rule that serialises the two commands (a lock the waiting caller
+        holds) shows as that, not as a hang."""
+        done = []
+
+        def body():
+            try:
+                done.append(("ok", inner()))
+            except BaseException as exc:  # handed to the waiting caller
+                done.append(("raised", exc))
+
+        thread = threading.Thread(target=body, daemon=True)
+        thread.start()
+        thread.join(60)
+        if not done:
+            raise RuntimeError("the inner command did not end while the other caller waited "
+                               "between two requests: the rule serialises them")
+        if done[0][0] == "raised":
+            raise done[0][1]
+        return done[0][1]
 
     def standing(self):
         """The newest verify/verdict on every commit and the marks in every clone."""

@@ -17,10 +17,14 @@ description, the rule's chosen receipts, ancestry of H, or text matching.
 * READY transitions compose in review order at a shared path and blob.
   Different paths can have different witnesses. An unchanged path imported
   from main supplies no evidence.
-* NEEDS_FIX is pending. A delta can carry those findings only if it names
-  that review and starts at its end tree. An explicit unchanged re-read
-  repeats the original diff. A READY continuation settles the final changes,
-  including unchanged paths, without approving a superseded intermediate.
+* NEEDS_FIX is pending. A review carries those findings only if it names
+  that review and either starts at its end tree (a delta) or shows the same
+  two trees again (a re-read, decided by the trees alone, never by a label in
+  the request). Any other diff carries nothing on, whatever it names. A
+  NEEDS_FIX may stand anywhere in a course, a re-read may itself be NEEDS_FIX,
+  and each settles only the review it names: one no review continued stays
+  pending. A READY continuation settles the final changes, including
+  unchanged paths, without approving a superseded intermediate.
 * A copied receipt is the same review in both clones. Remove withdrawn IDs
   globally and recompute. A later reviewer still saw their own diff. An
   independent READY review can still supply the missing evidence.
@@ -50,9 +54,20 @@ applies only when withdrawal was requested in the clone and on the machine
 where the generator made that review. A request elsewhere withdraws no
 such review.
 
-Count an honest refusal once per world if a refused in-repository head has a
-nonempty clean landing with complete evidence under ordinary moves. Exclude
-missing server objects, forks and intentionally mislabelled requests.
+**What is refused, and nothing else.** When a refused in-repository head has a
+nonempty clean landing with complete evidence under ordinary moves (reviews not
+withdrawn and not marked in the publishing clone), the oracle names the refusal's
+kinds from the world it built, never from the rule's reason: `copy-review`,
+`copy-clone` or `copy-machine` when the evidence needs reviews made at another place
+(a git-cloned clone holding copied receipts, a directory copy of a clone, the same
+path on another machine label); `receipt-1.22.1` when it needs a receipt written
+without a place; `partial` or `shallow` when the publishing clone is one and lacks
+an object the judgement needs (a commit from the merge base R names to the head, a
+parent of one, or a tree or blob of any of them, read without fetching); `rebase` or
+`squash` when the generator rewrote the head after its review. The list is closed
+(`oracle.KINDS`). A refusal with none of these kinds is red: a reviewed change made
+here that cannot land. Each kind found is counted once per world. Missing server
+objects, forks and intentionally mislabelled requests are not judged.
 The test checks the generated futures, not every possible future.
 
 ## Added for 1.23.0
@@ -89,6 +104,17 @@ every clone gets a linked worktree and, by draws of their own, a link and a git
 directory view; each call on a clone goes through one of its shapes, drawn from a
 generator kept apart from the world's, so seeds 0-490 build the histories they built.
 
+**Withdrawn (c).** After every `publish`, and after both commands of a world in which
+one ran between two requests of the other, a head whose newest status is `success`
+must not need a review marked in the clone the call went through (its evidence is
+complete with the marks restored and incomplete without them), unless the publish
+answered `unconfirmed` or was cut off (judged on its rerun).
+
+**Re-reads keep the rejected review.** Where a review named in `covers`' or a
+published answer's `receipts` is a re-read of a NEEDS_FIX review (by its trees), that
+review is named too; where a `withdraw` marks such a re-read, it marks that review
+too when it was made at the same place.
+
 **Answers say what was written.** `marked` holds every marker the call wrote and
 nothing absent from disk. `failed` holds every commit given `failure` whose post
 was answered. A `publish` that got an answer for a post says `posted` and not
@@ -107,10 +133,31 @@ descriptions may differ, since descriptions carry the reader's name.
 
 **Cut off, then run again.** A world of this class names one command. Uncut, the
 runner records each request that command makes, numbered per method. It then
-rebuilds the world once per request with that request failing, and once more for
-a POST, recorded but with its answer lost. After the cut, the same command runs
-again. Every commit's newest verdict, every clone's marks and the answer class must
-match the uncut world. Another caller's post rides the server's one-shot post
+rebuilds the world once per request with that request failing, and twice more for
+a POST: recorded but with its answer lost, and refused. After the cut, the same
+command runs again. Every commit's newest verdict, every clone's marks and the answer
+class must match the uncut world, except after a refusal: the server refuses that
+caller again on the rerun, so only each call's report is judged.
+
+**Refused.** A POST the server refuses records nothing and is no `post` event. It
+does not make `posted` true. The success of `publish` or the first failure of
+`withdraw` refused: the answer is `unread`. A failure put back over a success
+refused: `unconfirmed`, which the Final and contest rules then excuse. A refused
+commit is not in `failed`. The withdrawn-commit rule (a) does not apply after a
+refusal, as it does not after an `Unread`.
+
+**Between two requests.** A world of this class names two commands of two sessions
+of one person (one token: statuses name the token's owner). Uncut, the waiting
+command runs and its requests are counted, then the other runs. The runner rebuilds
+the world once per request with the other command run whole just before it, in a
+thread of its own so that a rule that serialises the two shows as an error, not a
+hang. Nothing is compared with the uncut world; every call is judged as it ends,
+with Final, Published where, (a), (b) and (c).
+
+**S10 broken.** With short lists, `open_heads` answers each open pull request's
+`commit` as the head's first parent when that is a commit of the pull request, and
+`verdict` as that commit's. The open-head check after a withdrawal reads every head's
+own newest status, as before. Another caller's post rides the server's one-shot post
 hooks: it lands inside the cut call if it got that far, else inside the rerun.
 In the completion world, a withdrawal of an unrelated commit replaces the rerun;
 the completion rule above judges it instead of the comparison.

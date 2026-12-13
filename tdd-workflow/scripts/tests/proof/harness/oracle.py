@@ -19,6 +19,24 @@ class Review:
     markers: dict = field(default_factory=dict)
     reread: bool = False
 
+    def rereads(self, earlier):
+        """Section 1, Ended: a re-read only by its trees, the same diff shown again."""
+        return (self.base, self.tree) == (earlier.base, earlier.tree)
+
+
+# Section 1, What is refused: the shapes in which complete evidence may be refused, a
+# closed list. A refusal of complete evidence in no shape the world built is red.
+KINDS = {
+    "copy-review",     # made elsewhere: its receipt copied into this clone
+    "copy-clone",      # made elsewhere: this clone is a copy of the clone it was made in
+    "copy-machine",    # made elsewhere: the same path read on another machine
+    "partial",         # a partial clone lacking an object the judgement needs
+    "shallow",         # a shallow clone lacking an object the judgement needs
+    "rebase",          # the head rebased after its review
+    "squash",          # the head squashed after its review
+    "receipt-1.22.1",  # a receipt of 1.22.1, without a place
+}
+
 
 def evidence(reviews, withdrawn):
     """For each endpoint keep the starting blobs it accounts for, path by path."""
@@ -38,7 +56,9 @@ def evidence(reviews, withdrawn):
 
         if r.continued in pending:
             earlier, origins = pending[r.continued]
-            if earlier.tree == r.base or r.reread:
+            # A delta from where it ended, or a re-read by its trees; any other diff joins
+            # nothing, whatever the request claims.
+            if earlier.tree == r.base or r.rereads(earlier):
                 for path, values in origins.items():
                     previous = earlier.after.get(path)
                     if previous == r.after.get(path) or previous in starts[path]:
@@ -80,6 +100,55 @@ def explain(missing):
     return ", ".join(f"{p} ({value(a)} -> {value(b)})" for p, (a, b) in missing.items())
 
 
+def rejected_left_out(reviews, named, *, within=None, place=None, made=None):
+    """Section 1, Ended: where a re-read among `named` settled a NEEDS_FIX, that review is
+    among `within` (default `named`) too. With `place`, only a NEEDS_FIX made there."""
+    within = set(named if within is None else within)
+    found = []
+    for rid in named:
+        r = reviews.get(rid)
+        earlier = r and reviews.get(r.continued)
+        if (earlier and earlier.verdict == "NEEDS_FIX" and r.rereads(earlier)
+                and earlier.id not in within and (place is None or made[earlier.id] == place)):
+            found.append(f"the re-read {rid} without the NEEDS_FIX review {earlier.id} it "
+                         "settled")
+    return found
+
+
+def refused_report(command, head, events, actor, answer):
+    """Section 4, Refused: the server answered the POST and recorded nothing. Not `posted`
+    on its account; the success of `publish` or the first failure of `withdraw` refused is
+    `unread`, never `unconfirmed`; a failure put back over a success refused leaves that
+    success newest and is `unconfirmed`. A refused commit was not given failure."""
+    mine = [e for e in events if e.actor == actor]
+    refused = [e for e in mine if e.action == "refused"]
+    if not refused:
+        return []
+    found = []
+    first = refused[0]
+    outcome = answer["outcome"]
+    sent = any(e.action == "post" or (e.action == "unread" and e.state == "post_status")
+               for e in mine)
+    if answer.get("posted") and not sent:
+        found.append(f"{command} {head[:10]} answered posted=True when its only POSTs were "
+                     "refused")
+    opening = first.state == "success" if command == "publish" else not any(
+        e.action in ("post", "refused") and e.state == "failure" for e in mine[:mine.index(first)])
+    expected = "unread" if opening else "unconfirmed"
+    if outcome != expected:
+        what = ("its success" if command == "publish" else "its first failure") if opening else (
+            f"a failure put back over a success on {first.commit[:10]}")
+        found.append(f"{command} {head[:10]} answered {outcome} when the server refused "
+                     f"{what}: expected {expected}")
+    listed = set(answer.get("failed") or ())
+    for e in refused:
+        if e.commit in listed and not any(p.action == "post" and p.commit == e.commit
+                                          and p.state == "failure" for p in mine):
+            found.append(f"{command} {head[:10]} listed {e.commit[:10]} in failed, but the "
+                         "server refused that failure")
+    return found
+
+
 def answered_posts(events, actor):
     """The statuses the actor posted and was told were recorded. A POST whose answer was
     lost (cut off after it was recorded) is not among them: its poster cannot know. The
@@ -118,7 +187,7 @@ def contested(events, actor, head):
     unanswered = False
     read_back = False
     for event in events:
-        if event.commit != head or event.action == "unread":
+        if event.commit != head or event.action in ("unread", "refused"):
             continue
         if event.action == "read":
             if event.actor == actor:
@@ -141,7 +210,8 @@ def excused(mine):
     after it failed, or that read still showed a success."""
     posted = False
     for e in mine:
-        if e.action == "unread" and (e.state == "post_status" or posted):
+        if e.action == "refused" or (e.action == "unread" and (e.state == "post_status"
+                                                                 or posted)):
             return True
         if e.action == "post" and e.state == "failure":
             posted = True

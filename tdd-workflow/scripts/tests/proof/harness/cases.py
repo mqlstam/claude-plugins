@@ -26,7 +26,7 @@ def retract(w, kind):
             shutil.copytree(review_dir(w.dev), review_dir(second))
             w.review(head, after=rid, repo=second)
             w.mark("copy-review")
-            w.publish(head, repo=second, refusal_kind="copy-review")
+            w.publish(head, repo=second)
         else:
             w.review(head, after=rid)
             if kind == "second":
@@ -139,7 +139,8 @@ def compact(w):
     w.publish(task)
     h = commit(w.dev, "compact", tree(w.dev, task), main)
     w.mark("squash-after-merge")
-    w.publish(h, refusal_kind="squash-after-merge")
+    w.rewritten[h] = "squash"
+    w.publish(h)
 
 
 def legacy(w):
@@ -205,7 +206,7 @@ def partial(w):
         # The review was performed before filtering. Keep the receipt, never fake a read.
         shutil.copytree(review_dir(w.dev), review_dir(reader))
         w.mark("partial", spec)
-        w.publish(h, repo=reader, refusal_kind="partial")
+        w.publish(h, repo=reader)
 
 
 def shallow(w):
@@ -288,7 +289,7 @@ def copy_clone(w, *, other_machine=False):
     w.mark(kind)
     h = w.change(a, "continued", {"later": "later"}, repo=copy)
     w.review(h, after=rid, repo=copy)
-    w.publish(h, repo=copy, refusal_kind=kind)
+    w.publish(h, repo=copy)
     # Independent work in this copy can still earn its own READY.
     fresh = w.change(w.base, "fresh", {"own": "own"}, repo=copy)
     w.review(fresh, repo=copy)
@@ -304,7 +305,7 @@ def old_receipt(w):
     head = w.change(w.base, "before upgrade", {"before": "old"})
     w.review(head, old_format=True)
     w.mark("receipt-1.22.1")
-    w.publish(head, refusal_kind="receipt-1.22.1")
+    w.publish(head)
 
 
 def withdrawal(w, kind):
@@ -609,7 +610,7 @@ def lane_copies(w):
     w.mark("copy-clone")
     h = w.change(a, "continued in the copy", {"later": "lane-later"}, repo=duplicate)
     w.review(h, after=rid, repo=duplicate)
-    w.publish(h, repo=duplicate, refusal_kind="copy-clone")
+    w.publish(h, repo=duplicate)
     own = w.change(w.base, "fresh in the copy", {"own": "lane-own"}, repo=duplicate)
     w.review(own, repo=duplicate)
     w.publish(own, repo=duplicate)
@@ -628,7 +629,7 @@ def lane_copies(w):
     w.mark("copy-machine")
     k = w.change(a, "continued on the laptop", {"laptop": "lane-laptop"}, repo=lane)
     w.review(k, after=rid, repo=lane)
-    w.publish(k, repo=lane, refusal_kind="copy-machine")
+    w.publish(k, repo=lane)
     fresh = w.change(w.base, "fresh on the laptop", {"away": "lane-away"}, repo=lane)
     w.review(fresh, repo=lane)
     w.publish(fresh)
@@ -704,6 +705,167 @@ FIFTH_PASS = {
 }
 
 
+def course(w):
+    """Section 1, Ended, drawn by seed: a course of reviews in which a NEEDS_FIX is continued
+    by a delta (what changed since) or by a re-read (the same diff again) at any link, a
+    re-read may itself end NEEDS_FIX and be continued again, and a link may start apart (a
+    delta from the commit, naming no review), which leaves the NEEDS_FIX before it open."""
+    h = w.change(w.base, "course", {"course": "course-0"})
+    ids = [w.review(h, w.rand.choice(["READY", "NEEDS_FIX"]))]
+    for i in range(1, w.rand.randint(2, 5)):
+        last = w.reviews[ids[-1]]
+        steps = ["delta", "delta", "apart"]
+        if last.verdict == "NEEDS_FIX":
+            steps += ["reread", "reread"]
+        step = w.rand.choice(steps)
+        verdict = w.rand.choice(["READY", "READY", "NEEDS_FIX"])
+        if step == "reread":
+            w.mark("reread-first" if i == 1 else "reread-later")
+            if last.reread:
+                w.mark("reread-of-reread")
+            ids.append(w.review(h, verdict, after=last.id, reread=True))
+            continue
+        previous = h
+        path = w.rand.choice(["course", f"course{i}"])
+        h = w.change(h, f"course-{i}", {path: f"course-{i}"})
+        if step == "delta":
+            ids.append(w.review(h, verdict, after=last.id))
+        else:
+            ids.append(w.review(h, verdict, start=previous))
+            w.mark("course-apart")
+    w.publish(h)
+    if w.rand.choice([True, False]):
+        w.withdraw(h, *ids)
+
+
+def reread_later(w):
+    """Section 1, Ended: a re-read settles a NEEDS_FIX wherever it stands (full NEEDS_FIX,
+    delta NEEDS_FIX, re-read READY), and a re-read may end NEEDS_FIX and be re-read (full
+    NEEDS_FIX, re-read NEEDS_FIX, re-read READY). Both heads publish, the receipts name
+    each NEEDS_FIX a re-read settled, and a withdrawal marks it with the re-read."""
+    a = w.change(w.base, "first course", {"first": "later-a"})
+    one = w.review(a, "NEEDS_FIX")
+    h = w.change(a, "fixed", {"fixed": "later-h"})
+    two = w.review(h, "NEEDS_FIX", after=one)
+    three = w.review(h, "READY", after=two, reread=True)
+    w.mark("reread-later")
+    w.publish(h)
+    b = w.change(w.base, "second course", {"second": "later-b"})
+    four = w.review(b, "NEEDS_FIX")
+    five = w.review(b, "NEEDS_FIX", after=four, reread=True)
+    w.review(b, "READY", after=five, reread=True)
+    w.mark("reread-of-reread")
+    w.publish(b)
+    w.withdraw(h, one, two, three)
+
+
+def reread_astray(w):
+    """Section 1, Ended: a review that names a NEEDS_FIX and ends READY, shown neither the
+    same diff again nor what changed since, settles nothing: (i) a re-read asked after the
+    author changed the work, shown the new head against itself; (ii) shown only the later
+    of the two commits the NEEDS_FIX review saw."""
+    a = w.change(w.base, "astray", {"astray": "astray-a"})
+    first = w.review(a, "NEEDS_FIX")
+    h = w.change(a, "changed after", {"astray": "astray-h"})
+    w.review(h, "READY", after=first, start=h)
+    w.mark("astray-shown-nothing")
+    w.publish(h)
+    one = w.change(w.base, "astray one", {"one": "astray-one"})
+    two = w.change(one, "astray two", {"two": "astray-two"})
+    second = w.review(two, "NEEDS_FIX")
+    w.review(two, "READY", after=second, start=one)
+    w.mark("astray-shown-part")
+    w.publish(two)
+
+
+def course_left_open(w):
+    """Section 1, Ended: a re-read settles the one review it continues. Full NEEDS_FIX, then
+    a delta from that commit naming no review (NEEDS_FIX), then a re-read of it (READY): the
+    first NEEDS_FIX was continued by no review, so the course is not READY."""
+    a = w.change(w.base, "opened", {"opened": "open-a"})
+    w.review(a, "NEEDS_FIX")
+    b = w.change(a, "later", {"later": "open-b"})
+    second = w.review(b, "NEEDS_FIX", start=a)
+    w.review(b, "READY", after=second, reread=True)
+    w.mark("course-left-open")
+    w.publish(b)
+
+
+def short_lists(w):
+    """S10 broken: `open_heads` reads a pull request's verdict from its last listed commit,
+    here the head's parent, which has no verdict, while the head is green. A withdrawal
+    that marks the review the head rests on must read the head's own statuses."""
+    w.server.short_lists = True
+    w.mark("short-lists")
+    a = w.change(w.base, "listed", {"listed": "short-a"})
+    rid = w.review(a)
+    h = w.change(a, "head", {"head": "short-h"})
+    w.review(h, after=rid)
+    w.publish(h)
+    k = w.clean(a, w.on_main({"main": "short-main"}, "update"))
+    w.mark("clean-merge")
+    w.publish(k)
+    w.withdraw(k, rid)
+
+
+def between(w, outer, across):
+    """Section 1, Withdrawn (c) and Final: a second session of the same person runs one
+    whole command between two requests of another's, before each request in turn (the
+    runner rebuilds the world once per request). `outer` names the command that waits.
+    In one clone the second session works in a linked worktree of it and the head it
+    publishes rests on the review the withdrawal marks: once both have ended that head
+    has no success. Across clones each clone holds its own review of one commit, which
+    one withdraws and the other publishes."""
+    w.server.identities["session"] = w.server.actor
+    answers = {}
+
+    def session(command):
+        def run():
+            with w.server.as_actor("session"):
+                answers[command] = calls[command]()
+        return run
+
+    a = w.change(w.base, "shared", {"shared": "between-a"})
+    rid = w.review(a)
+    if across:
+        w.send(a, branch="second")
+        other = w.clone("-b", "second")
+        w.review(a, repo=other)
+        w.mark("between-clones")
+        calls = {"publish": lambda: w.publish(a, repo=other),
+                 "withdraw": lambda: w.withdraw(a, rid)}
+    else:
+        w.publish(a)
+        main = w.on_main({"update": "between-main"}, "update")
+        lane = w.worktree(w.dev, a)
+        h = w.checkout(lane, w.clean(a, main, repo=lane))
+        w.mark("worktree", "clean-merge", "between-lanes")
+        calls = {"publish": lambda: w.publish(h, repo=lane),
+                 "withdraw": lambda: w.withdraw(a, rid)}
+    inner = "withdraw" if outer == "publish" else "publish"
+
+    def waiting():
+        answers[outer] = calls[outer]()
+        return answers[outer]
+
+    w.between(f"{inner} inside {outer}", waiting, session(inner))
+    if not across:
+        w.marked_success(lane, h, answers["publish"], "both")
+
+
+SIXTH_PASS = {
+    "course": course,
+    "reread-later": reread_later,
+    "reread-astray": reread_astray,
+    "course-left-open": course_left_open,
+    "short-lists": short_lists,
+    "withdraw-inside-publish": lambda w: between(w, "publish", False),
+    "publish-inside-withdraw": lambda w: between(w, "withdraw", False),
+    "withdraw-inside-publish-across": lambda w: between(w, "publish", True),
+    "publish-inside-withdraw-across": lambda w: between(w, "withdraw", True),
+}
+
+
 CASES = {
     "A": linear, "B": own_squash, "intbase": shallow_integration, "legacy": legacy,
     "move": movement, "movedirect": lambda w: movement(w, True), "multi": multi,
@@ -711,5 +873,5 @@ CASES = {
     "withdraw": withdraw, "read-A": linear, "read-B": own_squash, "read-C": compact,
     "copy-review": lambda w: retract(w, "other-clone"),
     "clone-driver": lambda w: conflict(w, driver=True),
-    **ADDITIONS, **THIRD_PASS, **FOURTH_PASS, **FIFTH_PASS,
+    **ADDITIONS, **THIRD_PASS, **FOURTH_PASS, **FIFTH_PASS, **SIXTH_PASS,
 }

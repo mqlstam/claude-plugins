@@ -1,8 +1,10 @@
 """Stratify by history shape, then vary edits, timing and review choices by seed."""
 
-from cases import (ADDITIONS, FIFTH_PASS, FOURTH_PASS, THIRD_PASS, compact, conflict, legacy,
-                   linear, movement, multi, ours, own_squash, partial, retract, shallow,
-                   shallow_integration, withdraw)
+import random
+
+from cases import (ADDITIONS, FIFTH_PASS, FOURTH_PASS, SIXTH_PASS, THIRD_PASS, compact,
+                   conflict, legacy, linear, movement, multi, ours, own_squash, partial,
+                   retract, shallow, shallow_integration, withdraw)
 from server import blobs, git, merge, tree
 from world import commit
 
@@ -69,7 +71,9 @@ def rewrite(w, soft):
         git(w.dev, "rebase", "-q", new)
         w.mark("rebase")
     h = git(w.dev, "rev-parse", "HEAD")
-    w.publish(h, refusal_kind="soft-reset" if soft else "rebase")
+    # A soft reset and a new commit is the reviewed work squashed onto the new main.
+    w.rewritten[h] = "squash" if soft else "rebase"
+    w.publish(h)
 
 
 def adoption(w):
@@ -242,7 +246,7 @@ def generate(w):
         else:
             cycle = FAMILIES + list(ADDITIONS.values()) + list(THIRD_PASS.values()) + fourth
             family = cycle[(offset - 7 * len(fourth)) % len(cycle)]
-    else:
+    elif w.seed < 574:
         # From 491 every clone also has a linked worktree, and maybe a symbolic link and its
         # git directory as a bare repository, and calls on a clone go through any of them:
         # one place in many shapes is the ordinary case. Four worlds of each fifth-pass
@@ -256,6 +260,22 @@ def generate(w):
             cycle = (FAMILIES + list(ADDITIONS.values()) + list(THIRD_PASS.values())
                      + list(FOURTH_PASS.values()) + fifth)
             family = cycle[(offset - 4 * len(fifth)) % len(cycle)]
+    else:
+        # From 574 also: in half the worlds `open_heads` reads a pull request's verdict from
+        # another of its commits (S10 broken), drawn apart from the world's own draws.
+        # Three worlds of each sixth-pass history, then every family in turn.
+        w.open_doors()
+        w.server.short_lists = random.Random(f"lists/{w.seed}").random() < 0.5
+        if w.server.short_lists:
+            w.mark("short-lists")
+        sixth = list(SIXTH_PASS.values())
+        offset = w.seed - 574
+        if offset < 3 * len(sixth):
+            family = sixth[offset % len(sixth)]
+        else:
+            cycle = (FAMILIES + list(ADDITIONS.values()) + list(THIRD_PASS.values())
+                     + list(FOURTH_PASS.values()) + list(FIFTH_PASS.values()) + sixth)
+            family = cycle[(offset - 3 * len(sixth)) % len(cycle)]
     if w.rand.choice([True, False]):
         w.base = w.on_main({"initial": f"initial-{w.seed}"}, "starting-point")
         w.mark("main-before-work")

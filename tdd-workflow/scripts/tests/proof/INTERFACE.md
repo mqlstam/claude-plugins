@@ -29,6 +29,19 @@ Terms the sentence rests on (the product's, not the rule's):
   as it was committed.
 - *Ended*: READY or NEEDS_FIX. NEEDS_FIX says the shown change is not fit to land as
   shown; a review that continues it and ends READY settles it.
+  A review continues a NEEDS_FIX in one of two ways: as a **delta**, shown what changed
+  since (from the tree that review ended on), or, when the author changed nothing and
+  answered the findings instead, as a **re-read**, shown the same diff again (from the same
+  tree to the same tree). Either settles it when it ends READY, wherever in a course of
+  reviews the NEEDS_FIX stands: first, second or later. A re-read may itself end
+  NEEDS_FIX and be continued in either way. Three things keep a re-read from being more
+  than that. It is a re-read only by its trees: a review that continues a NEEDS_FIX and
+  was shown any other diff is a delta or nothing, by the ordinary terms. It settles the
+  one review it continues and no other: a NEEDS_FIX earlier in the course that no review
+  continued stays open, and the course is not READY. And nothing leaves the evidence:
+  the review whose findings were rejected and the re-read that settled it are both among
+  the `receipts` the judgement names (so both are marked by a `withdraw`, and whoever
+  reads the answer sees that a finding was rejected and which read settled it).
 - *Withdrawn*: `withdraw <commit>` is a reader saying that commit's verdict is wrong. Two
   things follow. (a) From whichever clone it is said: when R holds the commit, the commit
   itself has no `success` afterwards (its newest `verify/verdict` is `failure`), whether
@@ -42,6 +55,13 @@ Terms the sentence rests on (the product's, not the rule's):
   the commit it merged onto). Afterwards, when the answer is `withdrawn`, no open pull
   request's head may keep a `success` that needs a withdrawn review to be true. Said in
   another clone, no review is withdrawn and (b) claims nothing; the answer says so.
+  (c) In the clone that holds the marks, `publish` never ends with `success` the newest
+  on a commit whose verdict needs a withdrawn review: called on such a commit it answers
+  `withdrawn`, and where a `success` was the newest a `failure` is afterwards (or the
+  answer is `unconfirmed`). That holds also when the `withdraw` ran, in that clone,
+  between two requests of that `publish`, at whichever point; and when a `publish` ran
+  between two requests of the `withdraw`: when both have ended, the head has no
+  `success`.
 - *Final*: a `failure` on a commit is final for that commit. `publish` never leaves a
   `success` as the newest `verify/verdict` on a commit that has a `failure` among its
   statuses when the call's reads could see it: a `publish` whose first read of the
@@ -64,6 +84,17 @@ Terms the sentence rests on (the product's, not the rule's):
   `verify/verdict` on every commit, the same marks in the clone, the same class of answer.
   This holds also when another caller's post lands between two requests of the call that
   was cut off.
+- *What is refused, and nothing else*: a head in R whose change was shown in full by an
+  ordinary course of reviews (full, deltas, re-reads, integration reviews on merges of the
+  default branch) that ended READY, made in the clone and on the machine that publishes,
+  against the main the head is built on, is published. The rule refuses such evidence
+  only in shapes this page or the design names, and the harness counts each by its kind:
+  a review made elsewhere (a copied review directory, a copied clone, a copied machine),
+  a partial or shallow clone that lacks an object the judgement needs, a head rebased or
+  squashed after its review, a receipt of 1.22.1 without a place. A refusal of complete
+  evidence of any other kind is red: it is a reviewed change that cannot land. The kinds
+  are a closed list in the oracle; a kind of refusal the rule gains later is red until
+  the oracle names it.
 - *Made*: a review is made in one clone on one machine, and its receipt says where. A copy
   of a receipt's files into another clone, or of a whole clone to another path or another
   machine, is an ordinary move of the world, and the copy is the same review (it says the
@@ -170,10 +201,22 @@ them may raise `Unread` (the request failed), and the world may change between t
 | `branch_heads(commit: str) -> [branch names]` | the branches of R whose head is the commit; empty for a commit that lives only in a fork | `GET /repos/R/commits/<sha>/branches-where-head` |
 | `statuses(commit: str) -> [{"context", "state", "description", "creator"}]` | newest first | `GET /repos/R/commits/<sha>/statuses` |
 | `post_status(commit: str, state: str, description: str) -> None`; raises `NotFound` when R lacks `commit` | records a `verify/verdict` status as `identity()` | `POST /repos/R/statuses/<sha>` |
-| `open_heads() -> [{"number", "head": sha, "verdict": "success"\|"failure"\|None}]` | the open pull requests with the newest `verify/verdict` on each head | one GraphQL query |
+| `open_heads() -> [{"number", "head": sha, "commit": sha, "verdict": "success"\|"failure"\|None}]` | the open pull requests; `commit` is the commit whose newest `verify/verdict` `verdict` is. It is the head when S10 holds; when it is another commit of the pull request, the rule reads the head's own `statuses` and never takes the head as "not green" | one GraphQL query |
 | `identity() -> str` | who this caller posts as | the token's owner |
 
-`NotFound` and `Unread` are exception classes the harness defines in `harness/server.py`;
+`post_status` has a third way to fail: `Refused`, the server answered and recorded
+nothing (a token without the permission, the 1,000-status limit, a redirect it does not
+follow for a POST). The rule must then say that nothing was written. A refused POST does
+not count for `posted` (which reads: a POST of this call was recorded or may have been).
+Where the refused POST is the `success` of `publish` or the first `failure` of
+`withdraw`, the outcome is `unread` with the server's reason, never `unconfirmed`. Where
+it is a `failure` being put back over a `success` (by either command), the `success` is
+still the newest and the outcome is `unconfirmed`, with the server's reason.
+`Unread` at a POST stays what it was: no answer, recorded or not, the rule cannot know.
+The cut-off class cuts a POST three ways: recorded and the answer lost, not recorded and
+no answer, refused. After a refusal the same command run again is refused again, so for
+that way the property is the report's, not the end state's.
+`NotFound`, `Unread` and `Refused` are exception classes the harness defines in `harness/server.py`;
 the rule imports nothing from the harness and catches them by class name
 (`type(e).__name__`).
 
@@ -229,6 +272,8 @@ a description.
 | S6 | For a commit that is only the head of a fork's pull request, `compare` answers, `pulls` is empty and `branch_heads` is empty. | observed, read-only: three open fork PRs of a public repository (their compare answered 200, no PR and no branch listed), against five of its own PRs, which were listed |
 | S7 | The newest status of a context is the one that counts; a status can be posted by anyone with access. | documented |
 | S8 | A status posted on a commit R does not hold is refused (`NotFound`), and nothing is recorded. | observed: HTTP 422 "No commit found for SHA", under a context of its own |
+| S9 | `open_heads` shows a status on a head once the POST that recorded it has answered. | documented as read-after-write for a repository's own statuses; not observed under load |
+| S10 | The commit `open_heads` reads a pull request's status from is that pull request's head. | observed on a pull request of 259 commits (the last listed commit is the head); the rule compares the two ids and reads a head's statuses itself when they differ |
 
 Moves the model also has, marked as not ordinary: the default branch gains a merge commit,
 or a commit pushed to it directly. A red seed that needs one of these is reported apart.
@@ -262,6 +307,12 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `withdraw-this-run-only` | `withdraw` compares the open heads only against the marks it wrote in this call, and skips that step when it wrote none. (Step 1 as first built.) |
 | `publish-newest-only` | `publish` looks only at the newest `verify/verdict` of a commit, before its post and after it: a `failure` under a newer `success` is not seen. |
 | `publish-leaves-overwritten` | A `publish` whose first read of the statuses finds a `failure` under a newer `success` answers `withdrawn` and posts nothing: the `success` stays the newest. (The rule as it stood until the cut-off class was specified: a `publish` cut off between its post and its second read, run again, left a withdrawn head green.) |
+| `publish-reads-marks-once` | `publish` reads this clone's marks once, before its post: a commit whose coverage a mark removes is refused without a look at its statuses, and a mark written between the judgement and the post is not seen. (Step 1 at `39c321d`: a `withdraw` in the same clone between two requests of a `publish` left the head green with both answering success.) |
+| `reread-as-delta` | A review that continues a NEEDS_FIX joins the chain only when it starts from the tree that review ended on; a re-read, which shows the same diff again, joins only where the NEEDS_FIX was the chain's first link. (Step 1 at `39c321d`: the course full NEEDS_FIX, delta NEEDS_FIX, re-read READY was refused.) |
+| `reread-any-trees` | A review that continues a NEEDS_FIX and ends READY settles it whatever diff it was shown: the equality of its two trees with that review's is not checked. (A form the rule must never take.) |
+| `reread-closes-course` | A READY re-read at the end of a course makes the course READY: whether each earlier NEEDS_FIX was continued is not checked once the last one is settled. (A form the rule must never take.) |
+| `reread-drops-the-rejected` | The `receipts` of a judgement name the re-read and not the NEEDS_FIX review it settled. (A form the rule must never take: a `withdraw` would then leave that review unmarked, and the answer would hide that a finding was rejected.) |
+| `refused-post-unconfirmed` | A POST the server refuses is reported like one that got no answer: `posted` true, `unconfirmed`. (Step 1 at `39c321d`.) |
 
 ## 7. Running
 

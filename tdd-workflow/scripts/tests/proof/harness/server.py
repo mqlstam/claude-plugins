@@ -6,8 +6,9 @@ from collections import defaultdict, namedtuple
 from contextlib import contextmanager
 
 
-# `action` is "read", "post", or "unread" (a request that failed; `state` then names the
-# method). `heads` is, for a post, the branches of R whose head the commit was then.
+# `action` is "read", "post", "unread" (a request that failed; `state` then names the
+# method) or "refused" (a POST the server answered and did not record; `state` is the state
+# it asked for). `heads` is, for a post, the branches of R whose head the commit was then.
 StatusEvent = namedtuple("StatusEvent", "action commit actor state heads",
                          defaults=((),))
 
@@ -18,6 +19,11 @@ class Unread(Exception):
 
 class NotFound(Exception):
     pass
+
+
+class Refused(Exception):
+    """Section 4: the server answered a POST and recorded nothing (a token without the
+    permission, the status limit, a redirect not followed for a POST)."""
 
 
 def invoke(repo, *args, data=None, codes=(0,), env=None):
@@ -75,10 +81,21 @@ class Server:
         # Every request the rule makes, as (actor, method), in order.
         self.requests = []
         # The cut-off class: [actor, method, occurrences still to pass, mode] of the request
-        # that fails, counted from when it was armed. A POST fails "unrecorded" or "lost"
-        # (recorded, and its answer lost); any other request fails unanswered.
+        # that fails, counted from when it was armed. A POST fails "unrecorded", "lost"
+        # (recorded, and its answer lost) or "refused"; any other request fails unanswered.
         self.cut = None
         self.unread = 0
+        # A refused POST leaves its caller refused from then on (section 4: the same command
+        # run again is refused again); `refused` counts the refusals.
+        self.refusing = set()
+        self.refused = 0
+        # Between two requests: [actor, requests still to pass, callback]. The callback runs
+        # just before that actor's request numbered by the count, as one whole command.
+        self.held = None
+        # S10 broken: open_heads reads a pull request's verdict from another commit of it.
+        self.short_lists = False
+        # Who each caller posts as; two sessions of one person share a token.
+        self.identities = {}
         self.actor = "reviewer"
         # A caller's HOME and GIT_* cannot affect the server's own Git.
         self.env = os.environ.copy()
@@ -86,12 +103,21 @@ class Server:
     def request(self, name, commit=None):
         """Count a request and fail it when it is the cut.
 
-        Returns True when the request is a POST to record whose answer is then lost."""
+        Returns True when the request is a POST to record whose answer is then lost, and
+        "refused" when it is a POST to refuse."""
+        if self.held and self.held[0] == self.actor:
+            self.held[1] -= 1
+            if not self.held[1]:
+                callback, self.held = self.held[2], None
+                callback()
         self.requests.append((self.actor, name))
         if self.cut and self.cut[:2] == [self.actor, name]:
             self.cut[2] -= 1
             if not self.cut[2]:
                 mode, self.cut = self.cut[3], None
+                if mode == "refused":
+                    self.refusing.add(self.actor)
+                    return "refused"
                 self.unread += 1
                 if mode == "lost":
                     return True
@@ -101,8 +127,14 @@ class Server:
 
     def arm(self, method, occurrence, mode="unanswered"):
         """Make the given occurrence (1 for the first) of a method fail for this actor."""
-        assert (mode in ("unrecorded", "lost")) == (method == "post_status"), (method, mode)
+        assert (mode in ("unrecorded", "lost", "refused")) == (method == "post_status"), (
+            method, mode)
         self.cut = [self.actor, method, occurrence, mode]
+
+    def hold(self, index, callback):
+        """Run callback, one whole command, just before this actor's request number index
+        (1 for the first), counted from now."""
+        self.held = [self.actor, index, callback]
 
     def branches(self, commit):
         """The branches of R whose head is the commit, from R's own refs."""
@@ -179,6 +211,10 @@ class Server:
         lost = self.request("post_status", commit)
         if not exists(self.repo, commit, env=self.env):
             raise NotFound(commit)
+        if lost == "refused" or self.actor in self.refusing:
+            self.refused += 1
+            self.status_events.append(StatusEvent("refused", commit, self.actor, state))
+            raise Refused("verify/verdict not recorded: the server refused the status")
         if self.before_post:
             callback, self.before_post = self.before_post, None
             callback()
@@ -192,14 +228,29 @@ class Server:
 
     def put(self, commit, state, description):
         """Record a status as the current actor. The harness's own posts come here."""
+        # A status names who posted it as GitHub knows them: the token's owner.
         self.history[commit].insert(0, dict(context="verify/verdict", state=state,
-                                            description=description, creator=self.actor))
+                                            description=description,
+                                            creator=self.identities.get(self.actor, self.actor)))
         self.status_events.append(StatusEvent("post", commit, self.actor, state,
                                               tuple(self.branches(commit))))
 
     def open_heads(self):
+        """Section 4: each open pull request's head, and the commit its verdict is read
+        from. S10 holds when that is the head; with short lists (a pull request of more
+        commits than the query lists) it is the last commit listed, here the head's first
+        parent when the pull request has another commit of its own."""
         self.request("open_heads")
-        return self.open()
+        heads = []
+        for pr in self.open():
+            listed = pr["head"]
+            if self.short_lists:
+                parent = git(self.repo, "rev-list", "--first-parent", "--max-count=1",
+                             "--skip=1", pr["head"], "^main", env=self.env)
+                listed = parent or listed
+            heads.append(dict(number=pr["number"], head=pr["head"], commit=listed,
+                              verdict=self.verdict(listed)))
+        return heads
 
     def open(self):
         """The open pull requests' heads and their verdicts, read by the harness."""
@@ -208,7 +259,7 @@ class Server:
 
     def identity(self):
         self.request("identity")
-        return self.actor
+        return self.identities.get(self.actor, self.actor)
 
     @contextmanager
     def as_actor(self, name):

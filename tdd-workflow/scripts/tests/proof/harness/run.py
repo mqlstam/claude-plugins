@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import traceback
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -132,8 +132,9 @@ class Report:
         self.named = args.seeds
         self.mutation = args.mutation
         self.errors = 0
-        # The cut-off class: per command, how many worlds were cut at each request.
-        self.cuts = {"publish": Counter(), "withdraw": Counter()}
+        # The cut-off class: per command, how many worlds were cut at each request; and the
+        # class that runs a whole command between two requests, per pair of commands.
+        self.cuts = defaultdict(Counter, publish=Counter(), withdraw=Counter())
         self.cut_worlds = Counter()
         self.started = time.monotonic()
 
@@ -181,12 +182,17 @@ class Report:
         lines = []
         for command, cuts in self.cuts.items():
             requests = sorted({(method, n) for method, n, _ in cuts})
-            listed = ", ".join(f"{method}#{n}" + (" (unrecorded, lost)" if method == "post_status"
-                                                  else "")
-                               for method, n in requests) or "none"
-            lines.append(f"Cut-off {command}: {len(requests)} distinct requests cut, "
-                         f"{sum(cuts.values())} cuts in {self.cut_worlds[command]} worlds: "
-                         f"{listed}.")
+            if command in ("publish", "withdraw"):
+                listed = ", ".join(f"{method}#{n}" + (" (unrecorded, lost, refused)"
+                                                      if method == "post_status" else "")
+                                   for method, n in requests) or "none"
+                lines.append(f"Cut-off {command}: {len(requests)} distinct requests cut, "
+                             f"{sum(cuts.values())} cuts in {self.cut_worlds[command]} "
+                             f"worlds: {listed}.")
+            else:
+                lines.append(f"Between, {command}: before each of requests 1-"
+                             f"{max((n for _, n in requests), default=0)}, "
+                             f"{sum(cuts.values())} runs in {self.cut_worlds[command]} worlds.")
         return lines
 
     def save(self, state):
@@ -281,14 +287,17 @@ def judge(name, build, rule, *, rename, report=None):
             world.red("renaming readers changed covers/publish/withdraw outcomes: " + changed)
     for cut in world.trace or ():
         method, occurrence, mode = cut
-        label = f"cut at {method}#{occurrence}" + ("" if mode == "unanswered" else f" ({mode})")
+        label = (f"{world.subject}, before its request #{occurrence}" if method == "between"
+                 else f"cut at {method}#{occurrence}"
+                 + ("" if mode == "unanswered" else f" ({mode})"))
         other = exercise(name, build, rule, cut=cut)
         common = next((i for i, (a, b) in enumerate(zip(world.events, other.events)) if a != b),
                       min(len(world.events), len(other.events)))
         trail = " | then " + " → ".join(other.events[common:]) if other.events[common:] else ""
         for exceptional, why in other.problems:
             world.problems.append((exceptional, f"{label}: {why}{trail}"))
-        if world.compare:
+        # After a refusal the rerun is refused again: the report is judged, not the end.
+        if world.compare and mode != "refused":
             for found in differences(world.final, other.final):
                 world.red(f"{label}: {found}{trail}")
         if report:
