@@ -1,0 +1,741 @@
+"""Named tests (§11), AST port check, real machine ID, HTTP/Token ports, and fixed cases for verify-state.py 1.23.0."""
+from __future__ import annotations
+
+import ast
+import importlib.util
+import io
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE.parent
+PROOF_DIR = HERE / "proof"
+HARNESS_DIR = PROOF_DIR / "harness"
+REFERENCE_DIR = PROOF_DIR / "reference"
+
+for p in (str(SCRIPTS), str(HARNESS_DIR), str(REFERENCE_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import verify_verdict as vv  # noqa: E402
+import reference as ref_rule  # noqa: E402
+import cases as proof_cases  # noqa: E402
+from server import NotFound as HarnessNotFound, Server as HarnessServer, Unread as HarnessUnread, git as hgit, tree as htree  # noqa: E402
+from world import World, commit as hcommit, edit as hedit, review_dir as hreview_dir  # noqa: E402
+
+
+def _load_script(name: str, filename: str):
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / filename)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+vs = _load_script("verify_state_real_test", "verify-state.py")
+mq = _load_script("merge_queue_for_v2", "merge-queue.py")
+wm = _load_script("wait_mergeable_for_v2", "wait-mergeable.py")
+
+
+def _clean_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        LC_ALL="C",
+        TZ="UTC",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_ATTR_NOSYSTEM="1",
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_ALLOW_PROTOCOL="file",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_AUTHOR_NAME="Reader",
+        GIT_AUTHOR_EMAIL="reader@example.invalid",
+        GIT_AUTHOR_DATE="2001-02-03T04:05:06Z",
+        GIT_COMMITTER_NAME="Reader",
+        GIT_COMMITTER_EMAIL="reader@example.invalid",
+        GIT_COMMITTER_DATE="2001-02-03T04:05:06Z",
+    )
+    return env
+
+
+def _run_world(builder, *, rule=vs, mutation=None, seed=0):
+    saved = os.environ.copy()
+    with tempfile.TemporaryDirectory(prefix="named-world-") as root:
+        try:
+            env = _clean_env()
+            env.update(HOME=root, XDG_CONFIG_HOME=str(Path(root) / ".config"))
+            os.environ.clear()
+            os.environ.update(env)
+            w = World(Path(root), seed, rule, mutation)
+            builder(w)
+            return w
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+
+class RealMachineIdTest(unittest.TestCase):
+    """Machine identifier is read from the real OS (Linux /etc/machine-id, macOS IOPlatformUUID),
+    never from the environment (landing-v2 §4, §14)."""
+
+    def test_reads_real_machine_id_and_ignores_environment(self):
+        mid = vv.read_machine_id()
+        self.assertIsInstance(mid, str)
+        self.assertTrue(mid and len(mid) >= 8, f"unexpected machine id: {mid!r}")
+        if sys.platform == "darwin":
+            out = subprocess.check_output(
+                ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], text=True
+            )
+            self.assertIn(mid, out)
+        else:
+            expected = Path("/etc/machine-id").read_text(encoding="utf-8").strip()
+            self.assertEqual(mid, expected)
+
+        with mock.patch.dict(os.environ, {"MACHINE_ID": "forged", "HOSTNAME": "forged", "IOPLATFORMUUID": "forged"}):
+            self.assertEqual(vv.read_machine_id(), mid)
+
+    def test_missing_machine_id_refuses_covers_and_publish_but_withdraw_still_posts_failure(self):
+        def scenario(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            w.send(a)
+            with mock.patch.object(vv, "read_machine_id", return_value=None):
+                cov = vs.covers(str(w.dev), a, w.base, machine=None)
+                self.assertFalse(cov["covered"])
+                self.assertIn("machine identifier", cov["reason"])
+                pub = vs.publish(str(w.dev), a, w.server, machine=None)
+                self.assertEqual(pub["outcome"], "refused")
+                self.assertFalse(pub["posted"])
+                self.assertIn("machine identifier", pub["reason"])
+                wd = vs.withdraw(str(w.dev), a, "bad", w.server, machine=None)
+                self.assertEqual(wd["outcome"], "withdrawn")
+                self.assertEqual(wd["failed"], [a])
+                self.assertEqual(wd["marked"], [])
+                self.assertEqual(w.server.verdict(a), "failure")
+                self.assertIn("machine identifier", wd["reason"])
+
+        _run_world(scenario)
+
+
+class AstPortBoundaryTest(unittest.TestCase):
+    """AST check (§11): only designated ports touch bounded/urllib/time; no raw subprocess or sleep;
+    sandbox git verbs are strictly from the plumbing allowlist; clone git calls are strictly the locating ones."""
+
+    PORT_OWNERS = {"read_machine_id", "GitPort", "_Sandbox", "TokenPort", "GitHubServer"}
+    FORBIDDEN_ROOTS = {"subprocess", "urllib", "time", "bounded"}
+    ALLOWED_CLONE_VERBS = {"rev-parse", "config", "remote"}
+
+    def test_ports_and_git_verb_boundaries(self):
+        source = (SCRIPTS / "verify_verdict.py").read_text(encoding="utf-8")
+        tree = ast.parse(source, filename="verify_verdict.py")
+
+        # No `import subprocess` or `from subprocess import ...` anywhere in verify_verdict.py.
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotEqual(alias.name, "subprocess")
+            elif isinstance(node, ast.ImportFrom):
+                self.assertNotEqual(node.module, "subprocess")
+
+        # Check every top-level function and class.
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                owner = node.name
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Call):
+                        # Never call sleep anywhere in verify_verdict.py.
+                        if isinstance(sub.func, ast.Attribute) and sub.func.attr == "sleep":
+                            self.fail(f"forbidden sleep call in {owner}")
+                        if isinstance(sub.func, ast.Name) and sub.func.id == "sleep":
+                            self.fail(f"forbidden sleep call in {owner}")
+
+                        # Outside port owners, never reference bounded / urllib / time / subprocess.
+                        root = self._root_name(sub.func)
+                        if owner not in self.PORT_OWNERS and root in self.FORBIDDEN_ROOTS:
+                            self.fail(f"non-port {owner} calls {root} at line {sub.lineno}")
+
+                        # Inside _Sandbox, every `self.git("<verb>", ...)` uses an allowed verb.
+                        if owner == "_Sandbox" and isinstance(sub.func, ast.Attribute) and sub.func.attr == "git":
+                            if sub.args and isinstance(sub.args[0], ast.Constant) and isinstance(sub.args[0].value, str):
+                                self.assertIn(sub.args[0].value, vv.SANDBOX_GIT_VERBS, f"line {sub.lineno}")
+
+                        # Inside GitPort, every `bounded.run(["git", ...])` uses only locating verbs.
+                        if owner == "GitPort" and root == "bounded" and sub.args and isinstance(sub.args[0], ast.List):
+                            elems = [
+                                e.value for e in sub.args[0].elts
+                                if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                            ]
+                            self.assertGreaterEqual(len(elems), 2)
+                            self.assertEqual(elems[0], "git")
+                            verb = next((e for e in elems[1:] if not e.startswith("-") and "=" not in e), None)
+                            self.assertIn(verb, self.ALLOWED_CLONE_VERBS, f"GitPort verb {verb!r} at line {sub.lineno}")
+
+    @staticmethod
+    def _root_name(expr: ast.AST) -> str | None:
+        while isinstance(expr, ast.Attribute):
+            expr = expr.value
+        return expr.id if isinstance(expr, ast.Name) else None
+
+
+class NamedTestsSection11Test(unittest.TestCase):
+    """Every named test in landing-v2.md §11's table, shown green on the real verify-state.py
+    and red on its past mistake / corresponding mutation in reference.py."""
+
+    def _assert_case(self, case_name: str, *, mutation: str | None = None, expect_red: bool = False):
+        rule = ref_rule if mutation is not None else vs
+        w = _run_world(proof_cases.CASES[case_name], rule=rule, mutation=mutation)
+        ordinary_red = [msg for exc, msg in w.problems if not exc]
+        if expect_red:
+            self.assertTrue(ordinary_red, f"expected {case_name} to be RED under mutation={mutation}")
+        else:
+            self.assertEqual(ordinary_red, [], f"{case_name} unexpectedly red: {ordinary_red}")
+        return w
+
+    def test_stale_clone_base(self):
+        self._assert_case("read-A", mutation="tracking-ref-base", expect_red=True)
+        self._assert_case("read-A")
+
+    def test_adoption_in_second_clone(self):
+        self._assert_case("read-B", mutation="tracking-ref-base", expect_red=True)
+        self._assert_case("read-B")
+
+    def test_own_squash_after_integration(self):
+        w = self._assert_case("read-C")
+        self.assertIn("squash-after-merge", w.refusals)
+
+    def test_full_then_delta(self):
+        def flow(w: World):
+            v1 = w.change(w.base, "v1", {"a": "v1"})
+            r1 = w.review(v1)
+            v2 = w.change(v1, "v2", {"a": "v2", "b": "b1"})
+            w.review(v2, after=r1)
+            ans = w.publish(v2)
+            self.assertEqual(ans["outcome"], "published")
+
+        w = _run_world(flow)
+        self.assertEqual(w.problems, [])
+
+    def test_shallow_hides_merge_base(self):
+        self._assert_case("shallow")
+
+    def test_shallow_integration_receipt(self):
+        self._assert_case("intbase", mutation="rule3-no-base", expect_red=True)
+        self._assert_case("intbase")
+        self._assert_case("shallowint")
+
+    def test_chain_through_integration_reparented(self):
+        self._assert_case("legacy", mutation="integration-in-chain", expect_red=True)
+        self._assert_case("legacy")
+
+    def test_two_merge_bases_and_octopus(self):
+        w = self._assert_case("multi")
+        self.assertEqual(w.problems, [])
+
+    def test_partial_clone(self):
+        w = self._assert_case("partial")
+        self.assertIn("partial", w.refusals)
+
+    def test_main_took_the_same_content_as_a_squash(self):
+        w = self._assert_case("move")
+        self.assertEqual(w.problems, [])
+
+    def test_main_gained_an_ancestor(self):
+        def flow(w: World):
+            a = w.change(w.base, "A", {"report": "report"})
+            h = w.change(a, "H", {"report": None, "overview": "overview"})
+            w.review(h)
+            w.advance(a, "direct-main")
+            ans = w.publish(h)
+            self.assertEqual(ans["outcome"], "refused")
+
+        _run_world(flow)
+
+    def test_withdraw_reaches_the_review(self):
+        self._assert_case("withdraw", mutation="withdraw-by-ancestry", expect_red=True)
+        self._assert_case("withdraw")
+        # All five sub-cases in one world: same tree recommitted, delta apart, clean merge on top,
+        # head with second review of its own, head published from another clone.
+        def all_five(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            r_a = w.review(a)
+            w.publish(a)
+            # 1. same tree recommitted
+            same = hcommit(w.dev, "same", htree(w.dev, a), w.base)
+            w.publish(same)
+            # 2. delta committed apart
+            k = hcommit(w.dev, "K", hedit(w.dev, a, {"g": "v2"}), w.base)
+            w.review(k, after=r_a)
+            w.publish(k)
+            # 3. clean merge on top
+            m = w.on_main({"m": "m1"})
+            cm = w.clean(a, m)
+            w.publish(cm)
+            # 4. head with a second independent full review of its own
+            own = hcommit(w.dev, "own", hedit(w.dev, a, {"own": "o1"}), w.base)
+            w.review(own, after=r_a)
+            w.review(own)  # independent full review
+            w.publish(own)
+            # 5. head published from another clone
+            other = w.clone()
+            other_h = w.change(w.base, "other", {"o": "x"}, repo=other)
+            w.review(other_h, repo=other)
+            w.publish(other_h, repo=other)
+
+            ans = w.withdraw(a, r_a)
+            self.assertEqual(ans["outcome"], "withdrawn")
+            for h in (a, same, k, cm):
+                self.assertIn(h, ans["failed"])
+                self.assertEqual(w.server.verdict(h), "failure")
+            self.assertIn(own, ans["kept"])
+            self.assertEqual(w.server.verdict(own), "success")
+            self.assertIn(other_h, ans["not_judged"])
+            self.assertEqual(w.server.verdict(other_h), "success")
+            self.assertIn(other_h, ans["pointers"])
+
+        w = _run_world(all_five)
+        self.assertEqual(w.problems, [])
+
+    def test_withdraw_from_a_clone_without_the_receipts(self):
+        self._assert_case("withdraw-no-reviews", mutation="withdraw-needs-receipt", expect_red=True)
+        w = self._assert_case("withdraw-no-reviews")
+        self.assertEqual(w.problems, [])
+
+    def test_receipt_believed_only_where_made(self):
+        for case_name in ("copy-review", "copy-clone", "copy-machine"):
+            self._assert_case(case_name, mutation="receipt-believed-anywhere", expect_red=True)
+            self._assert_case(case_name)
+
+    def test_merge_driver_out_of_reach(self):
+        for case_name in ("clone-driver", "user-driver", "user-attributes", "git-environment"):
+            self._assert_case(case_name, mutation="merge-in-clone", expect_red=True)
+            self._assert_case(case_name)
+
+    def test_withdraw_marks_all_it_rests_on(self):
+        for case_name in ("withdraw-clean-merge", "withdraw-delta-from-merge"):
+            self._assert_case(case_name, mutation="withdraw-own-receipts", expect_red=True)
+            self._assert_case(case_name)
+        self._assert_case("withdraw-empty")
+
+        def empty_on_clean_merge(w: World):
+            a = w.change(w.base, "A", {"topic": "topic-em"})
+            rid = w.review(a)
+            w.publish(a)
+            cm = w.clean(a, w.on_main({"main": "main-em"}))
+            empty = hcommit(w.dev, "empty", htree(w.dev, cm), cm)
+            w.publish(empty)
+            w.withdraw(empty, rid)
+
+        w_mut = _run_world(empty_on_clean_merge, rule=ref_rule, mutation="withdraw-own-receipts")
+        self.assertTrue([m for exc, m in w_mut.problems if not exc])
+        w_ok = _run_world(empty_on_clean_merge)
+        self.assertEqual(w_ok.problems, [])
+
+    def test_withdrawal_put_back(self):
+        self._assert_case("withdraw-race", mutation="withdraw-reads-back-once", expect_red=True)
+        self._assert_case("withdraw-race")
+        self._assert_case("withdraw-contested")
+        self._assert_case("publish-withdraw-race", mutation="publish-newest-only", expect_red=True)
+        self._assert_case("publish-withdraw-race")
+        self._assert_case("publish-over-failure", mutation="publish-newest-only", expect_red=True)
+        self._assert_case("publish-over-failure")
+
+    def test_landed_on_another_base(self):
+        head = "a" * 40
+        merge_sha = "b" * 40
+
+        # 1. Past mistake (no --base): wait-mergeable accepts a PR retargeted to `hotfix`.
+        with mock.patch.object(wm, "read", return_value={
+            "state": "OPEN", "mergeStateStatus": "CLEAN", "headRefOid": head, "baseRefName": "hotfix"
+        }):
+            old_code, _ = wm.wait("42", head, "o/r", 10, 1, queue=True, base=None)
+            self.assertEqual(old_code, 0)
+            new_code, new_line = wm.wait("42", head, "o/r", 10, 1, queue=True, base="main")
+            self.assertEqual(new_code, 8)
+            self.assertIn("base_moved", new_line)
+
+        # 2. Past mistake (no --base): await exits 0 when PR merged into `hotfix`.
+        def fake_gh(args, timeout=30):
+            if args[:2] == ["repo", "view"]:
+                return {"nameWithOwner": "o/r", "defaultBranchRef": {"name": "main"}}
+            return {"data": {"repository": {"pullRequest": {
+                "id": "PR_42", "state": "MERGED", "headRefOid": head, "baseRefName": "hotfix",
+                "isInMergeQueue": False, "mergeCommit": {"oid": merge_sha},
+                "autoMergeRequest": None, "mergeQueueEntry": None,
+            }}}}
+
+        with mock.patch.object(mq, "gh_json", fake_gh):
+            old_code, _ = mq.await_merge("42", head, "o/r", 60, None, poll_s=1, base=None)
+            self.assertEqual(old_code, 0)
+            new_code, new_line = mq.await_merge("42", head, "o/r", 60, None, poll_s=1, base="main")
+            self.assertEqual(new_code, 7)
+            self.assertTrue(new_line.splitlines()[0].startswith(f"landed_elsewhere base=hotfix commit={merge_sha}"))
+
+        # 3. Merged into the base it was given: exit 0.
+        def fake_gh_main(args, timeout=30):
+            if args[:2] == ["repo", "view"]:
+                return {"nameWithOwner": "o/r", "defaultBranchRef": {"name": "main"}}
+            return {"data": {"repository": {"pullRequest": {
+                "id": "PR_42", "state": "MERGED", "headRefOid": head, "baseRefName": "main",
+                "isInMergeQueue": False, "mergeCommit": {"oid": merge_sha},
+                "autoMergeRequest": None, "mergeQueueEntry": None,
+            }}}}
+
+        with mock.patch.object(mq, "gh_json", fake_gh_main):
+            ok_code, ok_line = mq.await_merge("42", head, "o/r", 60, None, poll_s=1, base="main")
+            self.assertEqual((ok_code, ok_line), (0, f"merged={merge_sha} pr=42"))
+
+    def test_far_ahead_and_unknown_commit(self):
+        def flow(w: World):
+            # 259 commits ahead of main (past GitHub's 250-commit single compare page).
+            cur = w.base
+            for i in range(259):
+                cur = w.change(cur, f"c{i}", {f"f": f"v{i}"})
+            w.review(cur)
+            ans = w.publish(cur)
+            self.assertEqual(ans["outcome"], "published")
+
+            # Unknown commit (404): refused before any POST.
+            absent = w.change(w.base, "unpushed", {"u": "only-local"})
+            w.review(absent)
+            ans2 = w.publish(absent, missing=True)
+            self.assertEqual(ans2["outcome"], "refused")
+            self.assertFalse(ans2["posted"])
+
+        w = _run_world(flow)
+        self.assertEqual(w.problems, [])
+
+    def test_replace_ref_on_parent(self):
+        def flow(w: World):
+            good = w.change(w.base, "good", {"a": "good"})
+            w.review(good)
+            evil = w.change(w.base, "evil", {"a": "evil"})
+            # Point a replace ref in the clone from evil -> good so the clone thinks evil has good's tree.
+            hgit(w.dev, "update-ref", f"refs/replace/{evil}", good)
+            ans = w.publish(evil)
+            self.assertEqual(ans["outcome"], "refused")
+            self.assertFalse(ans["posted"])
+
+        w = _run_world(flow)
+        self.assertEqual(w.problems, [])
+
+    def test_shallow_file_whole_objects(self):
+        def flow(w: World):
+            m = w.on_main({"base": "m1"})
+            a = w.change(m, "A", {"work": "w1"})
+            w.review(a)
+            m2 = w.on_main({"other": "m2"})
+            cm = w.clean(a, m2)
+            # Write a shallow file on a clone that still holds all objects: must still judge cleanly.
+            (w.dev / ".git" / "shallow").write_text(f"{m}\n")
+            ans = w.publish(cm)
+            self.assertEqual(ans["outcome"], "published")
+            self.assertEqual(ans["how"], "clean merge of main")
+
+        w = _run_world(flow)
+        self.assertEqual(w.problems, [])
+
+    def test_fork_head(self):
+        def flow(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            ans = w.publish(a, fork=True)
+            self.assertEqual(ans["outcome"], "refused")
+            self.assertFalse(ans["posted"])
+            self.assertIn("fork", ans["reason"])
+
+        w = _run_world(flow)
+        self.assertEqual(w.problems, [])
+
+    def test_empty_commit_on_covered_head(self):
+        def flow(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            empty = hcommit(w.dev, "empty", htree(w.dev, a), a)
+            ans = w.publish(empty)
+            self.assertEqual(ans["outcome"], "published")
+
+        w = _run_world(flow)
+        self.assertEqual(w.problems, [])
+
+    def test_eight_liveness_flows(self):
+        def flow(w: World):
+            # 1. Review then commit
+            c1 = w.change(w.base, "c1", {"a": "1"})
+            r1 = w.review(c1)
+            self.assertEqual(w.publish(c1)["outcome"], "published")
+            # 2. Fix before commit (NEEDS_FIX -> delta READY)
+            c2 = w.change(w.base, "c2", {"b": "bad"})
+            r2 = w.review(c2, verdict="NEEDS_FIX")
+            c2_fix = w.change(w.base, "c2fix", {"b": "good"})
+            w.review(c2_fix, after=r2)
+            self.assertEqual(w.publish(c2_fix)["outcome"], "published")
+            # 3. Clean integration
+            m1 = w.on_main({"m1": "m1"})
+            ci = w.clean(c1, m1)
+            self.assertEqual(w.publish(ci)["outcome"], "published")
+            # 4. Second integration
+            m2 = w.on_main({"m2": "m2"})
+            ci2 = w.clean(ci, m2)
+            self.assertEqual(w.publish(ci2)["outcome"], "published")
+            # 5. Fix after integration (delta starting from covered merge commit)
+            fix = w.change(ci2, "fix", {"a": "2"})
+            w.review(fix, start=ci2)
+            self.assertEqual(w.publish(fix)["outcome"], "published")
+            # 6. Own squash on unchanged base
+            s1 = w.change(m2, "s1", {"s": "s1"})
+            s2 = w.change(s1, "s2", {"s": "s2"})
+            w.review(s2)
+            squashed = hcommit(w.dev, "squashed", htree(w.dev, s2), m2)
+            self.assertEqual(w.publish(squashed)["outcome"], "published")
+            # 7. Adoption followed by full review
+            pr1 = w.change(m2, "pr1", {"p": "p1"})
+            sq = w.advance(pr1)
+            w.track()
+            pr2 = w.change(pr1, "pr2", {"p": "p2"})
+            w.work_at(pr2)
+            hgit(w.dev, "merge", "-q", "--no-ff", "-s", "ours", "-m", "adopt", sq)
+            adopted = hgit(w.dev, "rev-parse", "HEAD")
+            w.review(adopted)
+            self.assertEqual(w.publish(adopted)["outcome"], "published")
+            # 8. Reviewed conflict
+            base_c = w.on_main({"x": "orig"})
+            left = w.change(base_c, "left", {"x": "left"})
+            rl = w.review(left)
+            right = w.on_main({"x": "right"})
+            resolved_tree = hedit(w.dev, left, {"x": "both"})
+            mc = hcommit(w.dev, "resolved", resolved_tree, left, right)
+            w.review(mc, integration=rl)
+            self.assertEqual(w.publish(mc)["outcome"], "published")
+
+        w = _run_world(flow)
+        self.assertEqual(w.problems, [])
+
+    def test_all_31_fixed_cases_green_on_real_verify_state(self):
+        self.assertEqual(len(proof_cases.CASES), 31)
+        for name, fn in proof_cases.CASES.items():
+            with self.subTest(case=name):
+                w = _run_world(fn, rule=vs)
+                ordinary = [msg for exc, msg in w.problems if not exc]
+                self.assertEqual(ordinary, [], f"case {name} red: {ordinary}")
+                if name == "movedirect":
+                    self.assertTrue(any(exc for exc, _ in w.problems))
+                else:
+                    self.assertEqual(w.problems, [])
+
+
+class _FakeHTTPResponse:
+    def __init__(self, payload, headers=None):
+        self._body = json.dumps(payload).encode("utf-8")
+        self.headers = headers or {}
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+class GitHubHttpPortAndCliTest(unittest.TestCase):
+    """Real GitHubServer HTTP pagination, S8 422 mapping, verdict-app.json token minting, and CLI exit codes."""
+
+    def test_parse_github_repo(self):
+        for url, expected in (
+            ("git@github.com:EndoxiaBV/Endoxia.git", "EndoxiaBV/Endoxia"),
+            ("ssh://git@github.com/EndoxiaBV/Endoxia.git", "EndoxiaBV/Endoxia"),
+            ("https://github.com/mqlstam/claude-plugins.git", "mqlstam/claude-plugins"),
+            ("https://x-access-token:tok@github.com/o/r", "o/r"),
+            ("https://gitlab.com/o/r.git", None),
+            ("", None),
+        ):
+            self.assertEqual(vv.parse_github_repo(url), expected, url)
+
+    def test_s8_http_422_missing_commit_maps_to_not_found(self):
+        def fake_urlopen(req, timeout=30):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                422,
+                "Unprocessable Entity",
+                {},
+                io.BytesIO(b'{"message":"No commit found for SHA: deadbeef","status":"422"}'),
+            )
+
+        srv = vv.GitHubServer("o/r", "tok", identity_override="me", urlopen=fake_urlopen)
+        with self.assertRaises(vv.NotFound):
+            srv.post_status("0" * 40, "failure", "withdrawn")
+
+    def test_pagination_follows_link_next_and_refuses_past_10_pages(self):
+        calls = []
+
+        def fake_urlopen(req, timeout=30):
+            calls.append(req.full_url)
+            page = len(calls)
+            if page == 1:
+                return _FakeHTTPResponse(
+                    [{"context": "verify/verdict", "state": "success", "description": "p1", "creator": {"login": "u"}}],
+                    headers={"Link": '<https://api.github.com/repos/o/r/commits/aaa/statuses?page=2>; rel="next"'},
+                )
+            return _FakeHTTPResponse(
+                [{"context": "verify/verdict", "state": "failure", "description": "p2", "creator": {"login": "u"}}],
+            )
+
+        srv = vv.GitHubServer("o/r", "tok", identity_override="u", urlopen=fake_urlopen)
+        got = srv.statuses("a" * 40)
+        self.assertEqual([s["state"] for s in got], ["success", "failure"])
+        self.assertEqual(len(calls), 2)
+
+        # Past MAX_PAGES (10): raises Unread.
+        def endless_urlopen(req, timeout=30):
+            return _FakeHTTPResponse(
+                [],
+                headers={"Link": '<https://api.github.com/repos/o/r/commits/aaa/statuses?page=99>; rel="next"'},
+            )
+
+        srv2 = vv.GitHubServer("o/r", "tok", identity_override="u", urlopen=endless_urlopen)
+        with self.assertRaises(vv.Unread):
+            srv2.statuses("a" * 40)
+
+    def test_graphql_open_heads_normalizes_uppercase_states(self):
+        def fake_urlopen(req, timeout=30):
+            return _FakeHTTPResponse({
+                "data": {
+                    "repository": {
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [
+                                {
+                                    "number": 7,
+                                    "headRefOid": "a" * 40,
+                                    "commits": {"nodes": [{"commit": {"status": {"context": {"state": "SUCCESS"}}}}]},
+                                },
+                                {
+                                    "number": 8,
+                                    "headRefOid": "b" * 40,
+                                    "commits": {"nodes": [{"commit": {"status": {"context": {"state": "FAILURE"}}}}]},
+                                },
+                                {
+                                    "number": 9,
+                                    "headRefOid": "c" * 40,
+                                    "commits": {"nodes": [{"commit": {"status": None}}]},
+                                },
+                            ],
+                        }
+                    }
+                }
+            })
+
+        srv = vv.GitHubServer("o/r", "tok", identity_override="u", urlopen=fake_urlopen)
+        self.assertEqual(
+            srv.open_heads(),
+            [
+                {"number": 7, "head": "a" * 40, "verdict": "success"},
+                {"number": 8, "head": "b" * 40, "verdict": "failure"},
+                {"number": 9, "head": "c" * 40, "verdict": None},
+            ],
+        )
+
+    def test_verdict_app_config_mode_600_and_real_openssl_jwt_mint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Path(tmp) / "verdict.pem"
+            subprocess.run(
+                ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(key)],
+                check=True, capture_output=True,
+            )
+            key.chmod(0o600)
+            cfg = Path(tmp) / "verdict-app.json"
+            cfg.write_text(json.dumps({
+                "clientId": "Iv23verdict",
+                "installationId": 999,
+                "privateKeyPath": str(key),
+                "repositories": ["EndoxiaBV/Endoxia"],
+            }))
+            # Mode 644 is refused out loud.
+            cfg.chmod(0o644)
+            with self.assertRaises(vv.ConfigError):
+                vv.TokenPort.load_verdict_app(str(cfg))
+
+            # Mode 600 succeeds and mints in memory using real openssl.
+            cfg.chmod(0o600)
+            requests_seen = []
+
+            def fake_urlopen(req, timeout=30):
+                requests_seen.append((req.get_method(), req.full_url, req.headers.get("Authorization")))
+                if req.full_url.endswith("/access_tokens"):
+                    return _FakeHTTPResponse({"token": "ghs_in_memory_only", "expires_at": "2099-01-01T00:00:00Z"})
+                if req.full_url.endswith("/app"):
+                    return _FakeHTTPResponse({"slug": "endoxia-verdict"})
+                raise AssertionError(req.full_url)
+
+            token, ident = vv.TokenPort.resolve("EndoxiaBV/Endoxia", verdict_app_path=str(cfg), urlopen=fake_urlopen)
+            self.assertEqual(token, "ghs_in_memory_only")
+            self.assertEqual(ident, "endoxia-verdict[bot]")
+            self.assertEqual(len(requests_seen), 2)
+            # No cache file created in tmp.
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["verdict-app.json", "verdict.pem"])
+
+    def test_publish_cli_step7_reports_base_queue_required_and_merge_line_and_handles_step7_unread(self):
+        def flow(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            w.send(a)
+            w.server.add_pull(a, base="main")
+            w.server.add_pull(a, base="release")
+
+            # Attach branch_rules to harness server.
+            w.server.branch_rules = lambda _b: [
+                {"type": "merge_queue"},
+                {"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "verify/verdict"}]}},
+            ]
+            code, lines = vv.publish_cli(str(w.dev), a, server=w.server, repo="EndoxiaBV/Endoxia", machine="desktop")
+            self.assertEqual(code, 0)
+            self.assertIn("verdict=published repo=EndoxiaBV/Endoxia", lines[0])
+            self.assertIn(f"commit={a} base=main how=reviewed queue=yes required=yes", lines[0])
+            self.assertEqual(
+                lines[1:],
+                [f"merge: gh pr merge 1 -R EndoxiaBV/Endoxia --squash --match-head-commit {a}"],
+                "only the PR targeting default branch main gets a merge line",
+            )
+
+            # Step 7 failure still exits 0 with queue=unread and no merge line (§5 step 7).
+            def fail_rules(_b):
+                raise HarnessUnread("rules 502")
+
+            w.server.branch_rules = fail_rules
+            code2, lines2 = vv.publish_cli(str(w.dev), a, server=w.server, repo="EndoxiaBV/Endoxia", machine="desktop")
+            self.assertEqual(code2, 0)
+            self.assertIn("queue=unread required=unread", lines2[0])
+            self.assertEqual(len(lines2), 1)
+
+            # Description on product path (machine=None) uses hostname and labels `reader`.
+            b = w.change(w.base, "B", {"g": "v2"})
+            rid = w.review(b)
+            # Rewrite receipt to real machine id and reader reviewer.
+            rec_path = hreview_dir(w.dev) / f"{rid}.receipt.json"
+            rec = json.loads(rec_path.read_text())
+            rec["reviewer"] = "reader:coord-9"
+            rec["origin"]["machine"] = vv.read_machine_id()
+            rec_path.write_text(json.dumps(rec))
+            w.send(b)
+            w.server.branch_rules = lambda _b: []
+            code3, _ = vv.publish_cli(str(w.dev), b, server=w.server, repo="EndoxiaBV/Endoxia", machine=None)
+            self.assertEqual(code3, 0)
+            desc = w.server.newest(b)["description"]
+            self.assertIn("; reader @ ", desc)
+            self.assertIn(f"@ {socket.gethostname()}:", desc)
+
+        _run_world(flow)
+
+
+if __name__ == "__main__":
+    unittest.main()

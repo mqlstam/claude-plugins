@@ -41,8 +41,8 @@ class Clock:
 
 
 def pr(state="OPEN", head=HEAD, queued=True, auto=False, position=2, entry="QUEUED", merge=None,
-       enqueued="2026-11-02T09:00:00Z"):
-    return {"id": "PR_1", "state": state, "headRefOid": head, "baseRefName": "main",
+       enqueued="2026-11-02T09:00:00Z", base="main"):
+    return {"id": "PR_1", "state": state, "headRefOid": head, "baseRefName": base,
             "isInMergeQueue": queued, "mergeCommit": {"oid": merge} if merge else None,
             "autoMergeRequest": {"enabledAt": "2026-11-02T10:00:00Z"} if auto else None,
             "mergeQueueEntry": {"state": entry, "position": position, "enqueuedAt": enqueued} if queued else None}
@@ -89,11 +89,11 @@ class FakeGh:
         raise AssertionError(f"unexpected gh call {args}")
 
 
-def run_await(gh, slice_s=540, until=None, deadline_s=None, poll_s=30):
+def run_await(gh, slice_s=540, until=None, deadline_s=None, poll_s=30, base=None):
     clock = Clock()
     with unittest.mock.patch.object(mq, "gh_json", gh):
         result = mq.await_merge("12", HEAD, "o/r", slice_s, until, poll_s, deadline_s,
-                                clock=clock.now, sleep=clock.sleep, wall=clock.wall)
+                                clock=clock.now, sleep=clock.sleep, wall=clock.wall, base=base)
     return result, clock.t
 
 
@@ -211,11 +211,29 @@ class AwaitTest(unittest.TestCase):
         (code, line), waited = run_await(FakeGh([None]), slice_s=60)
         self.assertEqual((code, waited), (2, 60))
 
-    def test_await_requires_a_foreground_slice(self):
-        for argv in (["await", "12", "--head", HEAD], ["await", "12", "--head", HEAD, "--slice-min", "10"]):
+    def test_await_requires_a_bounded_background_slice(self):
+        for argv in (["await", "12", "--head", HEAD, "--repo", "o/r"],
+                     ["await", "12", "--head", HEAD, "--repo", "o/r", "--slice-min", "29"]):
             with unittest.mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as ctx:
                 mq.main(argv)
             self.assertEqual(ctx.exception.code, 2)
+        gh = FakeGh([pr(state="MERGED", queued=False, merge=M)])
+        with unittest.mock.patch.object(mq, "gh_json", gh), unittest.mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(mq.main(["await", "12", "--head", HEAD, "--repo", "o/r", "--base", "main",
+                                      "--slice-min", "28"]), 0)
+
+    def test_landed_on_another_base_exits_nonzero_with_landed_elsewhere_first(self):
+        # Retargeted after settle and merged into another branch (landing-v2 §3, §11).
+        (code, line), _ = run_await(
+            FakeGh([pr(state="MERGED", queued=False, merge=M, base="hotfix")]), base="main"
+        )
+        self.assertEqual(code, 7)
+        self.assertTrue(line.splitlines()[0].startswith(f"landed_elsewhere base=hotfix commit={M}"), line)
+        # Merged into the base it was given: exit 0.
+        (code, line), _ = run_await(
+            FakeGh([pr(state="MERGED", queued=False, merge=M, base="main")]), base="main"
+        )
+        self.assertEqual((code, line), (0, f"merged={M} pr=12"))
 
 
 class Fixes1223Test(unittest.TestCase):
@@ -448,16 +466,28 @@ class QueuedTest(unittest.TestCase):
 
 
 class WaitMergeableQueueTest(unittest.TestCase):
-    def run_wait(self, seq, deadline=180, queue=True):
+    def run_wait(self, seq, deadline=180, queue=True, base=None):
         clock = Clock()
         it = iter(seq)
         with unittest.mock.patch.object(wm, "read", lambda *_a: next(it, seq[-1])):
             return wm.wait("12", HEAD, "o/r", deadline, 5, clock=clock.now, sleep=clock.sleep,
-                           queue=queue), clock.t
+                           queue=queue, base=base), clock.t
 
     @staticmethod
-    def view(state):
-        return {"state": "OPEN", "mergeStateStatus": state, "headRefOid": HEAD}
+    def view(state, base="main", pr_state="OPEN"):
+        return {"state": pr_state, "mergeStateStatus": state, "headRefOid": HEAD, "baseRefName": base}
+
+    def test_retargeted_pr_is_refused_before_merge(self):
+        (code, line), _ = self.run_wait([self.view("CLEAN", base="hotfix")], base="main")
+        self.assertEqual(code, 8)
+        self.assertIn("base_moved", line)
+        self.assertIn("base=hotfix", line)
+        (code, line), _ = self.run_wait([self.view("CLEAN", base="main")], base="main")
+        self.assertEqual(code, 0)
+        # Already merged into another base: landed_elsewhere.
+        (code, line), _ = self.run_wait([self.view("CLEAN", base="hotfix", pr_state="MERGED")], base="main")
+        self.assertEqual(code, 8)
+        self.assertTrue(line.startswith("landed_elsewhere base=hotfix"), line)
 
     def test_behind_is_fine_in_a_queue(self):
         (code, line), _ = self.run_wait([self.view("BEHIND")])
@@ -478,55 +508,40 @@ class WaitMergeableQueueTest(unittest.TestCase):
 
 
 class SkillContractTest(unittest.TestCase):
-    """The landing skills choose the path from GitHub and land through the queue with
-    the same merge command, waiting for the queue's verdict in foreground slices."""
+    """The landing skills publish verify/verdict, pass --base to both waits, and use the
+    28-minute background slice (landing-v2 §3, §12)."""
 
     @staticmethod
     def skill(name):
         with open(os.path.join(os.path.dirname(SCRIPTS), "skills", name, "SKILL.md")) as fh:
             return " ".join(fh.read().split())
 
-    def test_every_landing_skill_reads_the_path_and_never_guesses(self):
+    def test_every_landing_skill_uses_publish_base_and_28_min_slice(self):
         for name in ("ship", "merge", "quickship"):
             text = self.skill(name)
-            self.assertIn("python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode", text, name)
-            self.assertIn("never guess", text.lower(), name)
-            self.assertIn("--head <", text, name)
-            self.assertIn("--slice-min 9", text, name)
-            self.assertIn("proves the merge result before main moves", text, name)
+            self.assertIn("verify-state.py publish", text, name)
+            self.assertIn("--base <base>", text, name)
+            self.assertIn("--slice-min 28", text, name)
+            self.assertIn("landed_elsewhere", text, name)
+            self.assertIn("merge-queue.py dequeue <PR>", text, name)
+            self.assertNotIn("gh pr merge <PR> --auto", text, name)
 
     def test_ship_and_merge_enqueue_with_the_reviewed_merge_command(self):
         for name in ("ship", "merge"):
             text = self.skill(name)
-            queue = text[text.index("Through the merge queue" if name == "merge" else "## Land through the merge queue"):]
-            self.assertIn("wait-mergeable.py <PR> --head <SHA> --queue", queue, name)
-            self.assertIn("`gh pr merge <PR> -R <REPO> --squash --match-head-commit <SHA>`", queue, name)
-            self.assertIn("merge-queue.py await <PR> --head <SHA> --slice-min 9", queue, name)
-            self.assertIn("merge-queue.py dequeue <PR>", queue, name)
-            self.assertNotIn("gh pr merge <PR> --auto", queue, name)
-        ship = self.skill("ship")
-        self.assertIn("never a reason to integrate", ship)
-        self.assertIn("under the approval in force, which the removal did not spend", ship)
+            self.assertIn("wait-mergeable.py <PR> --repo", text, name)
+            self.assertIn("--head <SHA> --base <base> --queue", text, name)
+            self.assertIn("gh pr merge <PR> -R", text, name)
+            self.assertIn("--squash --match-head-commit <SHA>", text, name)
+            self.assertIn("merge-queue.py await <PR> --repo", text, name)
+            self.assertIn("--head <SHA> --base <base> --slice-min 28", text, name)
 
     def test_ship_checks_the_pr_on_current_main_once_before_the_queue(self):
-        # Endoxia 2026-11-28..12-06: 58 of 83 red merge groups were the PR's own fault
-        # or a clash with what main gained since its base, and each red group discards
-        # every group behind it. VERIFY's check ran on the PR's own base.
         ship = self.skill("ship")
-        queue = ship[ship.index("## Land through the merge queue"):ship.index("## Integrate main")]
-        before = queue[queue.index("**Before (a), once per landing"):queue.index("a. **Settle**")]
-        self.assertIn("git merge-base --is-ancestor origin/main <SHA>", before)
-        self.assertIn("pre-queue-check.md` section 1", before)
-        self.assertIn("only a head that passed it is queued", before)
-        self.assertIn("unless it already passed on exactly that commit", before)
-        # A /ship run again on a queued PR never pushes: a push evicts it.
-        self.assertLess(before.index("merge-queue.py queued <PR>"), before.index("Integrate main"))
-        self.assertIn("owner's GitHub review of `<SHA>`: go to (a)", before)
-        self.assertIn("no reason to integrate a second time", before)
-        # A fix or a removal lands again from step 3, which reads the new head as <SHA>.
-        self.assertEqual(queue.count("land again from step 3"), 3)
-        self.assertIn("An integration commit is never `<SHA>`, so it always runs the check", before)
-        self.assertIn("Set `<SHA>` to `git rev-parse HEAD`", before)
+        self.assertIn("queue=yes", ship)
+        self.assertIn("pre-queue-check.md", ship)
+        self.assertIn("A head that fails the check is fixed, never queued.", ship)
+        self.assertIn("A push to a PR that is in the queue takes it out of the queue", ship)
         with open(os.path.join(os.path.dirname(SCRIPTS), "skills", "ship", "pre-queue-check.md")) as fh:
             check = " ".join(fh.read().split())
         self.assertIn("landing runs that same check once more, on the PR merged with current main", check)
@@ -534,7 +549,7 @@ class SkillContractTest(unittest.TestCase):
     def test_quickship_lands_through_its_own_branch_and_pr(self):
         text = self.skill("quickship")
         self.assertIn("release-actions: push-main | merge", text)
-        self.assertIn("git push origin HEAD:refs/heads/quickship/<S>", text)
+        self.assertIn("git push origin <C>:refs/heads/quickship/<S>", text)
         self.assertIn("gh pr create -R <REPO> --base main --head quickship/<S>", text)
         self.assertIn("gh pr merge <PR> -R <REPO> --squash --match-head-commit <C>", text)
         self.assertIn("`<P>` is `<M>`", text)

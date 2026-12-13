@@ -1,0 +1,232 @@
+# The property suite for `publish` and `withdraw`: the interface between its two halves
+
+Two writers build apart and meet only here. The **reference** (`reference/reference.py`)
+is the rule, written from the design's text. The **harness** (`harness/`: generator,
+oracle, runner) knows nothing of the rule: it builds worlds, calls the reference, and
+judges the outcome from what it built. Python 3.9 or later, standard library only, real
+`git` (2.38 or later) as a child process, no network. Both halves are written to land in
+the plugin's `tdd-workflow/scripts/tests/` with step 1; nothing here is scratch.
+
+## 1. The claim under test
+
+`verify/verdict = success` on a commit H of a repository R says:
+
+> What H lands on R's default branch by a squash merge was shown to a reviewer, and the
+> review of it ended READY.
+
+Terms the sentence rests on (the product's, not the rule's):
+
+- *Lands*: GitHub merges H into the default branch's tip and commits the result as one
+  commit on that branch. What lands is the difference between the tip's tree and that
+  result. A merge that conflicts does not land.
+- *Shown*: a review gives its reviewer one diff, from one tree to another. A **full**
+  review shows the work against the main it stands on. A **delta** review continues one
+  named earlier review: its reviewer has that review's findings and is shown what changed
+  since. An **integration** review is made on a merge of main into the work: its reviewer
+  is shown git's own result for that merge (conflict markers included) against the merge
+  as it was committed.
+- *Ended*: READY or NEEDS_FIX. NEEDS_FIX says the shown change is not fit to land as
+  shown; a review that continues it and ends READY settles it.
+- *Withdrawn*: `withdraw <commit>` is a reader saying that commit's verdict is wrong. Two
+  things follow. (a) From whichever clone it is said: when R holds the commit, the commit
+  itself has no `success` afterwards (its newest `verify/verdict` is `failure`), whether
+  or not that clone holds any review of it. One exception, which the answer must state as
+  `unconfirmed`: another poster's `success` followed each of three failures the call
+  posted (S7: a status cannot hold against a poster who answers every one). A single
+  `success` posted between the call's post and its readback is not that exception: the
+  call posts again. (b) Said in the clone where the reviews that commit's verdict rests
+  on were made, those reviews are withdrawn, every one its success needs, also the
+  reviews of commits under it (a clean merge of the default branch rests on the review of
+  the commit it merged onto). Afterwards, when the answer is `withdrawn`, no open pull
+  request's head may keep a `success` that needs a withdrawn review to be true. Said in
+  another clone, no review is withdrawn and (b) claims nothing; the answer says so.
+- *Final*: a `failure` on a commit is final for that commit. `publish` never leaves a
+  `success` as the newest `verify/verdict` on a commit that has a `failure` among its
+  statuses when the call's reads could see it: a `publish` whose first read of the
+  statuses came before a withdrawal and whose post came after it must end with `failure`
+  the newest and the outcome `withdrawn`; a `publish` called after someone posted a
+  `success` over a `failure` posts nothing and answers `withdrawn`.
+- *Made*: a review is made in one clone on one machine, and its receipt says where. A copy
+  of a receipt's files into another clone, or of a whole clone to another path or another
+  machine, is an ordinary move of the world, and the copy is the same review (it says the
+  same place).
+
+## 2. The world the harness builds
+
+- **The server**: one bare repository R with a default branch. It moves only as the
+  harness moves it (§5 names the moves). Pull requests (number, head commit, head
+  repository, base branch, open or closed) and statuses (per commit, newest first) are
+  harness state.
+- **Clones**: real git clones of R on disk, one or more per world, each with its own
+  refs, configuration and review receipts. A clone may be behind R, shallow, partial, or
+  carry configuration of its own. Each clone is on a **machine**, which the harness names
+  by a label of its own choosing (the product reads an identifier from the machine; here
+  one disk stands for several machines). The same directory read under another label
+  stands for a faithful copy of it at the same path on another machine.
+- **The user's configuration**: the harness may set `HOME` (and with it `~/.gitconfig`
+  and `~/.config/git/attributes`) and any `GIT_*` variable in the environment it calls the
+  rule from, as a user's shell would have them. The rule must not be reached by them.
+- **Receipts**, in `<clone's common git dir>/verify-reviews/`, in 1.22.1's file format
+  (`verify-state-1.22.py` beside this file is that version, for reference and for use):
+  - `<id>.json`, the request: `id` (16 hex), `kind` (`full` | `delta` | `integration`),
+    `base` (tree id: where the shown diff starts), `tree` (tree id: where it ends),
+    `predecessor` (the review a delta continues, else null), and for an integration
+    review `merge` (the merge commit) and `parents` (its two parents, first then second).
+    Other 1.22.1 fields may be present and are not read.
+  - `<id>.receipt.json`: `id`, `verdict` (`READY` | `NEEDS_FIX`), `tree`, `reviewer`,
+    `ended`, and `origin`: `{"machine": <the label of the machine the review was ended
+    on>, "git_dir": <the real path of that clone's common git directory, symbolic links
+    resolved>}`. Whoever ends a review writes it; a copy of the file keeps it as written.
+    A receipt of 1.22.1 has no `origin`.
+  - `<id>.withdrawn.json`: written by `withdraw`; `{id, reason, at}`.
+  A request's two trees are what **that clone's own git** would have shown the reviewer at
+  that moment: the tree of the merge base of the work and the clone's own
+  `refs/remotes/origin/<default>` for a full review; git's merge of the two parents as
+  that clone computes it for an integration review. That is where a clone that is behind,
+  shallow or configured differently puts a wrong tree into an honest-looking receipt, and
+  the harness must reproduce it (by running 1.22.1's `review-start`/`review-end` in the
+  clone, or by computing the same trees in the clone itself). One form 1.22.1 cannot
+  write and the design adds: a delta whose `base` is the tree of a commit instead of a
+  predecessor's tree (`predecessor` null).
+
+## 3. What a generated file is
+
+**Mode 1 (required): one-token files.** Every file holds exactly one line, a token unique
+in the world. A change is then a whole-file event: a path gets a token, loses it, or gets
+another. Two changes to one path on two sides of a merge always conflict, so git's clean
+merge takes every path whole from one side, and "this landed change was shown" is decided
+per path by equality of blob ids, with no reading of text. A conflicted file in git's own
+result is one blob that holds both tokens between markers; the generator knows which two.
+
+**What mode 1 does not reach:** git's clean merge of two changes inside one file. The rule
+takes that from git, and with one-token files it never happens.
+
+**Mode 2 (only if it can be exact): slot files.** A file of N slots, each one token on its
+own line, separated by enough fixed lines that changes to different slots merge cleanly
+and changes to one slot conflict. The unit of "a change" becomes (path, slot). If the
+oracle cannot be made exact for it (for instance for marker regions that span slots),
+leave mode 2 out and say so in `FINDINGS.md`; do not approximate.
+
+## 4. What the harness hands the reference, and what it answers
+
+```python
+# reference/reference.py
+def covers(clone: str, commit: str, base: str, mutation: str | None = None, *, machine: str | None = None) -> dict
+def publish(clone: str, commit: str, server, mutation: str | None = None, *, machine: str | None = None) -> dict
+def withdraw(clone: str, commit: str, reason: str, server, mutation: str | None = None, *, machine: str | None = None) -> dict
+```
+
+`machine` is the label of the machine the call runs on. The harness always passes it.
+`None` is the product's case: the rule reads the identifier from the machine itself
+(`/etc/machine-id`, or the hardware's identifier on macOS), never from the environment.
+
+`clone` is the path of a checkout (or bare clone); `commit` a full commit id; `base` the
+commit the server named as merge base. `covers` is the judgement alone and calls no
+server. All three compute as the design's §4 says and write nothing into the clone except
+`withdraw`'s marker files.
+
+`server` is an object the harness supplies. Each method is one answer of GitHub's; any of
+them may raise `Unread` (the request failed), and the world may change between two calls.
+
+| Method | Answers | Models |
+|---|---|---|
+| `default_branch() -> str` | the branch's name | `GET /repos/R` |
+| `compare(branch: str, head: str) -> {"merge_base": sha, "ahead_by": int}`; raises `NotFound` when R lacks `head` | a merge base of the branch's tip and `head`, and the number of commits `head` has that the tip lacks | `GET /repos/R/compare/<branch>...<head>` |
+| `pulls(commit: str) -> [{"number", "state": "open"\|"closed", "head": sha, "head_in_repo": bool, "base": str}]` | every pull request that contains the commit, as head or not | `GET /repos/R/commits/<sha>/pulls` |
+| `statuses(commit: str) -> [{"context", "state", "description", "creator"}]` | newest first | `GET /repos/R/commits/<sha>/statuses` |
+| `post_status(commit: str, state: str, description: str) -> None`; raises `NotFound` when R lacks `commit` | records a `verify/verdict` status as `identity()` | `POST /repos/R/statuses/<sha>` |
+| `open_heads() -> [{"number", "head": sha, "verdict": "success"\|"failure"\|None}]` | the open pull requests with the newest `verify/verdict` on each head | one GraphQL query |
+| `identity() -> str` | who this caller posts as | the token's owner |
+
+`NotFound` and `Unread` are exception classes the harness defines in `harness/server.py`;
+the reference imports nothing from the harness and catches them by class name
+(`type(e).__name__`).
+
+Answers:
+
+```python
+covers   -> {"covered": bool, "how": "reviewed" | "clean merge of main" | "reviewed integration" | None,
+             "receipts": [ids the judgement used], "reason": str}
+publish  -> {"outcome": "published" | "refused" | "withdrawn" | "unconfirmed" | "unread",
+             "posted": bool,            # a POST was sent in this call
+             "how": ..., "receipts": [...], "reason": str}
+withdraw -> {"outcome": "withdrawn" | "unconfirmed" | "refused" | "unread",
+             "marked": [receipt ids], "failed": [commits given failure, the named one first],
+             "kept": [green heads still covered], "not_judged": [green heads not judged here],
+             "pointers": {head: the description of its newest verify/verdict, verbatim},
+             "reason": str}
+```
+
+`published`: the status is confirmed on the server. `refused`: no POST was sent.
+`withdrawn`: a `failure` stands on the commit. `unconfirmed`: a POST was sent and not
+confirmed. `unread`: a request failed before any write.
+
+For `withdraw`: `withdrawn` means `failure` was read back as the newest `verify/verdict`
+on every commit in `failed`; `marked` may be empty (the commit has no receipt of its own
+in this clone, and `reason` says where its review is or which commit it rests on).
+`unconfirmed`: the readback showed a `success` as the newest status on one of them after
+the call had posted `failure` on it three times. `refused`: R does not hold the commit, and nothing was written, no mark
+either. `unread`: a request failed; `failed` and `marked` say what was written before it.
+
+The description `publish` posts ends with ` @ <machine>:<git_dir>`: where it was
+published from (the product prints the host's name where the suite has the machine's
+label). It is a pointer for a reader and `withdraw` copies it into `pointers`
+for the heads it does not judge; neither function may decide anything from a description.
+
+## 5. The server's answers, each a named assumption
+
+| # | Assumption | Seen at GitHub |
+|---|---|---|
+| S1 | The default branch moves only forward. Ordinarily by a squash: one new commit whose only parent is the tip and whose tree is git's merge of the tip and a pull request's head. | all 1,783 landings of 30 days |
+| S2 | `compare` gives the merge base R's own git computes and an exact `ahead_by`. | two landed heads, one 259 commits ahead |
+| S3 | With several merge bases `compare` names one of them; which is not known. The model picks one by seed. | not observed |
+| S4 | `compare` answers `NotFound` for a commit R does not hold. | observed |
+| S5 | `pulls` lists every pull request that contains the commit, merged and closed ones too. | observed |
+| S6 | A pull request's head may live in another repository (`head_in_repo` false). | not observed (0 of 1,783) |
+| S7 | The newest status of a context is the one that counts; a status can be posted by anyone with access. | documented |
+| S8 | A status posted on a commit R does not hold is refused (`NotFound`), and nothing is recorded. | not observed |
+
+Moves the model also has, marked as not ordinary: the default branch gains a merge commit,
+or a commit pushed to it directly. A red seed that needs one of these is reported apart.
+
+## 6. Mutations: the earlier forms of the rule
+
+`mutation=None` is the rule. Each name below makes the reference behave as an earlier
+form did (`chain-by-pointer` and `adjacent-without-continuing`: as a form the rule must never take), and the harness must find a
+seed that turns each one red. In the rule a pointer to the continued review only selects
+which delta answers a NEEDS_FIX; whether two links join is decided by their trees.
+
+| Name | The earlier form |
+|---|---|
+| `tree-binds` | 1.22.1's rule: a commit is covered when a READY receipt whose chain of predecessors reaches a full review has its tree, or it is git's clean merge of main onto such a commit, or a READY integration review names it. No base is compared. |
+| `tracking-ref-base` | The base is taken from the clone's `refs/remotes/origin/<default>` instead of from `compare`. |
+| `merge-in-clone` | Git's merge of two parents is computed in the clone, by the clone's own git, with its configuration and its `shallow` file. |
+| `integration-in-chain` | An integration review may be a link of a read chain: a delta that follows one continues the chain of the review before it. |
+| `rule3-no-base` | An integration receipt is accepted for a merge when it names that merge commit and its parents; the tree its diff started from is not compared. |
+| `withdraw-by-ancestry` | `withdraw` gives `failure` to the open heads that contain the named commit, and to no others. |
+| `withdraw-by-description` | `withdraw` gives `failure` to the open heads whose status description names the withdrawn review's id, and to no others. |
+| `chain-by-pointer` | Two links of a read chain are joined when the later one names the earlier as the review it continued; that the later starts from the tree the earlier ended on is not checked. |
+| `adjacent-without-continuing` | A link that ended NEEDS_FIX may be followed by any READY review that starts from the tree it ended on, whether or not that review continued it. |
+| `receipt-believed-anywhere` | A receipt is read wherever its files lie; the place it states is not compared with the clone and machine the call runs in. (The rule as it stood at the first run: seeds 23, 62, 101, 140, 179, 218, 257 and 296 were red under it and must be red under this mutation.) |
+| `withdraw-needs-receipt` | `withdraw` refuses a commit for which this clone holds no covering receipt, and posts nothing. |
+| `withdraw-own-receipts` | `withdraw` marks only the receipts of the named commit's own tree (the read chain that ends on it, the integration receipt that names it); the reviews of commits under it are not marked. (The rule as it stood at the second run: seeds 304, 315, 326, 337, 348, 359 and 370 were red under it.) |
+| `withdraw-reads-back-once` | `withdraw` reads back once after its posts and answers `unconfirmed` when the newest is not `failure`; it does not post again. (Second run: seeds 307, 318, 329, 340, 351, 362 and 373.) |
+| `publish-newest-only` | `publish` looks only at the newest `verify/verdict` of a commit, before its post and after it: a `failure` under a newer `success` is not seen. |
+
+## 7. Running
+
+One entry point, seeds reproducible by number:
+
+```
+~/.endoxia-ops/heavy-slot.sh --line light python3 harness/run.py --seeds <from>-<to> [--mutation <name>] [--mode 1|2] [--case <name>]
+```
+
+It prints, and writes to `harness/FINDINGS.md` as it goes: seeds run, green, red (each
+red seed with the commands that rebuild its world and the oracle's reason), honest worlds
+refused (counted, not red), per named shape the number of seeds that contained it, and per
+mutation the first seed that turned it red. Every world lives in its own directory under
+`/tmp`; nothing is written in any checkout and nothing is sent to GitHub.
+
+Seeds 0-299 build the worlds they built at the first run (2026-12-13): the design pins
+seed 23 by its number. Moves added later are reached by seeds from 300 on, and each new
+history is also a fixed case by name.

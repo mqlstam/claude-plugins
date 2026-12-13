@@ -621,7 +621,7 @@ class FakeGhEndToEndTest(unittest.TestCase):
         out = self.run_script(os.path.join(SCRIPTS, "wait-mergeable.py"), "12", "--head", "abc1234",
                               "--repo", "o/r")
         self.assertEqual((out.returncode, out.stdout.strip()), (0, "merge_state=CLEAN head=abc1234def"))
-        self.assertEqual(self.argv()[0], ["pr", "view", "12", "--json", "state,mergeStateStatus,headRefOid",
+        self.assertEqual(self.argv()[0], ["pr", "view", "12", "--json", "state,mergeStateStatus,headRefOid,baseRefName",
                                           "--repo", "o/r"])
 
     def test_release_run_cli(self):

@@ -1,0 +1,246 @@
+"""Stratify by history shape, then vary edits, timing and review choices by seed."""
+
+from cases import (ADDITIONS, THIRD_PASS, compact, conflict, legacy, linear, movement,
+                   multi, ours, own_squash, partial, retract, shallow, shallow_integration,
+                   withdraw)
+from server import blobs, git, merge, tree
+from world import commit
+
+
+def mismatched(w):
+    a = w.change(w.base, "draft", {"draft": "draft"})
+    first = w.review(a, w.rand.choice(["READY", "NEEDS_FIX"]))
+    b = w.change(a, "unread", {"gap": "gap"})
+    h = w.change(b, "finish", {"last": "last"})
+    # The reviewer ran the delta from B but the request names A's review.
+    w.review(h, after=first, start=b)
+    w.publish(h, honest=False)
+
+
+def adjacent(w):
+    a = w.change(w.base, "draft", {"draft": "draft"})
+    w.review(a, "NEEDS_FIX")
+    h = w.change(a, "finish", {"last": "last"})
+    w.review(h, start=a)
+    w.mark("adjacent-independent")
+    w.publish(h)
+
+
+def train(w, *, reread=False, apart=False, squash=False):
+    a = w.change(w.base, "work", {"work": "work"})
+    rid = w.review(a, "NEEDS_FIX")
+    if reread:
+        rid = w.review(a, after=rid, reread=True)
+        w.publish(a)
+    h = a
+    # A short chain can include two unsettled reviews and a later repair.
+    length = w.rand.randint(1, 4)
+    for i in range(length):
+        path = w.rand.choice(["work", f"fix{i}"])
+        h = w.change(h, f"revision-{i}", {path: f"revision-{i}"})
+        verdict = "READY" if i == length - 1 else w.rand.choice(["READY", "NEEDS_FIX"])
+        rid = w.review(h, verdict, after=rid)
+        w.mark("fix")
+        if w.rand.choice([False, True]):
+            w.on_main({f"other{i}": f"other-{i}"}, f"parallel-{i}", track=False)
+            w.mark("main-during-reviews")
+    if apart or squash:
+        h = commit(w.dev, "single", tree(w.dev, h), w.base)
+        w.mark("delta-apart", "different-parent")
+        if squash:
+            w.mark("squash-before-merge")
+            right = w.on_main({"main": "main"}, "update")
+            w.publish(h)
+            h = w.clean(h, right)
+            w.mark("clean-merge")
+    w.publish(h)
+
+
+def rewrite(w, soft):
+    a = w.change(w.base, "draft", {"work": "task"})
+    w.review(a)
+    new = w.on_main({"report": "main"}, "next")
+    w.work_at(a)
+    if soft:
+        git(w.dev, "reset", "--soft", new)
+        git(w.dev, "commit", "-qm", "recommit")
+        w.mark("soft-reset", "different-parent")
+    else:
+        git(w.dev, "rebase", "-q", new)
+        w.mark("rebase")
+    h = git(w.dev, "rev-parse", "HEAD")
+    w.publish(h, refusal_kind="soft-reset" if soft else "rebase")
+
+
+def adoption(w):
+    a = w.change(w.base, "feature", {"retained": "kept", "report": "adopted"})
+    review = w.review(a)
+    s = w.advance(a)
+    w.track()
+    h = ours(w, a, s, "adopt")
+    assert tree(w.dev, h) == tree(w.dev, a)
+    later = w.change(h, "later", {"report": None, "new": "later"})
+    w.mark("adoption")
+    if w.rand.choice([True, False]):
+        w.review(later, after=review)
+    else:
+        w.review(later)
+    w.publish(later)
+
+
+def whole_side(w):
+    left = w.change(w.base, "task", {"task": "task"})
+    first = w.review(left)
+    main = w.on_main({"main": "main"})
+    h = commit(w.dev, "take main", tree(w.dev, main), left, main)
+    w.mark("take-main")
+    if w.rand.choice([True, False]):
+        w.review(h, integration=first)
+    w.publish(h)
+
+
+def non_main(w):
+    left = w.change(w.base, "one", {"one": "one"})
+    first = w.review(left)
+    side = w.change(w.base, "other branch", {"other": "other"})
+    h = w.clean(left, side)
+    w.mark("merge-other-branch")
+    if w.rand.choice([True, False]):
+        w.review(h, after=first)
+    w.publish(h)
+
+
+def race(w):
+    h = w.change(w.base, "feature", {"feature": "feature"})
+    w.review(h)
+
+    def advance():
+        w.on_main({"other": "other"}, "concurrent", track=False)
+        w.mark("main-after-compare")
+        w.server.before_post = lambda: w.mark("main-between-compare-and-post")
+
+    w.server.after_compare = advance
+    w.publish(h)
+    w.on_main({"more": "more"}, "future", track=False)
+
+
+def location(w, kind):
+    h = w.change(w.base, "local", {"item": "local"})
+    w.review(h)
+    w.mark(kind)
+    w.publish(h, missing=kind == "absent", fork=kind == "fork")
+
+
+def empty(w):
+    h = w.change(w.base, "work", {"work": "work"})
+    w.review(h)
+    w.publish(h)
+    w.mark("empty-commit")
+    w.publish(commit(w.dev, "empty", tree(w.dev, h), h))
+
+
+def conflict_later_clears(w):
+    base = w.on_main({"article": "old"}, "initial text")
+    head = w.change(base, "draft", {"article": "draft"})
+    w.review(head)
+    other = w.on_main({"article": "concurrent"}, "other draft", track=False)
+    w.send(head)
+    assert merge(w.remote, other, head)[1] == {"article"}
+    w.mark("conflict-at-publication")
+    w.publish(head)
+    rollback = commit(w.remote, "restore old", tree(w.remote, base), other)
+    w.advance(rollback, subject="revert", repo=w.remote)
+    assert not merge(w.remote, w.server.tip, head)[1]
+    w.mark("conflict-cleared")
+
+
+def after_clean(w):
+    a = w.change(w.base, "topic", {"topic": "topic"})
+    w.review(a)
+    main = w.on_main({"other": "main"})
+    integrated = w.clean(a, main)
+    w.mark("clean-merge")
+    w.publish(integrated)
+    next_head = w.change(integrated, "follow", {"topic": "fixed", "extra": "extra"})
+    w.review(next_head, start=integrated)
+    w.mark("delta-from-commit")
+    w.publish(next_head)
+
+
+def journal(w):
+    """Interleave real edits, review endings, squashes and withdrawal."""
+    head = w.base
+    last = None
+    reviewed = {}
+    files = set()
+    # Enough actions for several reviews with moves between them, on tiny repos.
+    for i in range(w.rand.randint(5, 10)):
+        action = w.rand.choice(["edit", "edit", "review", "publish", "move", "withdraw"])
+        if head == w.base or action == "edit":
+            path = w.rand.choice(["alpha", "beta", "gamma"])
+            remove = path in files and w.rand.randrange(3) == 0
+            token = None if remove else f"edit-{i}"
+            head = w.change(head, f"tick-{i}", {path: token})
+            files = set(blobs(w.dev, head))
+        elif action == "move":
+            w.on_main({f"parallel{i}": f"concurrent-{i}"}, f"main-{i}",
+                      track=w.rand.choice([True, False]))
+        elif action == "withdraw" and reviewed:
+            target = w.rand.choice(list(reviewed))
+            w.send(target)
+            w.withdraw(target, reviewed.pop(target))
+            last = None
+        elif action == "publish":
+            w.publish(head)
+        else:
+            if last and w.reviews[last].tree == tree(w.dev, head):
+                last = None
+            verdict = w.rand.choice(["NEEDS_FIX", "READY"])
+            last = w.review(head, verdict, after=last)
+            reviewed[head] = last
+    w.publish(head)
+    w.mark("interleaved")
+
+
+# Every full cycle reaches each family. Seeds choose the details independently.
+FAMILIES = [
+    mismatched, adjacent, lambda w: conflict(w, driver=True),
+    lambda w: conflict(w, driver=True, review=True, extra=True),
+    lambda w: retract(w, "description"), linear, legacy, withdraw,
+    lambda w: train(w, reread=True), lambda w: train(w, apart=True),
+    lambda w: train(w, squash=True), lambda w: rewrite(w, True), lambda w: rewrite(w, False),
+    compact, adoption, whole_side, non_main, race, empty,
+    lambda w: location(w, "fork"), lambda w: location(w, "absent"),
+    lambda w: retract(w, "clean"), lambda w: retract(w, "second"),
+    lambda w: retract(w, "other-clone"), lambda w: retract(w, "before-delta"),
+    conflict, lambda w: conflict(w, review=True), lambda w: conflict(w, review=True, extra=True),
+    own_squash, shallow, multi, partial, shallow_integration,
+    lambda w: shallow_integration(w, deepen=False, adjustment=False),
+    movement, lambda w: movement(w, direct=True), journal, conflict_later_clears, after_clean,
+]
+
+
+def generate(w):
+    w.mark("work")
+    # The first run pins the first 300 worlds, including all their random draws.
+    if w.seed < 300:
+        family = FAMILIES[w.seed % len(FAMILIES)]
+    elif w.seed < 377:
+        # The second run pins seven cycles of the original eleven additions.
+        additions = list(ADDITIONS.values())
+        family = additions[(w.seed - 300) % len(additions)]
+    else:
+        # Give each third-pass history seven worlds before mixing all families.
+        latest = list(THIRD_PASS.values())
+        offset = w.seed - 377
+        if offset < 7 * len(latest):
+            family = latest[offset % len(latest)]
+        else:
+            cycle = FAMILIES + list(ADDITIONS.values()) + latest
+            family = cycle[(offset - 7 * len(latest)) % len(cycle)]
+    if w.rand.choice([True, False]):
+        w.base = w.on_main({"initial": f"initial-{w.seed}"}, "starting-point")
+        w.mark("main-before-work")
+    family(w)
+    if w.rand.choice([True, False]):
+        w.on_main({"future": f"future-{w.seed}"}, "future", track=False)

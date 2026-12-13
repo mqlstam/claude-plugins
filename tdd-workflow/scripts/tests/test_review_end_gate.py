@@ -50,6 +50,12 @@ class ReviewEndGateTest(unittest.TestCase):
     def test_a_delegated_reviewer_ends_in_the_attested_form(self):
         self.assertIsNone(hook(f"{VS} review-end 0123456789abcdef READY --reviewer attested:claude:verify-r1"))
 
+    def test_a_merging_session_ends_in_the_reader_form_only_from_main_session(self):
+        self.assertIsNone(hook(f"{VS} review-end 0123456789abcdef READY --reviewer reader:session-1"))
+        reason = hook(f"{VS} review-end 0123456789abcdef READY --reviewer reader:session-1",
+                      agent_id="a1b2", agent_type="correctness-reviewer")
+        self.assertIn("--reviewer native", reason)
+
     def test_review_end_is_one_plain_command(self):
         reason = hook(f"{VS} review-end 0123456789abcdef READY --reviewer attested:codex:x && echo done")
         self.assertIn("one plain command", reason)
@@ -61,7 +67,8 @@ class ReviewEndGateTest(unittest.TestCase):
         self.assertIsNone(hook("rg 'verify-state.py review-end' scripts | head"))
 
     def test_other_verify_state_calls_pass(self):
-        self.assertIsNone(hook(f"{VS} record"))
+        self.assertIsNone(hook(f"{VS} publish"))
+        self.assertIsNone(hook(f"{VS} withdraw " + "a" * 40 + ' --reason "wrong"'))
         self.assertIsNone(hook(f"{VS} review-start --full"))
 
 
