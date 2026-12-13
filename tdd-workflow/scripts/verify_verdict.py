@@ -2431,6 +2431,11 @@ def _fetch_pointers(server, heads: list[str], pointers: dict[str, str]) -> str |
     return None
 
 
+def _refusal_note(head: str, exc: Exception) -> str:
+    """A `failure` GitHub answered and did not record: the commit's `success` stays its newest."""
+    return f"{head[:12]} refused, nothing written, its success stays the newest: {exc}"
+
+
 def _readback_failed(
     server,
     failed: list[str],
@@ -2438,12 +2443,16 @@ def _readback_failed(
     fail_desc: str,
     need_prior_pointer: bool,
 ) -> _ReadbackResult:
-    """Read back newest verify/verdict on every failed commit, retrying up to WITHDRAW_POST_LIMIT."""
+    """Read back newest verify/verdict on every failed commit, retrying up to WITHDRAW_POST_LIMIT.
+
+    A re-post GitHub refuses is named in `refusals` and the readback goes on to the next
+    commit; `unconfirmed` holds the commits whose failures another poster's success
+    followed every time."""
     unconfirmed: list[str] = []
     refusals: list[str] = []
     commit_prior_pointer: str | None = None
     for head_oid in failed:
-        confirmed = False
+        confirmed = refused = False
         for attempt in range(1, WITHDRAW_POST_LIMIT + 1):
             try:
                 st_list = server.statuses(head_oid)
@@ -2453,6 +2462,7 @@ def _readback_failed(
                         error=f"readback statuses({head_oid[:12]}) failed: {exc}",
                         unconfirmed=tuple(unconfirmed),
                         commit_prior_pointer=commit_prior_pointer,
+                        refusals=tuple(refusals),
                     )
                 raise
             if head_oid == named_commit and need_prior_pointer and commit_prior_pointer is None:
@@ -2470,14 +2480,16 @@ def _readback_failed(
                             error=f"retry post_status(failure) failed for {head_oid[:12]}: {exc}",
                             unconfirmed=tuple(unconfirmed),
                             commit_prior_pointer=commit_prior_pointer,
+                            refusals=tuple(refusals),
                         )
                     if _is_error(exc, "Refused"):
-                        refusals.append(f"{head_oid[:12]}: {exc}")
+                        refusals.append(_refusal_note(head_oid, exc))
+                        refused = True
                         break
                     if _is_error(exc, "NotFound"):
                         break
                     raise
-        if not confirmed:
+        if not confirmed and not refused:
             unconfirmed.append(head_oid)
     return _ReadbackResult(
         error=None,
@@ -2696,6 +2708,10 @@ def withdraw(
                     else:
                         not_judged.append(head_oid)
 
+    # A failure GitHub refuses on an open head ends nothing (INTERFACE §4, `Refused`): that
+    # head is named, keeps its success and stays out of `failed`; the other heads, the
+    # pointers and the readback still run, and the answer is `unconfirmed`.
+    refusals: list[str] = []
     for head_oid in to_fail:
         try:
             server.post_status(head_oid, "failure", fail_desc)
@@ -2704,17 +2720,8 @@ def withdraw(
                 not_judged.append(head_oid)
                 continue
             if _is_error(exc, "Refused"):
-                # A failure put over a green head and refused: its success stays the newest
-                # (INTERFACE §4, `Refused`).
-                return reply(
-                    "unconfirmed",
-                    marked=marked_written,
-                    failed=failed,
-                    kept=kept,
-                    not_judged=not_judged,
-                    pointers=pointers,
-                    msg=f"nothing was written on {head_oid[:12]}, its success stays the newest: {exc}",
-                )
+                refusals.append(_refusal_note(head_oid, exc))
+                continue
             if _is_error(exc, "Unread"):
                 return reply(
                     "unread",
@@ -2723,7 +2730,7 @@ def withdraw(
                     kept=kept,
                     not_judged=not_judged,
                     pointers=pointers,
-                    msg=f"post_status(failure) failed for {head_oid[:12]}: {exc}",
+                    msg="; ".join([f"post_status(failure) failed for {head_oid[:12]}: {exc}", *refusals]),
                 )
             raise
         failed.append(head_oid)
@@ -2737,7 +2744,7 @@ def withdraw(
             kept=kept,
             not_judged=not_judged,
             pointers=pointers,
-            msg=ptr_err,
+            msg="; ".join([ptr_err, *refusals]),
         )
 
     # Step 4 (What it reads back): verify failure is newest verify/verdict on every commit in `failed`.
@@ -2752,9 +2759,14 @@ def withdraw(
             kept=kept,
             not_judged=not_judged,
             pointers=pointers,
-            msg=rb.error,
+            msg="; ".join([rb.error, *refusals, *rb.refusals]),
         )
-    if rb.unconfirmed:
+    if rb.unconfirmed or refusals or rb.refusals:
+        superseded = (
+            [f"readback did not show failure on: {', '.join(h[:12] for h in rb.unconfirmed)}"]
+            if rb.unconfirmed
+            else []
+        )
         return reply(
             "unconfirmed",
             marked=marked_written,
@@ -2762,8 +2774,7 @@ def withdraw(
             kept=kept,
             not_judged=not_judged,
             pointers=pointers,
-            msg=f"readback did not show failure on: {', '.join(h[:12] for h in rb.unconfirmed)}"
-            + "".join(f"; {refusal}" for refusal in rb.refusals),
+            msg="; ".join([*superseded, *refusals, *rb.refusals]),
         )
 
     if not marked_written:
