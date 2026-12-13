@@ -285,18 +285,6 @@ def receipt_of(root: Path, review_id: str | None) -> dict | None:
     return read_json(reviews_dir(root) / f"{review_id}.receipt.json")
 
 
-def _tracking_default_tip(root: Path) -> tuple[str | None, str | None]:
-    """(ref_name, commit_oid) for the clone's tracking default branch, or (None, None)."""
-    sym = git(root, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", check=False).decode().strip()
-    candidates = [sym] if sym else []
-    candidates.append("refs/remotes/origin/main")
-    for ref in candidates:
-        oid = git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False).decode().strip()
-        if verify_verdict._is_full_oid(oid):
-            return ref, oid
-    return None, None
-
-
 def _origin_mismatch_reason(receipt: dict, current_machine: str | None, current_git_dir: str) -> str | None:
     origin = receipt.get("origin")
     if not isinstance(origin, dict):
@@ -481,7 +469,7 @@ def review_start(
                 print("refused: commit is not a merge of two parents; integration review reads a merge of main")
                 return 1
             ours, theirs = parents
-            ref_name, main_tip = _tracking_default_tip(root)
+            ref_name, main_tip = GitPort.tracking_tip(str(root))
             if main_tip is not None:
                 ok_anc, on_main = sandbox.is_ancestor(theirs, main_tip)
                 if not ok_anc:
@@ -533,7 +521,7 @@ def review_start(
                 tree = snapshot_tree(root, contents)
 
             if kind == "full":
-                ref_name, main_tip = _tracking_default_tip(root)
+                ref_name, main_tip = GitPort.tracking_tip(str(root))
                 if main_tip is None:
                     base_tree = None
                 else:
@@ -544,12 +532,6 @@ def review_start(
                             msg += " (shallow clone; `publish` will refuse it)"
                         print(f"refused: {msg}")
                         return 1
-                    if len(bases) > 1:
-                        print(
-                            f"warning: {head[:12]} and {ref_name} have {len(bases)} merge bases; "
-                            "`publish` refuses a commit with multiple merge bases",
-                            file=sys.stderr,
-                        )
                     base_tree = sandbox.tree_of(bases[0])
                     if base_tree is None:
                         print(f"refused: cannot read base tree of {bases[0][:12]}")
@@ -637,6 +619,11 @@ def review_start(
             if "paths" not in request:
                 paths = tree_paths_in_sandbox(sandbox, base_tree, tree)
                 request.update(tree=tree, base=base_tree, paths=paths, digest=digest(contents))
+
+        refusal = verify_verdict.refusal_before_review(str(root), sandbox, machine_id, request, head)
+        if refusal is not None:
+            print(f"refused: {refusal}")
+            return 1
 
     git(root, "update-ref", f"refs/verify-reviews/{review_id}", request["tree"])
     write_json(reviews_dir(root) / f"{review_id}.json", request)
@@ -799,7 +786,7 @@ def adopt_squash(root: Path, repo: str) -> int:
     if not branch:
         print("refused: HEAD is detached; adopt-squash runs on the branch being shipped")
         return 1
-    main_ref, main_tip = _tracking_default_tip(root)
+    main_ref, main_tip = GitPort.tracking_tip(str(root))
     if not main_ref or not main_tip:
         print("refused: refs/remotes/origin/main is missing; `git fetch origin` first")
         return 1

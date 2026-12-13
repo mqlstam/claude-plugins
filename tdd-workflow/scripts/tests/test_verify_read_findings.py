@@ -24,7 +24,7 @@ from test_verify_publish import _FakeHTTPResponse, _run_world, vs, vv  # noqa: E
 import bounded  # noqa: E402  (the scripts directory, put on the path by the line above)
 from server import NotFound as HarnessNotFound, Unread as HarnessUnread  # noqa: E402
 from world import World, commit as hcommit  # noqa: E402
-from server import tree as htree  # noqa: E402
+from server import git as hgit, tree as htree  # noqa: E402
 
 
 def _marks(w: World) -> set[str]:
@@ -488,6 +488,53 @@ class TokenThroughPipeTest(unittest.TestCase):
         self.assertTrue(res.timed_out)
         self.assertEqual(res.returncode, bounded.TIMED_OUT)
         self.assertLess(time.monotonic() - started, 20)
+
+
+class CureTest(unittest.TestCase):
+    def test_refusal_names_the_cure(self):
+        """F7: publish's refusal names the review that would be accepted, from what the rule
+        found: a delta from the nearest covered commit under the head; else a full review,
+        after `git fetch origin` only when the base a full review takes in this clone is not
+        the server's (§4, "A refusal names the cure")."""
+
+        def refused(w, head):
+            w.send(head)
+            answer = vs.publish(str(w.dev), head, w.server, machine="desktop")
+            self.assertEqual(answer["outcome"], "refused", answer)
+            return answer["reason"]
+
+        def a_chain_below_a_covered_merge(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            full = w.review(a)
+            tip = w.on_main({"m": "main-m"})
+            merge = w.clean(a, tip)
+            fix = w.change(merge, "fix", {"f": "v2"})
+            w.review(fix, after=full)  # the plain delta: it continues the review from before the merge
+            reason = refused(w, fix)
+            self.assertTrue(reason.endswith(
+                f"the review that would be accepted: `review-start --delta --from {merge}` "
+                "(the nearest covered commit under it)"), reason)
+
+        def an_uncovered_head(w: World):
+            head = w.change(w.base, "H", {"f": "unread"})
+            reason = refused(w, head)
+            self.assertTrue(reason.endswith("the review that would be accepted: `review-start --full`"), reason)
+
+        def a_behind_clone(w: World):
+            # History A of the first read: main moves L -> M; the feature is built on M in a
+            # clone whose origin/main still names L, and its full review starts from L.
+            m = w.on_main({"m": "main-m"}, track=False)
+            hgit(w.dev, "fetch", "-q", "--refmap=", "origin", "main:refs/heads/upstream")
+            head = w.change(m, "H", {"f": "feature"})
+            w.review(head)
+            reason = refused(w, head)
+            self.assertTrue(reason.endswith(
+                "the review that would be accepted: `git fetch origin`, then `review-start --full` "
+                f"(this clone's origin/HEAD gives base {w.base[:12]}, the server's is {m[:12]})"), reason)
+
+        for flow in (a_chain_below_a_covered_merge, an_uncovered_head, a_behind_clone):
+            with self.subTest(flow.__name__):
+                _run_world(flow)
 
 
 class DepthLimitTest(unittest.TestCase):

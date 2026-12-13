@@ -279,6 +279,44 @@ class Binding(unittest.TestCase):
         self.assertTrue(cov["covered"])
         self.assertEqual(cov["how"], "clean merge of main")
 
+    def test_review_start_refuses_what_publish_would_refuse(self):
+        """F7 (the full read's exp2): after a clean merge of main, a plain `--delta` continues
+        the receipt from before the merge; a commit of it is never covered, so review-start
+        refuses before a reviewer reads, writes nothing, and names the delta from the merge.
+        That delta is accepted and its commit covered (§4, review-start asks the rule)."""
+        reviews = Path(git(self.root, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "verify-reviews"
+        reviewed(self.run_)
+        self.commit("feature")
+        main_tip = self.main_moves("s = 'main'\n")
+        git(self.root, "merge", "-q", "--no-edit", "origin/main")
+        merge_head = git(self.root, "rev-parse", "HEAD")
+        self.assertTrue(vs.covers(str(self.root), merge_head, main_tip)["covered"])
+        (self.root / "app.py").write_text("a = 3\n")
+
+        def state():
+            return sorted(reviews.iterdir()), git(self.root, "for-each-ref", "refs/verify-reviews/")
+
+        before = state()
+        out = self.refused("review-start", "--delta", says=(f"`review-start --delta --from {merge_head}`",))
+        self.assertNotIn("git fetch origin", out)
+        self.assertEqual(state(), before)
+
+        delta_id = reviewed(self.run_, "--delta", "--from", merge_head)
+        fix_head = self.commit("fix after the merge")
+        cov = vs.covers(str(self.root), fix_head, main_tip)
+        self.assertTrue(cov["covered"], cov["reason"])
+        self.assertIn(delta_id, cov["receipts"])
+
+        # The base-null doubt: with no tracked main a full review has no base `publish`
+        # accepts, so it is refused, naming how to track one.
+        git(self.root, "update-ref", "-d", "refs/remotes/origin/HEAD")
+        git(self.root, "update-ref", "-d", "refs/remotes/origin/main")
+        (self.root / "app.py").write_text("a = 4\n")
+        before = state()
+        self.refused("review-start", "--full",
+                     says=("tracks no main", "`git remote set-head origin --auto`", "`review-start --full`"))
+        self.assertEqual(state(), before)
+
     def test_an_integration_review_needs_a_clean_checkout(self):
         self.conflict_merge()
         (self.root / "shared.py").write_text("s = 'unstaged correction'\n")

@@ -127,8 +127,8 @@ class RealMachineIdTest(unittest.TestCase):
 
 class AstPortBoundaryTest(unittest.TestCase):
     """AST check (§4, §11): only designated ports touch bounded/urllib/time; no raw subprocess or
-    sleep; sandbox git verbs are strictly from the plumbing allowlist; the clone itself is asked
-    exactly the five locating things named in landing-v2.md §4 (held closed)."""
+    sleep; sandbox git verbs are strictly from the allowlist; the clone itself is asked exactly
+    the six locating things the module's docstring names (held closed)."""
 
     PORT_OWNERS = {"read_machine_id", "GitPort", "_Sandbox", "ApiHttp", "TokenPort", "GitHubServer"}
     FORBIDDEN_ROOTS = {"subprocess", "urllib", "time", "bounded"}
@@ -138,6 +138,7 @@ class AstPortBoundaryTest(unittest.TestCase):
         "resolve_commit": ["git", "-c", "safe.directory=*", "rev-parse", "--verify"],
         "origin_url": ["git", "-c", "safe.directory=*", "config", "--get", "remote.origin.url"],
         "push_url": ["git", "-c", "safe.directory=*", "remote", "get-url", "--push", "origin"],
+        "tracking_tip": ["git", "-c", "safe.directory=*", "rev-parse", "--verify", "--quiet"],
     }
 
     def test_ports_and_git_verb_boundaries(self):
@@ -162,7 +163,7 @@ class AstPortBoundaryTest(unittest.TestCase):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 owner = node.name
 
-                # Hold GitPort's method set and exact clone commands closed (§4 five things).
+                # Hold GitPort's method set and exact clone commands closed (the six things).
                 if owner == "GitPort" and isinstance(node, ast.ClassDef):
                     for item in node.body:
                         if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):

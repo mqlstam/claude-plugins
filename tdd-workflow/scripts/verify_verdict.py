@@ -9,13 +9,16 @@ Ports boundary (§11):
   api.github.com, so the token never leaves it.
 - Every sandbox git call runs in an isolated empty bare repository with objects borrowed
   from the clone via `GIT_ALTERNATE_OBJECT_DIRECTORIES`, clean environment, and verbs
-  restricted to `SANDBOX_GIT_VERBS`.
-- The clone itself is asked five things that locate and decide nothing (§4, §11):
+  restricted to `SANDBOX_GIT_VERBS`. Its one write is `review-start`'s question: the commit
+  that does not exist yet, written into the sandbox's own object directory, never the clone's.
+- The clone itself is asked six things that locate and decide nothing (§4, §11):
   1. common git directory (`rev-parse --git-common-dir`),
   2. commit a name stands for (`rev-parse --verify HEAD^{commit}` or `<rev>^{commit}`),
   3. `remote.origin.url` (`config --get remote.origin.url`),
   4. object format (read from `<common_dir>/config`),
-  5. push URL for a 404 refusal (`remote get-url --push origin`).
+  5. push URL for a 404 refusal (`remote get-url --push origin`),
+  6. the commit it tracks as main (`origin/HEAD`, else `origin/main`): the base `review-start
+     --full` takes, and for a refusal's cure whether `git fetch origin` is part of it.
 """
 from __future__ import annotations
 
@@ -104,7 +107,22 @@ SANDBOX_GIT_VERBS = frozenset({
     "ls-tree",
     "diff-tree",
     "cat-file",
+    # review-start's question (§4): the commit of the tree under review on HEAD, which does
+    # not exist yet, written into this repository's own objects and gone with it.
+    "commit-tree",
 })
+
+# The commit review-start asks about is never seen by anyone: a fixed name, so git reads no
+# identity, and a fixed date after every real commit's (2100-01-01), so git's date-ordered
+# walks take it first, as they take any tip, and no clock is read.
+QUESTION_COMMIT_ENV = {
+    "GIT_AUTHOR_NAME": "review-start",
+    "GIT_AUTHOR_EMAIL": "review-start@invalid",
+    "GIT_AUTHOR_DATE": "@4102444800 +0000",
+    "GIT_COMMITTER_NAME": "review-start",
+    "GIT_COMMITTER_EMAIL": "review-start@invalid",
+    "GIT_COMMITTER_DATE": "@4102444800 +0000",
+}
 
 _OID_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 # One reviewer pattern in one place (1.22.5 shape extended by `reader`, landing-v2.md §4):
@@ -218,7 +236,7 @@ def _clean_git_env() -> dict[str, str]:
 
 
 class GitPort:
-    """The clone's three locating calls (§4, §11), plus push URL on 404 refusal."""
+    """The clone's locating calls (§4, §11): the six things of the module docstring."""
 
     @staticmethod
     def common_git_dir(clone: str) -> Path | None:
@@ -292,6 +310,21 @@ class GitPort:
         url = res.stdout.strip()
         return url or None
 
+    @staticmethod
+    def tracking_tip(clone: str) -> tuple[str | None, str | None]:
+        """(ref, commit) the clone tracks as main: `origin/HEAD`, else `origin/main`; or (None, None)."""
+        for ref in ("refs/remotes/origin/HEAD", "refs/remotes/origin/main"):
+            res = bounded.run(
+                ["git", "-c", "safe.directory=*", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                GIT_TIMEOUT_S,
+                cwd=clone,
+                env=_clean_git_env(),
+            )
+            oid = res.stdout.strip() if res.returncode == 0 else ""
+            if _is_full_oid(oid):
+                return ref, oid
+        return None, None
+
 
 class _Sandbox:
     """Empty bare repository in a temp dir reading objects only from the clone's object store."""
@@ -363,7 +396,7 @@ class _Sandbox:
             self._tmp.cleanup()
             self._tmp = None
 
-    def git(self, *args: str):
+    def git(self, *args: str, extra_env: dict[str, str] | None = None):
         assert self._bare_dir is not None
         if not args or args[0] not in SANDBOX_GIT_VERBS:
             raise ValueError(f"disallowed sandbox git verb: {args[:1]!r}")
@@ -380,8 +413,17 @@ class _Sandbox:
             ],
             GIT_TIMEOUT_S,
             cwd=self._bare_dir,
-            env=self._env,
+            env={**self._env, **(extra_env or {})},
         )
+
+    def make_commit(self, tree: str, parents: list[str]) -> str | None:
+        """The commit of `tree` on `parents`, in this repository's own objects (review-start's question)."""
+        if not _is_full_oid(tree) or not all(self.is_commit(p) for p in parents):
+            return None
+        args = [arg for parent in parents for arg in ("-p", parent)]
+        res = self.git("commit-tree", tree, *args, "-m", "review-start question", extra_env=QUESTION_COMMIT_ENV)
+        oid = res.stdout.strip() if res.returncode == 0 else ""
+        return oid if _is_full_oid(oid) else None
 
     def has_shallow_file(self) -> bool:
         """Checked only after a bare-repo git call fails, to name it in the refusal (§5 step 2)."""
@@ -1051,6 +1093,46 @@ def _write_json_atomic(path: Path, data: dict) -> None:
     os.replace(partial, path)
 
 
+def _receipt_of(rid: str, request: dict, receipt: dict) -> _Receipt | None:
+    """A receipt as the rule reads it from its request and its receipt, or None (§4)."""
+    kind = request.get("kind")
+    verdict = receipt.get("verdict")
+    tree = request.get("tree")
+    if kind not in ("full", "delta", "integration"):
+        return None
+    if verdict not in ("READY", "NEEDS_FIX"):
+        return None
+    if not isinstance(tree, str) or not tree or receipt.get("tree") != tree:
+        return None
+    base = request.get("base")
+    if base is not None and not isinstance(base, str):
+        return None
+    predecessor = request.get("predecessor")
+    if predecessor is not None and not isinstance(predecessor, str):
+        predecessor = None
+    merge = request.get("merge")
+    if merge is not None and not isinstance(merge, str):
+        merge = None
+    raw_parents = request.get("parents")
+    parents: tuple[str, ...] = ()
+    if isinstance(raw_parents, list) and all(isinstance(p, str) for p in raw_parents):
+        parents = tuple(raw_parents)
+    reviewer = receipt.get("reviewer")
+    ended = receipt.get("ended")
+    return _Receipt(
+        id=rid,
+        kind=kind,
+        base=base,
+        tree=tree,
+        predecessor=predecessor,
+        merge=merge,
+        parents=parents,
+        verdict=verdict,
+        reviewer=reviewer if isinstance(reviewer, str) else "",
+        ended=ended if isinstance(ended, str) else "",
+    )
+
+
 def _load_receipts(
     common_dir: Path,
     *,
@@ -1098,42 +1180,9 @@ def _load_receipts(
             if skipped_origins is not None:
                 skipped_origins.append(f"{rid} @ {orig_machine}:{orig_git_dir}")
             continue
-        kind = request.get("kind")
-        verdict = receipt.get("verdict")
-        tree = request.get("tree")
-        if kind not in ("full", "delta", "integration"):
-            continue
-        if verdict not in ("READY", "NEEDS_FIX"):
-            continue
-        if not isinstance(tree, str) or not tree or receipt.get("tree") != tree:
-            continue
-        base = request.get("base")
-        if base is not None and not isinstance(base, str):
-            continue
-        predecessor = request.get("predecessor")
-        if predecessor is not None and not isinstance(predecessor, str):
-            predecessor = None
-        merge = request.get("merge")
-        if merge is not None and not isinstance(merge, str):
-            merge = None
-        raw_parents = request.get("parents")
-        parents: tuple[str, ...] = ()
-        if isinstance(raw_parents, list) and all(isinstance(p, str) for p in raw_parents):
-            parents = tuple(raw_parents)
-        reviewer = receipt.get("reviewer")
-        ended = receipt.get("ended")
-        loaded[rid] = _Receipt(
-            id=rid,
-            kind=kind,
-            base=base,
-            tree=tree,
-            predecessor=predecessor,
-            merge=merge,
-            parents=parents,
-            verdict=verdict,
-            reviewer=reviewer if isinstance(reviewer, str) else "",
-            ended=ended if isinstance(ended, str) else "",
-        )
+        parsed = _receipt_of(rid, request, receipt)
+        if parsed is not None:
+            loaded[rid] = parsed
     return loaded
 
 
@@ -1431,8 +1480,7 @@ def _covers_at(
             if r.verdict == "READY" and r.kind in ("full", "delta") and r.tree == commit_tree and r.base != base_tree:
                 res = _not_covered(
                     f"rule 1: receipt {rid} covers tree {commit_tree[:12]} from base "
-                    f"{(r.base or '-')[:12]}, not server base {base[:12]} (tree {base_tree[:12]}); "
-                    "`git fetch origin`, then `review-start --full`",
+                    f"{(r.base or '-')[:12]}, not base {base[:12]} (tree {base_tree[:12]})",
                     hit_depth_limit=any_depth_limit,
                 )
                 if not any_depth_limit:
@@ -1454,6 +1502,91 @@ def _evaluate_covers(
     sandbox: _Sandbox, receipts: dict[str, _Receipt], commit: str, base: str
 ) -> _Coverage:
     return _covers_at(sandbox, receipts, commit, base, MERGE_DEPTH, {}, set(), {})
+
+
+def _cure(
+    sandbox: _Sandbox,
+    receipts: dict[str, _Receipt],
+    head: str,
+    base: str,
+    *,
+    full_base: str | None,
+    tracking_ref: str | None,
+) -> str:
+    """The review that would be accepted for `head` at `base`, from what the rule finds (§4).
+
+    The nearest commit under `head` that rule 1b could start from (its base's tree is
+    `base`'s, and it is covered) names a delta from it; none names a full review, with
+    `git fetch origin` first when the base a full review takes here (`full_base`) is not
+    `base`.
+    """
+    base_tree = sandbox.tree_of(base)
+    memo: dict[tuple[str, str], _Coverage] = {}
+    in_progress: set[tuple[str, str]] = set()
+    chain_cache: dict[tuple[str, str], list[str] | None] = {}
+    ok, ancestors = sandbox.ancestors_between(base, head)
+    for anc_commit, _anc_tree in reversed(ancestors if ok else []):
+        if anc_commit == head:
+            continue
+        anc_mb = sandbox.unique_merge_base(anc_commit, base)
+        if anc_mb is None or sandbox.tree_of(anc_mb) != base_tree:
+            continue
+        cov = _covers_at(sandbox, receipts, anc_commit, anc_mb, MERGE_DEPTH, memo, in_progress, chain_cache)
+        if cov.covered:
+            return f"`review-start --delta --from {anc_commit}` (the nearest covered commit under it)"
+    if full_base == base:
+        return "`review-start --full`"
+    tracked = (
+        f"this clone's {tracking_ref.removeprefix('refs/remotes/')} gives base {full_base[:12]}"
+        if tracking_ref and full_base
+        else "this clone tracks no main (`origin/HEAD` or `origin/main`) it shares one merge base with"
+    )
+    return f"`git fetch origin`, then `review-start --full` ({tracked}, the server's is {base[:12]})"
+
+
+def refusal_before_review(
+    clone: str, sandbox: _Sandbox, machine: str | None, request: dict, head: str
+) -> str | None:
+    """review-start's question (§4): would a commit of the request's tree on `head` be covered
+    if this review ended READY? None when it would; else the refusal, naming the cure.
+
+    The receipts are this clone's plus this one; the base is taken as `--full` takes it.
+    """
+    if machine is None:
+        return "missing machine identifier (/etc/machine-id or IOPlatformUUID); `publish` reads no receipts"
+    tracking_ref, tip = GitPort.tracking_tip(clone)
+    if tip is None:
+        return (
+            "this clone tracks no main (`origin/HEAD` or `origin/main`), so a review has no base "
+            "`publish` accepts: `git fetch origin`, `git remote set-head origin --auto`, then "
+            "`review-start --full`"
+        )
+    tree = request.get("tree")
+    commit = head if sandbox.tree_of(head) == tree else sandbox.make_commit(str(tree), [head])
+    if commit is None:
+        return f"cannot write the commit of tree {str(tree)[:12]} on {head[:12]} in the rule's repository"
+    ok, bases = sandbox.merge_bases(commit, tip)
+    if not ok or not bases:
+        msg = f"cannot compute the merge base of {head[:12]} and {tracking_ref}"
+        return f"shallow clone ({msg})" if sandbox.has_shallow_file() else msg
+    if len(bases) > 1:
+        return (
+            f"{head[:12]} and {tracking_ref} have {len(bases)} merge bases, and `publish` refuses a "
+            "commit with more than one; merge the tracked main in first"
+        )
+    receipts = _load_receipts(sandbox.common_dir, machine=machine)
+    # Named so, not by its id: no receipt of it exists, and the refusal's reason may name it.
+    this_review = _receipt_of("(this review)", request, {"tree": tree, "verdict": "READY"})
+    if this_review is None:
+        return "this review's request is not one the rule reads"
+    cov = _evaluate_covers(sandbox, {**receipts, this_review.id: this_review}, commit, bases[0])
+    if cov.covered:
+        return None
+    cure = _cure(sandbox, receipts, commit, bases[0], full_base=bases[0], tracking_ref=tracking_ref)
+    return (
+        f"a commit of this tree on {head[:12]} would not be covered if this review ended READY "
+        f"({cov.reason}); the review that would be accepted: {cure}"
+    )
 
 
 def _nearest_receipt_diff(
@@ -1930,6 +2063,12 @@ def _publish_core(
             msg = cov.reason
             if skipped_origins:
                 msg = f"{msg} (ignored receipts from other places: {', '.join(skipped_origins)})"
+            tracking_ref, tip = GitPort.tracking_tip(clone)
+            full_base = sandbox.unique_merge_base(head, tip) if tip else None
+            cure = _cure(
+                sandbox, receipts, head, base_res.base, full_base=full_base, tracking_ref=tracking_ref
+            )
+            msg = f"{msg}; the review that would be accepted: {cure}"
             nearest_id, nearest_paths = _nearest_receipt_diff(sandbox, receipts, sandbox.tree_of(head))
             return _PublishResult(
                 outcome="refused",
