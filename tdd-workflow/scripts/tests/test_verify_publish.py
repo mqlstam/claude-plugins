@@ -130,7 +130,7 @@ class AstPortBoundaryTest(unittest.TestCase):
     sleep; sandbox git verbs are strictly from the plumbing allowlist; the clone itself is asked
     exactly the five locating things named in landing-v2.md §4 (held closed)."""
 
-    PORT_OWNERS = {"read_machine_id", "GitPort", "_Sandbox", "TokenPort", "GitHubServer"}
+    PORT_OWNERS = {"read_machine_id", "GitPort", "_Sandbox", "ApiHttp", "TokenPort", "GitHubServer"}
     FORBIDDEN_ROOTS = {"subprocess", "urllib", "time", "bounded"}
     EXPECTED_GITPORT_METHODS = {
         "common_git_dir": ["git", "-c", "safe.directory=*", "rev-parse", "--git-common-dir"],

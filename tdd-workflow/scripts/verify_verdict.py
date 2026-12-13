@@ -3,9 +3,10 @@
 Implements landing-v2.md §§4, 5, 8, and 11.
 
 Ports boundary (§11):
-- Only the port classes/helpers (`GitPort`, `_Sandbox`, `TokenPort`, `GitHubServer`,
+- Only the port classes/helpers (`GitPort`, `_Sandbox`, `ApiHttp`, `TokenPort`, `GitHubServer`,
   `read_machine_id`) invoke external processes (`bounded.run`), network (`urllib`),
-  or clock (`time.time` for JWT iat/exp).
+  or clock (`time.time` for JWT iat/exp). `ApiHttp` follows a redirect only for a GET to
+  api.github.com, so the token never leaves it.
 - Every sandbox git call runs in an isolated empty bare repository with objects borrowed
   from the clone via `GIT_ALTERNATE_OBJECT_DIRECTORIES`, clean environment, and verbs
   restricted to `SANDBOX_GIT_VERBS`.
@@ -77,6 +78,9 @@ GH_TOKEN_TIMEOUT_S = 30
 # macOS `ioreg` bound: reading IOPlatformUUID takes milliseconds; 10 s bounds a stuck call.
 IOREG_TIMEOUT_S = 10
 
+# GitHub's error message kept in a refusal: its messages are one sentence; 200 keeps the line readable.
+REFUSAL_MESSAGE_LIMIT = 200
+
 # GitHub REST API origin (constant host: GH_HOST cannot redirect API calls, landing-v2.md §7).
 API_BASE = "https://api.github.com"
 API_VERSION = "2022-11-28"
@@ -130,6 +134,11 @@ class NotFound(Exception):
 
 class Unread(Exception):
     """A GitHub request failed, timed out, returned invalid data, or exceeded MAX_PAGES."""
+
+
+class Refused(Exception):
+    """GitHub answered a status POST and recorded nothing (INTERFACE.md §4): a token without
+    the permission, the 1,000-status limit, a redirect that is not followed for a POST."""
 
 
 class ConfigError(Exception):
@@ -548,6 +557,27 @@ class _Sandbox:
         return res.stdout
 
 
+# --- HTTPS port to api.github.com -------------------------------------------------
+
+
+class ApiHttp:
+    """Every request to GitHub goes through this opener (§5 step 5): a redirect is followed
+    only for a GET and only to a URL under API_BASE, so the token never travels to another
+    host and a POST is never replayed elsewhere. A redirect it does not follow comes back as
+    the HTTP error it was (3xx): for a status POST that is a refusal, for a read an unread
+    request."""
+
+    class _Redirects(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if req.get_method() == "GET" and newurl.startswith(f"{API_BASE}/"):
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+            raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    @classmethod
+    def urlopen(cls, request: urllib.request.Request, timeout: float):
+        return urllib.request.build_opener(cls._Redirects).open(request, timeout=timeout)
+
+
 # --- token & verdict-app.json port ------------------------------------------------
 
 
@@ -639,7 +669,7 @@ class TokenPort:
         config: VerdictAppConfig,
         repo: str,
         *,
-        urlopen=urllib.request.urlopen,
+        urlopen=ApiHttp.urlopen,
         now_fn=time.time,
     ) -> tuple[str, str]:
         """Mint an in-memory installation token and bot login (never printed or written to disk)."""
@@ -714,7 +744,7 @@ class TokenPort:
         repo: str,
         *,
         verdict_app_path: str | None = None,
-        urlopen=urllib.request.urlopen,
+        urlopen=ApiHttp.urlopen,
         now_fn=time.time,
     ) -> tuple[str, str | None]:
         """Return (bearer_token, precomputed_identity_or_None)."""
@@ -736,7 +766,7 @@ class GitHubServer:
         token: str,
         *,
         identity_override: str | None = None,
-        urlopen=urllib.request.urlopen,
+        urlopen=ApiHttp.urlopen,
     ) -> None:
         if not _REPO_SLUG_RE.fullmatch(repo):
             raise ValueError(f"invalid repository slug: {repo!r}")
@@ -762,7 +792,7 @@ class GitHubServer:
         url: str,
         *,
         body: dict | None = None,
-        not_found_on_422_missing_commit: bool = False,
+        status_post: bool = False,
     ) -> tuple[object, str | None]:
         if not url.startswith(f"{API_BASE}/"):
             raise Unread(f"refused non-GitHub API URL: {url}")
@@ -790,12 +820,10 @@ class GitHubServer:
                     pass
             if exc.code == 404:
                 raise NotFound(url) from None
-            if (
-                not_found_on_422_missing_commit
-                and exc.code == 422
-                and "No commit found for SHA" in err_body
-            ):
+            if status_post and exc.code == 422 and "No commit found for SHA" in err_body:
                 raise NotFound(url) from None
+            if status_post and exc.code < 500:
+                raise Refused(self._refusal(exc.code, err_body, url)) from None
             raise Unread(f"GitHub HTTP {exc.code} on {method} {url}") from None
         except (urllib.error.URLError, OSError, TimeoutError) as exc:
             raise Unread(f"GitHub request failed ({exc.__class__.__name__})") from None
@@ -809,6 +837,20 @@ class GitHubServer:
             if m:
                 next_url = m.group(1)
         return data, next_url
+
+    @staticmethod
+    def _refusal(code: int, err_body: str, url: str) -> str:
+        """GitHub's code and message for a POST it refused, with the cure where there is one."""
+        try:
+            message = json.loads(err_body).get("message")
+        except (ValueError, AttributeError):
+            message = None
+        text = f"GitHub refused POST {url[len(API_BASE):]}: HTTP {code}"
+        if isinstance(message, str) and message:
+            text += f" {message[:REFUSAL_MESSAGE_LIMIT]}"
+        if 300 <= code < 400:
+            text += "; the repository has moved: correct `remote.origin.url`"
+        return text
 
     def _get_paginated(self, path: str) -> list[dict]:
         sep = "&" if "?" in path else "?"
@@ -904,7 +946,7 @@ class GitHubServer:
                 "context": CONTEXT,
                 "description": description[:DESCRIPTION_LIMIT],
             },
-            not_found_on_422_missing_commit=True,
+            status_post=True,
         )
 
     def open_heads(self) -> list[dict]:
@@ -1673,18 +1715,32 @@ def _restore_overwritten_withdrawal(
     receipts: tuple[str, ...],
     branch: str,
     open_head_prs: tuple[dict, ...],
+    posted_before: bool,
 ) -> _PublishResult:
     """Put a withdrawal back over a `success` (landing-v2.md §5 steps 3, 4 and 6).
 
     A `failure` that a newer `success` overwrote (step 4, step 6), or a review this commit's
     coverage needs that was marked in this clone (step 3, step 6): posts `failure` with the
-    withdrawal's own description and reads back once more.
+    withdrawal's own description and reads back once more. `posted_before`: this call's
+    own `success` was recorded already (step 6), so `posted` holds whatever happens here.
     """
     restore_desc = description[:DESCRIPTION_LIMIT]
     try:
         server.post_status(head, "failure", restore_desc)
     except Exception as exc:
-        if _is_error(exc, "NotFound") or _is_error(exc, "Unread"):
+        if _is_error(exc, "Refused") or _is_error(exc, "NotFound"):
+            # Nothing was written: the `success` is still the newest.
+            return _PublishResult(
+                outcome="unconfirmed",
+                posted=posted_before,
+                how=how,
+                receipts=receipts,
+                head=head,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                reason=f"a withdrawal stands, but its failure was not recorded: {exc}",
+            )
+        if _is_error(exc, "Unread"):
             return _PublishResult(
                 outcome="unconfirmed",
                 posted=True,
@@ -1769,6 +1825,7 @@ def _withdrawn_here(
             receipts=receipts,
             branch=branch,
             open_head_prs=(),
+            posted_before=False,
         )
     return _PublishResult(
         outcome="withdrawn",
@@ -1961,6 +2018,7 @@ def _publish_core(
             receipts=cov_receipts,
             branch=branch,
             open_head_prs=open_head_prs,
+            posted_before=False,
         )
 
     try:
@@ -1991,6 +2049,7 @@ def _publish_core(
                 receipts=cov_receipts,
                 branch=branch,
                 open_head_prs=open_head_prs,
+                posted_before=False,
             )
         return _PublishResult(
             outcome="published",
@@ -2024,6 +2083,18 @@ def _publish_core(
                 open_head_prs=open_head_prs,
                 reason=f"commit {head} not found on server",
                 not_on_server=True,
+            )
+        if _is_error(exc, "Refused"):
+            # GitHub answered and recorded nothing: not a POST that may be posted.
+            return _PublishResult(
+                outcome="unread",
+                posted=False,
+                how=cov.how,
+                receipts=cov_receipts,
+                head=head,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                reason=f"nothing was written: {exc}",
             )
         if _is_error(exc, "Unread"):
             return _PublishResult(
@@ -2076,6 +2147,7 @@ def _publish_core(
             receipts=cov_receipts,
             branch=branch,
             open_head_prs=open_head_prs,
+            posted_before=True,
         )
 
     if (
@@ -2097,6 +2169,7 @@ def _publish_core(
                 receipts=cov_receipts,
                 branch=branch,
                 open_head_prs=open_head_prs,
+                posted_before=True,
             )
         return _PublishResult(
             outcome="published",
@@ -2147,6 +2220,7 @@ class _ReadbackResult:
     error: str | None = None
     unconfirmed: tuple[str, ...] = ()
     commit_prior_pointer: str | None = None
+    refusals: tuple[str, ...] = ()  # GitHub refused a failure put back over a success
 
 
 def _collect_receipts_to_mark(
@@ -2215,6 +2289,7 @@ def _readback_failed(
 ) -> _ReadbackResult:
     """Read back newest verify/verdict on every failed commit, retrying up to WITHDRAW_POST_LIMIT."""
     unconfirmed: list[str] = []
+    refusals: list[str] = []
     commit_prior_pointer: str | None = None
     for head_oid in failed:
         confirmed = False
@@ -2245,6 +2320,9 @@ def _readback_failed(
                             unconfirmed=tuple(unconfirmed),
                             commit_prior_pointer=commit_prior_pointer,
                         )
+                    if _is_error(exc, "Refused"):
+                        refusals.append(f"{head_oid[:12]}: {exc}")
+                        break
                     if _is_error(exc, "NotFound"):
                         break
                     raise
@@ -2254,6 +2332,7 @@ def _readback_failed(
         error=None,
         unconfirmed=tuple(unconfirmed),
         commit_prior_pointer=commit_prior_pointer,
+        refusals=tuple(refusals),
     )
 
 
@@ -2309,6 +2388,8 @@ def withdraw(
     except Exception as exc:
         if _is_error(exc, "NotFound"):
             return reply("refused", msg=f"commit {commit} not found on server")
+        if _is_error(exc, "Refused"):
+            return reply("unread", msg=f"nothing was written: {exc}")
         if _is_error(exc, "Unread"):
             return reply("unread", msg=f"post_status(failure) failed for {commit[:12]}: {exc}")
         raise
@@ -2443,7 +2524,7 @@ def withdraw(
             if _is_error(exc, "NotFound"):
                 not_judged.append(head_oid)
                 continue
-            if _is_error(exc, "Unread"):
+            if _is_error(exc, "Unread") or _is_error(exc, "Refused"):
                 return reply(
                     "unread",
                     marked=marked_written,
@@ -2490,7 +2571,8 @@ def withdraw(
             kept=kept,
             not_judged=not_judged,
             pointers=pointers,
-            msg=f"readback did not show failure on: {', '.join(h[:12] for h in rb.unconfirmed)}",
+            msg=f"readback did not show failure on: {', '.join(h[:12] for h in rb.unconfirmed)}"
+            + "".join(f"; {refusal}" for refusal in rb.refusals),
         )
 
     if not marked_written:
@@ -2540,7 +2622,7 @@ def _build_real_server(
     clone: str,
     *,
     verdict_app_path: str | None = None,
-    urlopen=urllib.request.urlopen,
+    urlopen=ApiHttp.urlopen,
 ) -> tuple[str | None, GitHubServer | None, str | None]:
     url = GitPort.origin_url(clone)
     repo = parse_github_repo(url)
@@ -2563,7 +2645,7 @@ def publish_cli(
     repo: str | None = None,
     machine: str | None = None,
     verdict_app_path: str | None = None,
-    urlopen=urllib.request.urlopen,
+    urlopen=ApiHttp.urlopen,
 ) -> tuple[int, list[str]]:
     """CLI publish: steps 1-7 with landing-v2.md §5 exit codes (0, 2, 3, 4, 5)."""
     if server is None:
@@ -2634,9 +2716,10 @@ def publish_cli(
         return 4, [f"verdict=withdrawn repo={repo} commit={res.head or commit or 'HEAD'} reason={res.reason}"]
 
     if res.outcome == "unconfirmed":
+        may_be = "the status may be posted; " if res.posted else ""
         return 5, [
             f"verdict=unconfirmed repo={repo} commit={res.head or commit or 'HEAD'} "
-            f"reason={res.reason}; the status may be posted; run `publish` again"
+            f"reason={res.reason}; {may_be}run `publish` again"
         ]
 
     return 2, [f"verdict=unread repo={repo} commit={res.head or commit or 'HEAD'} reason={res.reason}"]
@@ -2651,7 +2734,7 @@ def withdraw_cli(
     repo: str | None = None,
     machine: str | None = None,
     verdict_app_path: str | None = None,
-    urlopen=urllib.request.urlopen,
+    urlopen=ApiHttp.urlopen,
 ) -> tuple[int, list[str]]:
     """CLI withdraw: landing-v2.md §8 with exit codes (0, 2, 3, 5)."""
     if not reason or not reason.strip():

@@ -3,14 +3,21 @@ named test on the real rule: real git in a scratch world under /tmp and the prop
 suite's server model, never GitHub."""
 from __future__ import annotations
 
+import http.server
+import io
+import json
 import sys
+import threading
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from test_verify_publish import _run_world, vs, vv  # noqa: E402
+from test_verify_publish import _FakeHTTPResponse, _run_world, vs, vv  # noqa: E402
+from server import NotFound as HarnessNotFound, Unread as HarnessUnread  # noqa: E402
 from world import World, commit as hcommit  # noqa: E402
 from server import tree as htree  # noqa: E402
 
@@ -220,6 +227,227 @@ class PublishSeesWithdrawalTest(unittest.TestCase):
 
         w = _run_world(marked_after_it_went_green)
         self.assertEqual([why for exc, why in w.problems if not exc], [])
+
+
+class _ForgeOverHttp:
+    """GitHub's REST and GraphQL answers for the suite's server model, so that the real
+    `GitHubServer` port and its HTTP mapping run against the rule. `refuse(state)` returns
+    an HTTP status code for a status POST of that state that GitHub answers and does not
+    record, or None."""
+
+    def __init__(self, server, repo="o/r"):
+        self.server, self.repo, self.refuse = server, repo, lambda state: None
+        self.prefix = f"{vv.API_BASE}/repos/{repo}"
+
+    @staticmethod
+    def _error(url, code, body):
+        return urllib.error.HTTPError(url, code, "answer", {}, io.BytesIO(json.dumps(body).encode()))
+
+    def __call__(self, req, timeout=30):
+        url = req.full_url.split("?", 1)[0]
+        method = req.get_method()
+        s = self.server
+        try:
+            if method == "POST" and url == f"{vv.API_BASE}/graphql":
+                nodes = [{"number": h["number"], "headRefOid": h["head"],
+                          "commits": {"nodes": [{"commit": {
+                              "oid": h.get("commit", h["head"]),
+                              "status": {"context": {"state": h["verdict"].upper()}} if h["verdict"] else None,
+                          }}]}} for h in s.open_heads()]
+                return _FakeHTTPResponse({"data": {"repository": {"pullRequests": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}})
+            if method == "POST" and url.startswith(f"{self.prefix}/statuses/"):
+                body = json.loads(req.data)
+                code = self.refuse(body["state"])
+                if code is not None:
+                    raise self._error(req.full_url, code, {"message": f"refused by the forge ({code})"})
+                s.post_status(url.rsplit("/", 1)[1], body["state"], body["description"])
+                return _FakeHTTPResponse({"state": body["state"]})
+            if method == "GET" and url == f"{vv.API_BASE}/user":
+                return _FakeHTTPResponse({"login": s.identity()})
+            if method == "GET" and url == self.prefix:
+                return _FakeHTTPResponse({"default_branch": s.default_branch()})
+            if method == "GET" and url.startswith(f"{self.prefix}/compare/"):
+                branch, head = url.rsplit("/", 1)[1].split("...")
+                answer = s.compare(branch, head)
+                return _FakeHTTPResponse({"merge_base_commit": {"sha": answer["merge_base"]},
+                                          "ahead_by": answer["ahead_by"]})
+            if method == "GET" and url.startswith(f"{self.prefix}/commits/"):
+                commit, what = url[len(self.prefix) + len("/commits/"):].split("/", 1)
+                if what == "branches-where-head":
+                    return _FakeHTTPResponse([{"name": n} for n in s.branch_heads(commit)])
+                if what == "pulls":
+                    return _FakeHTTPResponse([
+                        {"number": p["number"], "state": p["state"],
+                         "head": {"sha": p["head"], "repo": {"full_name": self.repo if p["head_in_repo"] else "fork/r"}},
+                         "base": {"ref": p["base"]}} for p in s.pulls(commit)])
+                if what == "statuses":
+                    return _FakeHTTPResponse([
+                        {"context": e["context"], "state": e["state"], "description": e["description"],
+                         "creator": {"login": e["creator"]}} for e in s.statuses(commit)])
+        except HarnessNotFound:
+            raise self._error(req.full_url, 404, {"message": "Not Found"}) from None
+        except HarnessUnread:
+            raise urllib.error.URLError("the forge did not answer") from None
+        raise AssertionError(f"request outside the port's shapes: {method} {req.full_url}")
+
+
+class RefusedPostTest(unittest.TestCase):
+    def test_refused_post_is_not_unconfirmed(self):
+        """F4: a POST GitHub answers without recording is `unread` with GitHub's code (a
+        `success` or a first `failure`), or `unconfirmed` (a failure put back), never "may be
+        posted"; `posted` does not count it. An unanswered POST stays unconfirmed."""
+
+        def setting(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            w.open_pull(a)
+            forge = _ForgeOverHttp(w.server)
+            return a, forge, vv.GitHubServer("o/r", "tok", urlopen=forge)
+
+        def refused_success(w: World):
+            a, forge, github = setting(w)
+            for code, says in ((403, "HTTP 403 refused by the forge (403)"),
+                               (422, "HTTP 422 refused by the forge (422)"),
+                               (307, "the repository has moved: correct `remote.origin.url`")):
+                forge.refuse = lambda state, code=code: code
+                answer = vs.publish(str(w.dev), a, github, machine="desktop")
+                self.assertEqual(answer["outcome"], "unread", answer)
+                self.assertFalse(answer["posted"])
+                self.assertIn(says, answer["reason"])
+                self.assertIsNone(w.server.verdict(a))
+                exit_code, lines = vv.publish_cli(str(w.dev), a, server=github, repo="o/r", machine="desktop")
+                self.assertEqual(exit_code, 2, lines)
+                self.assertIn(says, lines[0])
+                self.assertNotIn("may be posted", lines[0])
+            # A server error is no answer: the POST may be recorded.
+            forge.refuse = lambda state: 503
+            answer = vs.publish(str(w.dev), a, github, machine="desktop")
+            self.assertEqual((answer["outcome"], answer["posted"]), ("unconfirmed", True))
+
+        def refused_put_back(w: World):
+            a, forge, github = setting(w)
+            w.server.put(a, "failure", "withdrawn: defect")
+            w.server.put(a, "success", "overwrote")
+            forge.refuse = lambda state: 403 if state == "failure" else None
+            answer = vs.publish(str(w.dev), a, github, machine="desktop")
+            self.assertEqual((answer["outcome"], answer["posted"]), ("unconfirmed", False), answer)
+            self.assertIn("HTTP 403", answer["reason"])
+            self.assertEqual(w.server.verdict(a), "success")
+            exit_code, lines = vv.publish_cli(str(w.dev), a, server=github, repo="o/r", machine="desktop")
+            self.assertEqual(exit_code, 5, lines)
+            self.assertNotIn("may be posted", lines[0])
+
+        def refused_withdrawal(w: World):
+            a, forge, github = setting(w)
+            w.publish(a)
+            forge.refuse = lambda state: 403
+            answer = vs.withdraw(str(w.dev), a, "bad", github, machine="desktop")
+            self.assertEqual(answer["outcome"], "unread", answer)
+            self.assertEqual((answer["failed"], answer["marked"]), ([], []))
+            self.assertIn("nothing was written", answer["reason"])
+            self.assertIn("HTTP 403", answer["reason"])
+            self.assertEqual(w.server.verdict(a), "success")
+            self.assertEqual(_marks(w), set())
+
+        def refused_put_back_by_withdraw(w: World):
+            a, forge, github = setting(w)
+            w.publish(a)
+            posts = []
+
+            def refuse(state):
+                posts.append(state)
+                if len(posts) == 1:
+                    # Another poster answers this failure with a success before the readback.
+                    w.server.after_post = lambda commit, state: w.server.put(commit, "success", "racer")
+                    return None
+                return 403
+
+            forge.refuse = refuse
+            answer = vs.withdraw(str(w.dev), a, "bad", github, machine="desktop")
+            self.assertEqual(answer["outcome"], "unconfirmed", answer)
+            self.assertIn("HTTP 403", answer["reason"])
+
+        for flow in (refused_success, refused_put_back, refused_withdrawal, refused_put_back_by_withdraw):
+            with self.subTest(flow=flow.__name__):
+                _run_world(flow)
+
+    def test_refused_post_maps_at_the_port(self):
+        def answering(code, body):
+            def urlopen(req, timeout=30):
+                raise urllib.error.HTTPError(req.full_url, code, "answer", {}, io.BytesIO(body))
+            return vv.GitHubServer("o/r", "tok", identity_override="me", urlopen=urlopen)
+
+        refused = getattr(vv, "Refused", None)
+        self.assertIsNotNone(refused, "the port has no class for a refused POST")
+        for code in (301, 307, 401, 403, 409, 422):
+            with self.subTest(code=code):
+                with self.assertRaises(refused):
+                    answering(code, b'{"message":"no"}').post_status("0" * 40, "success", "d")
+        with self.assertRaises(vv.NotFound):
+            answering(422, b'{"message":"No commit found for SHA: 00"}').post_status("0" * 40, "failure", "d")
+        with self.assertRaises(vv.Unread):
+            answering(502, b"").post_status("0" * 40, "success", "d")
+        with self.assertRaises(vv.Unread):
+            answering(403, b'{"message":"no"}').statuses("0" * 40)
+
+
+class _Local(http.server.BaseHTTPRequestHandler):
+    """A local HTTP server: answers every request with `answer(handler)`, keeps what it got."""
+
+    def _serve(self):
+        self.server.seen.append((self.command, self.path, self.headers.get("Authorization")))
+        self.server.answer(self)
+
+    do_GET = do_POST = _serve
+
+    def log_message(self, *_args):
+        pass
+
+
+def _local_server(test, answer):
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Local)
+    server.seen, server.answer = [], answer
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    test.addCleanup(server.server_close)
+    test.addCleanup(server.shutdown)
+    return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+class RedirectTest(unittest.TestCase):
+    def test_redirect_stays_on_github(self):
+        """F4, the reader's first doubt: no request of the port follows a redirect to a URL
+        outside https://api.github.com/, so the token never reaches another host."""
+        other, other_url = _local_server(self, lambda h: (h.send_response(200), h.end_headers(),
+                                                          h.wfile.write(b"[]")))
+
+        def redirect(h):
+            h.send_response(302)
+            h.send_header("Location", f"{other_url}/elsewhere")
+            h.end_headers()
+
+        first, first_url = _local_server(self, redirect)
+        transport = vv.GitHubServer("o/r", "tok")._urlopen  # the port's own opener
+        for method, data in (("GET", None), ("POST", b"{}")):
+            with self.subTest(method=method):
+                request = urllib.request.Request(f"{first_url}/repos/o/r", data=data, method=method,
+                                                 headers={"Authorization": "Bearer tok"})
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    transport(request, timeout=10).close()
+                self.assertEqual(caught.exception.code, 302)
+                caught.exception.close()
+        self.assertEqual(len(first.seen), 2)
+        self.assertEqual(other.seen, [], "the token travelled to another host")
+
+        # Under api.github.com a GET follows its redirect (a renamed repository); a POST never does.
+        handler = vv.ApiHttp._Redirects()
+        moved = f"{vv.API_BASE}/repositories/1/commits/x/statuses"
+        get = urllib.request.Request(f"{vv.API_BASE}/repos/o/r/commits/x/statuses")
+        self.assertEqual(handler.redirect_request(get, None, 301, "Moved", {}, moved).full_url, moved)
+        post = urllib.request.Request(f"{vv.API_BASE}/repos/o/r/statuses/x", data=b"{}", method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            handler.redirect_request(post, io.BytesIO(b""), 307, "Moved", {}, moved)
+        caught.exception.close()
 
 
 if __name__ == "__main__":
