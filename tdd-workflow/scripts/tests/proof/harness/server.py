@@ -13,6 +13,10 @@ StatusEvent = namedtuple("StatusEvent", "action commit actor state heads",
                          defaults=((),))
 
 
+# Section 4, Refused: the two scopes of a refusal, the cut-off class's modes for them.
+REFUSALS = ("refused per caller", "refused per commit")
+
+
 class Unread(Exception):
     pass
 
@@ -82,11 +86,14 @@ class Server:
         self.requests = []
         # The cut-off class: [actor, method, occurrences still to pass, mode] of the request
         # that fails, counted from when it was armed. A POST fails "unrecorded", "lost"
-        # (recorded, and its answer lost) or "refused"; any other request fails unanswered.
+        # (recorded, and its answer lost) or refused, per caller or per commit; any other
+        # request fails unanswered.
         self.cut = None
         self.unread = 0
         # A refused POST leaves its caller refused from then on (section 4: the same command
-        # run again is refused again); `refused` counts the refusals.
+        # run again is refused again), in one of two scopes: (caller, None) every later POST
+        # of that caller (a token without the permission), (caller, commit) only its POSTs on
+        # that commit (the 1,000-status limit). `refused` counts the refusals.
         self.refusing = set()
         self.refused = 0
         # Between two requests: [actor, requests still to pass, callback]. The callback runs
@@ -115,8 +122,8 @@ class Server:
             self.cut[2] -= 1
             if not self.cut[2]:
                 mode, self.cut = self.cut[3], None
-                if mode == "refused":
-                    self.refusing.add(self.actor)
+                if mode in REFUSALS:
+                    self.refusing.add((self.actor, commit if mode == REFUSALS[1] else None))
                     return "refused"
                 self.unread += 1
                 if mode == "lost":
@@ -127,7 +134,7 @@ class Server:
 
     def arm(self, method, occurrence, mode="unanswered"):
         """Make the given occurrence (1 for the first) of a method fail for this actor."""
-        assert (mode in ("unrecorded", "lost", "refused")) == (method == "post_status"), (
+        assert (mode in ("unrecorded", "lost", *REFUSALS)) == (method == "post_status"), (
             method, mode)
         self.cut = [self.actor, method, occurrence, mode]
 
@@ -211,7 +218,7 @@ class Server:
         lost = self.request("post_status", commit)
         if not exists(self.repo, commit, env=self.env):
             raise NotFound(commit)
-        if lost == "refused" or self.actor in self.refusing:
+        if lost == "refused" or {(self.actor, None), (self.actor, commit)} & self.refusing:
             self.refused += 1
             self.status_events.append(StatusEvent("refused", commit, self.actor, state))
             raise Refused("verify/verdict not recorded: the server refused the status")

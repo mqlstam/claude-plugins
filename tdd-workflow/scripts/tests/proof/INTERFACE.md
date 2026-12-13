@@ -217,6 +217,10 @@ Where the refused POST is the `success` of `publish` or the first `failure` of
 it is a `failure` being put back over a `success` (by either command), the `success` is
 still the newest and the outcome is `unconfirmed`, with the server's reason.
 `Unread` at a POST stays what it was: no answer, recorded or not, the rule cannot know.
+A refusal ends nothing else in the call: the rule names the refused commit and goes on
+with its other posts and its readback. A refusal has one of two scopes, and the model
+draws both: every later POST of that caller in the call (a token without the permission),
+or only POSTs on that one commit (GitHub's 1,000-status limit).
 The cut-off class cuts a POST three ways: recorded and the answer lost, not recorded and
 no answer, refused. After a refusal the same command run again is refused again, so for
 that way the property is the report's, not the end state's.

@@ -11,7 +11,8 @@ from datetime import datetime, timedelta, timezone
 from oracle import (KINDS, Review, answered_posts, contested, explain, final, landing,
                     pointed, published_where, put_back_refused, refused_first, refused_report,
                     rejected_left_out)
-from server import NotFound, Refused, Server, Unread, blobs, exists, git, invoke, merge, tree
+from server import (REFUSALS, NotFound, Refused, Server, Unread, blobs, exists, git, invoke,
+                    merge, tree)
 
 
 def commit(repo, subject, oid, *parents):
@@ -48,15 +49,18 @@ READERS = (
 )
 
 
-def cuts(methods):
+def cuts(methods, seed):
     """Every way one of these requests can fail, as (method, occurrence, mode): each
     request numbered by its method ([compare, statuses, statuses] -> #1, #1, #2), and a
-    POST three ways: unrecorded, recorded with its answer lost, and refused."""
+    POST three ways: unrecorded, recorded with its answer lost, and refused. A refusal's
+    scope (section 4: every later POST of the caller, or only those on that commit) is
+    drawn per POST from a generator of its own, so the fixed cases meet both."""
     seen = {}
     result = []
     for method in methods:
         seen[method] = seen.get(method, 0) + 1
-        modes = (("unrecorded", "lost", "refused") if method == "post_status"
+        scope = REFUSALS[random.Random(f"refusals/{seed}/{seen[method]}").random() < 0.5]
+        modes = (("unrecorded", "lost", scope) if method == "post_status"
                  else ("unanswered",))
         result.extend((method, seen[method], mode) for mode in modes)
     return result
@@ -666,11 +670,12 @@ class World:
             self.mark(f"cut-{command}")
             answer = (after or run)()
             # A refusal holds for the rerun, not for the world after it.
-            self.server.refusing.discard(actor)
+            self.server.refusing = {(who, on) for who, on in self.server.refusing
+                                    if who != actor}
         else:
             answer = run()
             self.trace = cuts([method for who, method in self.server.requests[asked:]
-                               if who == actor])
+                               if who == actor], self.seed)
             if after:
                 after()
         self.compare = after is None

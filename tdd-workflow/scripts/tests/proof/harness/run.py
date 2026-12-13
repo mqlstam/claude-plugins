@@ -18,6 +18,7 @@ sys.dont_write_bytecode = True
 from cases import CASES
 from generator import generate
 from mutations import MUTATIONS, RULE, WITNESSES, DoesNotApply, load, source
+from server import REFUSALS
 from world import World
 
 HERE = Path(__file__).resolve().parent
@@ -186,9 +187,11 @@ class Report:
                 listed = ", ".join(f"{method}#{n}" + (" (unrecorded, lost, refused)"
                                                       if method == "post_status" else "")
                                    for method, n in requests) or "none"
+                scopes = ", ".join(f"{mode} {sum(c for (_, _, m), c in cuts.items() if m == mode)}"
+                                   for mode in REFUSALS)
                 lines.append(f"Cut-off {command}: {len(requests)} distinct requests cut, "
                              f"{sum(cuts.values())} cuts in {self.cut_worlds[command]} "
-                             f"worlds: {listed}.")
+                             f"worlds: {listed}. Refusals: {scopes}.")
             else:
                 lines.append(f"Between, {command}: before each of requests 1-"
                              f"{max((n for _, n in requests), default=0)}, "
@@ -297,7 +300,7 @@ def judge(name, build, rule, *, rename, report=None):
         for exceptional, why in other.problems:
             world.problems.append((exceptional, f"{label}: {why}{trail}"))
         # After a refusal the rerun is refused again: the report is judged, not the end.
-        if world.compare and mode != "refused":
+        if world.compare and mode not in REFUSALS:
             for found in differences(world.final, other.final):
                 world.red(f"{label}: {found}{trail}")
         if report:

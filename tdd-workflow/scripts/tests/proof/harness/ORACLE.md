@@ -155,7 +155,11 @@ refused: `unconfirmed`, which the Final rule and the second exception of
 Withdrawn (a) then excuse. A refused commit is not in `failed`. The
 withdrawn-commit rule (a) does not apply when the call's first POST was refused,
 as it does not after an `Unread`; after a later refusal it applies to the named
-commit.
+commit. A refusal ends nothing else in the call. Its scope is drawn per refused POST
+of the cut-off class: every later POST of that caller in the call (a token without
+the permission), or only its POSTs on that commit (the 1,000-status limit), where a
+re-post on the named commit at its readback is recorded and the named commit must
+end with `failure`.
 
 **Between two requests.** A world of this class names two commands of two sessions
 of one person (one token: statuses name the token's owner). Uncut, the waiting
