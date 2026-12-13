@@ -238,12 +238,12 @@ class PublishSeesWithdrawalTest(unittest.TestCase):
 
 class _ForgeOverHttp:
     """GitHub's REST and GraphQL answers for the suite's server model, so that the real
-    `GitHubServer` port and its HTTP mapping run against the rule. `refuse(state)` returns
-    an HTTP status code for a status POST of that state that GitHub answers and does not
-    record, or None."""
+    `GitHubServer` port and its HTTP mapping run against the rule. `refuse(commit, state)`
+    returns an HTTP status code for a status POST of that state on that commit that GitHub
+    answers and does not record, or None."""
 
     def __init__(self, server, repo="o/r"):
-        self.server, self.repo, self.refuse = server, repo, lambda state: None
+        self.server, self.repo, self.refuse = server, repo, lambda commit, state: None
         # The commit GitHub lists last for a pull request (`commits(last:1)`): its head
         # when S10 holds; a test may name another commit of it.
         self.listed = lambda pr: pr.get("commit", pr["head"])
@@ -270,7 +270,7 @@ class _ForgeOverHttp:
                     "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}})
             if method == "POST" and url.startswith(f"{self.prefix}/statuses/"):
                 body = json.loads(req.data)
-                code = self.refuse(body["state"])
+                code = self.refuse(url.rsplit("/", 1)[1], body["state"])
                 if code is not None:
                     raise self._error(req.full_url, code, {"message": f"refused by the forge ({code})"})
                 s.post_status(url.rsplit("/", 1)[1], body["state"], body["description"])
@@ -388,7 +388,7 @@ class RefusedPostTest(unittest.TestCase):
             for code, says in ((403, "HTTP 403 refused by the forge (403)"),
                                (422, "HTTP 422 refused by the forge (422)"),
                                (307, "the repository has moved: correct `remote.origin.url`")):
-                forge.refuse = lambda state, code=code: code
+                forge.refuse = lambda commit, state, code=code: code
                 answer = vs.publish(str(w.dev), a, github, machine="desktop")
                 self.assertEqual(answer["outcome"], "unread", answer)
                 self.assertFalse(answer["posted"])
@@ -399,7 +399,7 @@ class RefusedPostTest(unittest.TestCase):
                 self.assertIn(says, lines[0])
                 self.assertNotIn("may be posted", lines[0])
             # A server error is no answer: the POST may be recorded.
-            forge.refuse = lambda state: 503
+            forge.refuse = lambda commit, state: 503
             answer = vs.publish(str(w.dev), a, github, machine="desktop")
             self.assertEqual((answer["outcome"], answer["posted"]), ("unconfirmed", True))
 
@@ -407,7 +407,7 @@ class RefusedPostTest(unittest.TestCase):
             a, forge, github = setting(w)
             w.server.put(a, "failure", "withdrawn: defect")
             w.server.put(a, "success", "overwrote")
-            forge.refuse = lambda state: 403 if state == "failure" else None
+            forge.refuse = lambda commit, state: 403 if state == "failure" else None
             answer = vs.publish(str(w.dev), a, github, machine="desktop")
             self.assertEqual((answer["outcome"], answer["posted"]), ("unconfirmed", False), answer)
             self.assertIn("HTTP 403", answer["reason"])
@@ -419,7 +419,7 @@ class RefusedPostTest(unittest.TestCase):
         def refused_withdrawal(w: World):
             a, forge, github = setting(w)
             w.publish(a)
-            forge.refuse = lambda state: 403
+            forge.refuse = lambda commit, state: 403
             answer = vs.withdraw(str(w.dev), a, "bad", github, machine="desktop")
             self.assertEqual(answer["outcome"], "unread", answer)
             self.assertEqual((answer["failed"], answer["marked"]), ([], []))
@@ -433,7 +433,7 @@ class RefusedPostTest(unittest.TestCase):
             w.publish(a)
             posts = []
 
-            def refuse(state):
+            def refuse(commit, state):
                 posts.append(state)
                 if len(posts) == 1:
                     # Another poster answers this failure with a success before the readback.
@@ -455,7 +455,7 @@ class RefusedPostTest(unittest.TestCase):
             w.review(h, start=a)
             w.open_pull(h)
             w.publish(h)
-            forge.refuse = lambda state: 403 if w.server.verdict(a) == "failure" else None
+            forge.refuse = lambda commit, state: 403 if w.server.verdict(a) == "failure" else None
             answer = vs.withdraw(str(w.dev), a, "bad", github, machine="desktop")
             self.assertEqual(answer["outcome"], "unconfirmed", answer)
             self.assertEqual(answer["failed"], [a])
@@ -465,6 +465,85 @@ class RefusedPostTest(unittest.TestCase):
 
         for flow in (refused_success, refused_put_back, refused_withdrawal, refused_put_back_by_withdraw,
                      refused_on_an_open_head):
+            with self.subTest(flow=flow.__name__):
+                _run_world(flow)
+
+    def test_a_refusal_on_one_head_does_not_end_the_withdrawal(self):
+        """INTERFACE §4, `Refused`, and §1 "Withdrawn" (a): a `failure` refused on one open
+        head is named and the call goes on. The other heads get theirs, and the readback
+        posts again on the named commit where another poster's single `success` stands; the
+        answer is `unconfirmed` naming every refused commit, which stays out of `failed`."""
+
+        def course(w: World, refuse):
+            # X is withdrawn; H and H2 are green open heads resting on X's review. Another
+            # poster answers withdraw's first failure, on X, with one success.
+            x = w.change(w.base, "X", {"f": "v1"})
+            w.review(x)
+            w.open_pull(x)
+            w.publish(x)
+            heads = []
+            for name, body in (("H", "v2"), ("H2", "v3")):
+                head = w.change(x, name, {"g": body})
+                w.review(head, start=x)
+                w.open_pull(head)
+                w.publish(head)
+                heads.append(head)
+            forge = _ForgeOverHttp(w.server)
+            forge.refuse = refuse(x, *heads)
+            w.server.after_post = lambda commit, state: w.server.put(commit, "success", "another poster")
+            return x, heads, vv.GitHubServer("o/r", "tok", urlopen=forge)
+
+        def on_one_commit(x, h, h2):
+            # GitHub's 1,000-status limit: only POSTs on H are refused.
+            return lambda commit, state: 422 if commit == h else None
+
+        def every_later_post(x, h, h2):
+            # A token without the permission after the first post: every later POST refused.
+            posts = []
+
+            def refuse(commit, state):
+                posts.append(commit)
+                return 403 if len(posts) > 1 else None
+            return refuse
+
+        def named(text, commits):
+            for commit in commits:
+                self.assertIn(f"{commit[:12]} refused, nothing written", text)
+
+        def one_commit_answer(w: World):
+            x, (h, h2), github = course(w, on_one_commit)
+            answer = vs.withdraw(str(w.dev), x, "bad", github, machine="desktop")
+            self.assertEqual(answer["outcome"], "unconfirmed", answer)
+            self.assertEqual(answer["failed"], [x, h2], answer)
+            named(answer["reason"], [h])
+            self.assertNotIn(f"{x[:12]} refused", answer["reason"])
+            self.assertIn("HTTP 422", answer["reason"])
+            self.assertEqual([w.server.verdict(c) for c in (x, h, h2)], ["failure", "success", "failure"])
+
+        def one_commit_cli(w: World):
+            x, (h, h2), github = course(w, on_one_commit)
+            exit_code, lines = vv.withdraw_cli(str(w.dev), x, "bad", server=github, repo="o/r", machine="desktop")
+            self.assertEqual(exit_code, 5, lines)
+            self.assertEqual([w.server.verdict(c) for c in (x, h, h2)], ["failure", "success", "failure"])
+            self.assertTrue(lines[0].startswith("withdraw=unconfirmed "), lines)
+            named("\n".join(lines), [h])
+
+        def every_post_answer(w: World):
+            x, (h, h2), github = course(w, every_later_post)
+            answer = vs.withdraw(str(w.dev), x, "bad", github, machine="desktop")
+            self.assertEqual(answer["outcome"], "unconfirmed", answer)
+            self.assertEqual(answer["failed"], [x], answer)
+            named(answer["reason"], [x, h, h2])
+            self.assertIn("HTTP 403", answer["reason"])
+            self.assertEqual([w.server.verdict(c) for c in (x, h, h2)], ["success", "success", "success"])
+
+        def every_post_cli(w: World):
+            x, (h, h2), github = course(w, every_later_post)
+            exit_code, lines = vv.withdraw_cli(str(w.dev), x, "bad", server=github, repo="o/r", machine="desktop")
+            self.assertEqual(exit_code, 5, lines)
+            named("\n".join(lines), [x, h, h2])
+
+        for flow in (one_commit_answer, one_commit_cli, every_post_answer, every_post_cli):
             with self.subTest(flow=flow.__name__):
                 _run_world(flow)
 
