@@ -32,8 +32,9 @@ KINDS = {
     "copy-machine",    # made elsewhere: the same path read on another machine
     "partial",         # a partial clone lacking an object the judgement needs
     "shallow",         # a shallow clone lacking an object the judgement needs
-    "rebase",          # the head rebased after its review
-    "squash",          # the head squashed after its review
+    "rebase",              # the head rebased after its review
+    "soft-reset",          # the head squashed after its review: reset onto main, recommitted
+    "squash-after-merge",  # the head squashed after its review: a clean merge made one commit
     "receipt-1.22.1",  # a receipt of 1.22.1, without a place
 }
 

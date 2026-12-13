@@ -63,8 +63,9 @@ kinds from the world it built, never from the rule's reason: `copy-review`,
 path on another machine label); `receipt-1.22.1` when it needs a receipt written
 without a place; `partial` or `shallow` when the publishing clone is one and lacks
 an object the judgement needs (a commit from the merge base R names to the head, a
-parent of one, or a tree or blob of any of them, read without fetching); `rebase` or
-`squash` when the generator rewrote the head after its review. The list is closed
+parent of one, or a tree or blob of any of them, read without fetching); `rebase`,
+`soft-reset` or `squash-after-merge` when the generator rebased or squashed the head
+after its review. The list is closed
 (`oracle.KINDS`). A refusal with none of these kinds is red: a reviewed change made
 here that cannot land. Each kind found is counted once per world. Missing server
 objects, forks and intentionally mislabelled requests are not judged.

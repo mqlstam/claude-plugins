@@ -72,7 +72,7 @@ def rewrite(w, soft):
         w.mark("rebase")
     h = git(w.dev, "rev-parse", "HEAD")
     # A soft reset and a new commit is the reviewed work squashed onto the new main.
-    w.rewritten[h] = "squash" if soft else "rebase"
+    w.rewritten[h] = "soft-reset" if soft else "rebase"
     w.publish(h)
 
 

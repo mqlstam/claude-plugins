@@ -139,7 +139,7 @@ def compact(w):
     w.publish(task)
     h = commit(w.dev, "compact", tree(w.dev, task), main)
     w.mark("squash-after-merge")
-    w.rewritten[h] = "squash"
+    w.rewritten[h] = "squash-after-merge"
     w.publish(h)
 
 
