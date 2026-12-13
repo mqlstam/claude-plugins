@@ -30,11 +30,12 @@ PR: the queue proves the merge result before main moves.
 
 1. **Identify the PR.** `$ARGUMENTS` is the PR number or branch, else the current
    branch (`git branch --show-current`). A number:
-   `gh pr view <number> -R <REPO> --json number,state,headRefOid,headRefName`.
-   A branch: `gh pr list -R <REPO> --head <branch> --state open --json number,state,headRefOid,headRefName,isCrossRepository`,
+   `gh pr view <number> -R <REPO> --json number,state,headRefOid,headRefName,baseRefName`.
+   A branch: `gh pr list -R <REPO> --head <branch> --base main --state open --json number,state,headRefOid,headRefName,isCrossRepository`,
    its entry with `isCrossRepository` false (`gh pr view <branch>` would read a branch
    named `123` as PR #123). `<PR>`, `<SHA>` (its head) and `<BRANCH>` are written
-   literally from here on. State must be `OPEN`; otherwise STOP and report it.
+   literally from here on. State must be `OPEN` and the base `main` (this skill lands
+   into main only); otherwise STOP and report it.
 
    **VERIFY covers the PR head, always.** `git fetch origin <BRANCH>`, then
    `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py check --commit <SHA>` must exit 0. It runs from any

@@ -390,12 +390,32 @@ def _scan(text: str, start: int, inner: bool, tag: int = 0) -> tuple[str, list[s
     return "".join(out), bodies, n
 
 
+# Every combination of logical and physical is read for this many of a command's `cd`s
+# (16 readings); past them the rest are read all logical and all physical. Four cds that
+# each cross a link and then `..` are more than an agent's command holds.
+MIXED_CDS = 4
+
+
+class CdReading:
+    """Which `cd`s a reading takes physically (`cd -P`, `set -P`): bit i of `mask` for the
+    i-th cd met, nested readings included. `seen` counts the cds met."""
+
+    def __init__(self, mask: int = 0):
+        self.mask, self.seen = mask, 0
+
+    def physical(self) -> bool:
+        taken = bool(self.mask >> self.seen & 1)
+        self.seen += 1
+        return taken
+
+
 def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
-             physical: bool = False) -> list[Cmd]:
-    """Every simple command `text` runs, in order, with the directory it runs in, every `cd`
-    taken logically (bash's default) or, with `physical`, as `cd -P` takes it."""
+             reading: CdReading | None = None) -> list[Cmd]:
+    """Every simple command `text` runs, in order, with the directory it runs in, each `cd`
+    taken logically (bash's default) or physically as `reading` says."""
     if depth > 4:
         return []
+    reading = reading or CdReading()
     tag = next(_TAGS)
     text, substituted, _end = _scan(text, 0, False, tag)
     masked = mask_inert(text)
@@ -408,8 +428,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
         words, moved = _strip(words)
         parsed.append((words, redirects, moved, start, end, sep))
     out: list[Cmd] = []
-    here = _canon(cwd) if physical and cwd and cwd != _UNKNOWN else cwd
-    before = here
+    here, before = cwd, cwd
     stack: list[tuple[str | None, str | None]] = []
     for k, (words, redirects, moved, start, end, sep) in enumerate(parsed):
         if k and parsed[k - 1][5] == "(":
@@ -418,7 +437,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
         for m in _PLACEHOLDER.finditer(text, start, end):
             if int(m.group(1)) == tag:
                 out += commands(substituted[int(m.group(2))], None if here == _UNKNOWN else here, remote, depth + 1,
-                                physical)
+                                reading)
         if not words:
             if sep == ")" and stack:
                 here, before = stack.pop()
@@ -436,9 +455,10 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
                 rest = words[1 + len(flags):]
                 rest = rest[1:] if rest[:1] == ["--"] else rest
                 target = rest[0] if rest else "~"
+                physical = reading.physical()
                 new = before if target == "-" else _resolve(here, target, logical=not physical)
                 # A physical `cd` leaves the shell in the link's target, so later `..` start there.
-                here, before = (_canon(new) if new and physical else new) or _UNKNOWN, here
+                here, before = (_canon(new) if new and new != _UNKNOWN and physical else new) or _UNKNOWN, here
             if sep == ")" and stack:
                 here, before = stack.pop()
             continue
@@ -477,7 +497,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
                     and k2 + 2 < len(words) and words[k2 + 1] == "run":
                 inner.append((shlex.join(words[k2 + 2:]), remote))
         for body, is_remote in inner:
-            out += commands(body, None if is_remote else run_dir, is_remote, depth + 1, physical)
+            out += commands(body, None if is_remote else run_dir, is_remote, depth + 1, reading)
         if sep == ")" and stack:
             here, before = stack.pop()
     return out
@@ -853,8 +873,14 @@ def refusal(command: str, cwd: str | None, resolver: Resolver | None = None) -> 
     session_guarded = bool(session and session.guarded)
     # Whether a `cd` follows links (`cd -P`, `set -P`, `set -o physical`, and every spelling
     # of those through flags, `cd -`, substitutions and eval) is shell state this reader
-    # does not replay: it reads the command both ways and refuses what either way reaches.
-    for cmd in commands(command, cwd) + commands(command, cwd, physical=True):
+    # does not replay: it reads each cd both ways and refuses what any combination reaches.
+    first = CdReading()
+    readings = [commands(command, cwd, reading=first)]
+    mixed = min(first.seen, MIXED_CDS)
+    readings += [commands(command, cwd, reading=CdReading(mask)) for mask in range(1, 2 ** mixed)]
+    if first.seen > mixed:
+        readings.append(commands(command, cwd, reading=CdReading(-1)))
+    for cmd in itertools.chain.from_iterable(readings):
         why = git_rule(cmd, resolver, session) or worktree_rm_rule(cmd, resolver)
         if why:
             return why

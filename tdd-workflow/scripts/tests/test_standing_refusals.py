@@ -148,6 +148,26 @@ class PrimaryCheckoutTest(Checkouts):
         finally:
             os.unlink(link)
 
+    def test_each_cd_is_read_both_ways_in_every_combination(self):
+        # pkg/.. is the primary only physically, vendor/.. is the primary only logically:
+        # neither all-logical nor all-physical ends there; `cd -P pkg/.. && cd vendor/..` does.
+        os.makedirs(os.path.join(self.primary, "packages"), exist_ok=True)
+        pkg, vendor = os.path.join(self.lane, "pkg"), os.path.join(self.primary, "vendor")
+        os.symlink(os.path.join(self.primary, "packages"), pkg)
+        os.symlink(self.other, vendor)
+        try:
+            self.refused("cd -P pkg/.. && cd vendor/.. && git switch -c topic", cwd=self.lane,
+                         word="primary checkout")
+            self.refused("cd -P pkg/.. && bash -c 'cd vendor/.. && git switch -c topic'", cwd=self.lane,
+                         word="primary checkout")
+        finally:
+            os.unlink(pkg)
+            os.unlink(vendor)
+
+    def test_a_cd_back_to_an_unknown_directory_still_reads_the_rest(self):
+        self.refused(f"cd $HOME && cd - && cd - && git -C {self.primary} switch -c topic", cwd=self.lane,
+                     word="primary checkout")
+
     def test_moving_or_discarding_in_the_primary_checkout_is_refused(self):
         for command in ("git switch -c hotfix/x abc123", "git switch main", "git checkout -b x",
                         "git checkout --theirs docs/x.md", "git checkout origin/main -- scripts/check.mjs",
