@@ -494,36 +494,154 @@ MUTATIONS = {
     ],
 }
 
-# The worlds that turn each mutation red while the rule as it is stays green on them: seed
-# numbers and fixed cases' names. The first of each was found by `run.py --seeds ...
-# --mutation NAME --first`; section 6 pins the seed lists of receipt-believed-anywhere,
+# Anchors the suite read's planted faults found (the read at 12926df, F1-F12), shared by the
+# forms below that each of those plants became.
+_AFTER_POST_MARKED = """        if withdrawn_desc is not None:
+            return _restore_overwritten_withdrawal(
+                head,
+                withdrawn_desc,
+                server,
+                how=cov.how,
+                receipts=cov_receipts,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                posted_before=True,
+            )
+"""
+_HERE_SUCCESS = """    if newest is not None and newest.get("state") == "success":
+        return _restore_overwritten_withdrawal(
+            head,
+            description,
+            server,
+            how=how,
+            receipts=receipts,
+            branch=branch,
+            open_head_prs=(),
+            posted_before=False,
+        )
+"""
+_FIRST_READ_WITHDRAWN = """    newest = _newest_verdict_status(statuses)
+    if _has_verdict_failure(statuses):
+        if newest is not None and newest.get("state") == "failure":
+            return _PublishResult(
+                outcome="withdrawn",
+                posted=False,
+                how=cov.how,
+                receipts=cov_receipts,
+                head=head,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                reason="verify/verdict has a failure (withdrawn); final for this commit",
+            )
+        return _restore_overwritten_withdrawal(
+"""
+
+
+def _answers_covered(outcome):
+    """A head judged covered as a clean merge of main is answered `outcome`, nothing posted."""
+    return [("    cov_receipts = tuple(cov.receipts)\n",
+             "    cov_receipts = tuple(cov.receipts)\n"
+             '    if cov.how == "clean merge of main":\n'
+             f'        return _PublishResult(outcome="{outcome}", how=cov.how, '
+             'receipts=cov_receipts, head=head, branch=branch, reason="planted")\n')]
+
+
+def _here_answers(outcome):
+    """`_withdrawn_here` with a success newest answers `outcome` and leaves the success."""
+    return [(_HERE_SUCCESS,
+             '    if newest is not None and newest.get("state") == "success":\n'
+             f'        return _PublishResult(outcome="{outcome}", how=how, receipts=receipts, '
+             'head=head, branch=branch, reason="planted")\n')]
+
+
+MUTATIONS.update({
+    "withdraw-undermarks": [
+        ("        new_ids = [rid for rid in cov.receipts if rid not in excluded]\n",
+         "        named = {receipts[x].predecessor for x in cov.receipts if x in receipts}\n"
+         "        new_ids = [rid for rid in cov.receipts if rid not in excluded\n"
+         '                   and not (rid in named and receipts[rid].verdict == "READY")]\n'),
+    ],
+    "since-judged-unconfirmed": [
+        (_AFTER_POST_MARKED,
+         "        if withdrawn_desc is not None:\n"
+         '            return _PublishResult(outcome="unconfirmed", posted=True, how=cov.how, '
+         'receipts=cov_receipts, head=head, branch=branch, reason="planted")\n'),
+    ],
+    "here-leaves-success": _here_answers("withdrawn"),
+    "here-answers-unread": _here_answers("unread"),
+    "complete-answered-unread": _answers_covered("unread"),
+    "complete-answered-withdrawn": _answers_covered("withdrawn"),
+    "publish-over-newest-failure": [
+        (_FIRST_READ_WITHDRAWN,
+         "    newest = _newest_verdict_status(statuses)\n"
+         "    if _has_verdict_failure(statuses) and not (newest is not None"
+         ' and newest.get("state") == "failure"):\n'
+         "        return _restore_overwritten_withdrawal(\n"),
+    ],
+    "several-bases-unchecked": [
+        ("    if local_count != ahead_by:\n", "    if False:\n"),
+    ],
+    "context-blind": [
+        ("def _newest_verdict_status(statuses: list[dict]) -> dict | None:\n"
+         "    for entry in statuses:\n"
+         "        if entry.get(\"context\") == CONTEXT:\n"
+         "            return entry\n"
+         "    return None\n",
+         "def _newest_verdict_status(statuses: list[dict]) -> dict | None:\n"
+         "    return statuses[0] if statuses else None\n"),
+    ],
+    "default-branch-main": [
+        ("        cmp = server.compare(branch, commit)\n",
+         '        cmp = server.compare("main", commit)\n'),
+    ],
+})
+
+
+# The worlds that turn each mutation red while the rule as it is stays green on them, each
+# with the property (oracle.PROPERTIES) its red must come from: seed numbers and fixed
+# cases' names. Section 6 pins the seed lists of receipt-believed-anywhere,
 # withdraw-own-receipts and withdraw-reads-back-once, and seed 422 is the cut-off class's
-# own history for publish-leaves-overwritten. Held by `run.py --regressions --mutation all`,
+# own history for publish-leaves-overwritten; the planted forms of the suite read have a
+# fixed case each that reaches their branch. Held by `run.py --regressions --mutation all`,
 # the proof workflow's mutations job.
 WITNESSES = {
-    "tree-binds": (0,),
-    "tracking-ref-base": (5,),
-    "merge-in-clone": (2,),
-    "integration-in-chain": (6,),
-    "rule3-no-base": (3,),
-    "withdraw-by-ancestry": (7,),
-    "withdraw-by-description": (4,),
-    "chain-by-pointer": (0,),
-    "adjacent-without-continuing": (1,),
-    "receipt-believed-anywhere": (23, 62, 101, 140, 179, 218, 257, 296),
-    "withdraw-needs-receipt": (303,),
-    "withdraw-own-receipts": (304, 315, 326, 337, 348, 359, 370),
-    "withdraw-reads-back-once": (307, 318, 329, 340, 351, 362, 373),
-    "fork-by-pr-list": (19,),
-    "withdraw-this-run-only": ("cut-withdraw",),
-    "publish-newest-only": (377, 378),
-    "publish-leaves-overwritten": ("publish-over-failure", 422),
-    "publish-reads-marks-once": ("withdraw-inside-publish",),
-    "reread-as-delta": ("reread-later",),
-    "reread-any-trees": ("reread-astray",),
-    "reread-closes-course": ("course-left-open",),
-    "reread-drops-the-rejected": (8,),
-    "refused-post-unconfirmed": ("cut-publish",),
+    "tree-binds": ((0, "claim"),),
+    "tracking-ref-base": ((5, "claim"),),
+    "merge-in-clone": ((2, "claim"),),
+    "integration-in-chain": ((6, "claim"),),
+    "rule3-no-base": ((3, "claim"),),
+    "withdraw-by-ancestry": ((7, "withdrawn-b"),),
+    "withdraw-by-description": ((4, "withdrawn-b"),),
+    "chain-by-pointer": ((0, "claim"),),
+    "adjacent-without-continuing": ((1, "claim"),),
+    "receipt-believed-anywhere": tuple((seed, "withdrawn-b" if seed in (101, 257, 296)
+                                        else "claim")
+                                       for seed in (23, 62, 101, 140, 179, 218, 257, 296)),
+    "withdraw-needs-receipt": ((303, "withdrawn-a"),),
+    "withdraw-own-receipts": tuple((seed, "withdrawn-b") for seed in
+                                   (304, 315, 326, 337, 348, 359, 370)),
+    "withdraw-reads-back-once": tuple((seed, "withdrawn-a") for seed in
+                                      (307, 318, 329, 340, 351, 362, 373)),
+    "fork-by-pr-list": ((19, "published-where"),),
+    "withdraw-this-run-only": (("cut-withdraw", "withdrawn-b"),),
+    "publish-newest-only": ((377, "final"), (378, "final")),
+    "publish-leaves-overwritten": (("publish-over-failure", "final"), (422, "final")),
+    "publish-reads-marks-once": (("withdraw-inside-publish", "withdrawn-c"),),
+    "reread-as-delta": (("reread-later", "what-is-refused"),),
+    "reread-any-trees": (("reread-astray", "claim"),),
+    "reread-closes-course": (("course-left-open", "claim"),),
+    "reread-drops-the-rejected": ((8, "ended"),),
+    "refused-post-unconfirmed": (("cut-publish", "report"),),
+    "withdraw-undermarks": (("withdraw-continued", "withdrawn-b"),),
+    "since-judged-unconfirmed": (("withdraw-inside-publish", "withdrawn-c"),),
+    "here-leaves-success": (("republish-marked", "withdrawn-c"),),
+    "here-answers-unread": (("republish-marked", "withdrawn-c"),),
+    "complete-answered-unread": (("withdraw-clean-merge", "what-is-refused"),),
+    "complete-answered-withdrawn": (("withdraw-clean-merge", "what-is-refused"),),
+    "publish-over-newest-failure": (("cut-publish-full", "final"),),
+    "several-bases-unchecked": (("several-bases", "claim"),),
+    "context-blind": (("other-context-newest", "final"),),
+    "default-branch-main": (("withdraw", "what-is-refused"),),
 }
 
 _loaded = {}

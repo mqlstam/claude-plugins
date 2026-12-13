@@ -2,7 +2,8 @@
 
 import random
 
-from cases import (ADDITIONS, FIFTH_PASS, FOURTH_PASS, SIXTH_PASS, THIRD_PASS, compact,
+from cases import (ADDITIONS, FIFTH_PASS, FOURTH_PASS, SEVENTH_PASS, SIXTH_PASS, THIRD_PASS,
+                   compact,
                    conflict, legacy, linear, movement, multi, ours, own_squash, partial,
                    retract, shallow, shallow_integration, withdraw)
 from server import blobs, git, merge, tree
@@ -192,7 +193,8 @@ def journal(w):
         elif action == "withdraw" and reviewed:
             target = w.rand.choice(list(reviewed))
             w.send(target)
-            w.withdraw(target, reviewed.pop(target))
+            del reviewed[target]
+            w.withdraw(target)
             last = None
         elif action == "publish":
             w.publish(head)
@@ -222,6 +224,17 @@ FAMILIES = [
     lambda w: shallow_integration(w, deepen=False, adjustment=False),
     movement, lambda w: movement(w, direct=True), journal, conflict_later_clears, after_clean,
 ]
+
+
+# The range the suite claims (section 7): `run.py` without --seeds runs it, and the proof
+# workflow's shards are planned from it. 0-490 as the generator has always built them;
+# 491-573 every clone in several shapes; 574-672 the re-read courses, a command between two
+# requests and S10 broken, then every family once more; from 673 two worlds of each
+# seventh-pass history (the suite read at 12926df: unreached branches, a branch that moves
+# during a call, the request's label both ways). Every world from 0 also draws, apart from
+# its history, its default branch's name, other contexts' statuses and wrong labels.
+SEVENTH = 673
+RANGE = range(0, SEVENTH + 2 * len(SEVENTH_PASS))
 
 
 def generate(w):
@@ -260,7 +273,7 @@ def generate(w):
             cycle = (FAMILIES + list(ADDITIONS.values()) + list(THIRD_PASS.values())
                      + list(FOURTH_PASS.values()) + fifth)
             family = cycle[(offset - 4 * len(fifth)) % len(cycle)]
-    else:
+    elif w.seed < SEVENTH:
         # From 574 also: in half the worlds `open_heads` reads a pull request's verdict from
         # another of its commits (S10 broken), drawn apart from the world's own draws.
         # Three worlds of each sixth-pass history, then every family in turn.
@@ -276,6 +289,10 @@ def generate(w):
             cycle = (FAMILIES + list(ADDITIONS.values()) + list(THIRD_PASS.values())
                      + list(FOURTH_PASS.values()) + list(FIFTH_PASS.values()) + sixth)
             family = cycle[(offset - 3 * len(sixth)) % len(cycle)]
+    else:
+        w.open_doors()
+        seventh = list(SEVENTH_PASS.values())
+        family = seventh[(w.seed - SEVENTH) % len(seventh)]
     if w.rand.choice([True, False]):
         w.base = w.on_main({"initial": f"initial-{w.seed}"}, "starting-point")
         w.mark("main-before-work")

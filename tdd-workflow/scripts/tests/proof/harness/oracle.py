@@ -24,6 +24,27 @@ class Review:
         return (self.base, self.tree) == (earlier.base, earlier.tree)
 
 
+# The property each red is about, named after the page's terms: every red the oracle
+# finds carries one, and a mutation's pinned world names the one its red must come from
+# (section 6).
+PROPERTIES = {
+    "claim",            # section 1: a success on H says what H lands was shown, READY
+    "ended",            # section 1, Ended: a re-read is named with the NEEDS_FIX it settled
+    "withdrawn-a",      # section 1, Withdrawn (a): the named commit has no success after
+    "withdrawn-b",      # section 1, Withdrawn (b): no open head green on a withdrawn review
+    "withdrawn-c",      # section 1, Withdrawn (c): publish leaves no success on a marked one
+    "final",            # section 1, Final
+    "cure",             # section 1, The cure holds
+    "published-where",  # section 1, Published where
+    "cut-off",          # section 1, Cut off, then run again
+    "what-is-refused",  # section 1, What is refused, and nothing else: answers by meaning
+    "report",           # section 4: the answer says what the call wrote
+    "renamed",          # section 2, Receipts: renaming the readers changes no answer
+    "writes",           # section 4: nothing is written into the clone but withdraw's marks
+    "escaped",          # section 4: a server exception is answered, never let through
+}
+
+
 # Section 1, What is refused: the shapes in which complete evidence may be refused, a
 # closed list. A refusal of complete evidence in no shape the world built is red.
 KINDS = {
@@ -36,24 +57,42 @@ KINDS = {
     "soft-reset",          # the head squashed after its review: reset onto main, recommitted
     "squash-after-merge",  # the head squashed after its review: a clean merge made one commit
     "receipt-1.22.1",  # a receipt of 1.22.1, without a place
+    "several-bases",   # several merge bases whose count the clone and the server disagree on
 }
 
 
 def evidence(reviews, withdrawn):
-    """For each endpoint keep the starting blobs it accounts for, path by path."""
+    """For each endpoint keep the starting blobs it accounts for, path by path: per path,
+    {(start, end): the reviews that evidence rests on}, the union over every way it is
+    shown."""
+    reviews = list(reviews)
+    known = {r.id: r for r in reviews}
     pending = {}
-    ready = defaultdict(set)
+    ready = defaultdict(dict)
     for r in reviews:
         if r.id in withdrawn:
             continue
-        starts = defaultdict(set)
+        earlier = known.get(r.continued)
+        if (earlier and earlier.verdict == "NEEDS_FIX" and r.rereads(earlier)
+                and r.continued not in pending):
+            # Section 1, Ended: a re-read has no place without the review it settled, when
+            # that review is withdrawn or itself has none.
+            continue
+        starts = defaultdict(dict)
+
+        def start(path, old, ids):
+            starts[path].setdefault(old, set()).update(ids)
+
         for path in r.before.keys() | r.after.keys():
             old, new = r.before.get(path), r.after.get(path)
             if old != new:
                 sources = r.markers.get(path, (old,))
-                starts[path].update(sources)
+                for source in sources:
+                    start(path, source, {r.id})
                 # A clean import of another file does not erase this path's history.
-                starts[path].update(a for a, b in ready[path] if b in sources)
+                for (a, b), ids in list(ready[path].items()):
+                    if b in sources:
+                        start(path, a, ids | {r.id})
 
         if r.continued in pending:
             earlier, origins = pending[r.continued]
@@ -63,10 +102,12 @@ def evidence(reviews, withdrawn):
                 for path, values in origins.items():
                     previous = earlier.after.get(path)
                     if previous == r.after.get(path) or previous in starts[path]:
-                        starts[path].update(values)
+                        for old, ids in values.items():
+                            start(path, old, ids | {r.id})
         if r.verdict == "READY":
             for path, values in starts.items():
-                ready[path].update((old, r.after.get(path)) for old in values)
+                for old, ids in values.items():
+                    ready[path].setdefault((old, r.after.get(path)), set()).update(ids)
         else:
             pending[r.id] = r, starts
     return ready
@@ -80,6 +121,21 @@ class Landing:
     def missing(self, reviews, withdrawn):
         seen = evidence(reviews, withdrawn)
         return {p: pair for p, pair in self.changes.items() if pair not in seen[p]}
+
+    def used(self, reviews, withdrawn):
+        """Every review some evidence for these changes rests on (none when one lacks it)."""
+        seen = evidence(reviews, withdrawn)
+        if any(pair not in seen[p] for p, pair in self.changes.items()):
+            return set()
+        return set().union(*(seen[p][pair] for p, pair in self.changes.items()))
+
+
+def shown(repo, base, head):
+    """What a head shows over a base: every path whose blob differs, as (start, end)."""
+    before, after = blobs(repo, tree(repo, base)), blobs(repo, tree(repo, head))
+    return Landing(False, {p: (before.get(p), after.get(p))
+                           for p in sorted(before.keys() | after.keys())
+                           if before.get(p) != after.get(p)})
 
 
 def landing(repo, tip, head):
@@ -187,25 +243,69 @@ def answered_posts(events, actor):
                 and following.state == "post_status" and following.commit == event.commit)]
 
 
-def pointed(description, machine, git_dir):
-    """Section 4: at most 140 characters, holding ` @ <machine>:` and after it the git
-    directory whole, or `...` and a tail of it of at least 24 characters."""
+def reader_of(name):
+    """Section 4: a reader's name in a description, without its last part."""
+    return name if name == "native" else name.rsplit(":", 1)[0]
+
+
+def described(description, how, receipts, readers, machine, git_dir):
+    """Section 4: `<how>; review <root id>; <reader> @ <machine>:<git_dir>`, at most 140
+    characters. When the whole is longer the place gives way first (`...<tail>`, the tail
+    no shorter than 24 characters or the whole path), the reader's name second
+    (`<start>...`), and the place is never lost. None when it is so, else why not.
+    `readers` names the reader of each review; the reader named is one of the receipts'
+    (the page does not say which), and whether it had to give way is judged with that one."""
     marker = f" @ {machine}:"
     at = description.rfind(marker)
-    if len(description) > 140 or at < 0:
-        return False
+    if len(description) > 140:
+        return "longer than 140 characters"
+    if at < 0:
+        return f"lacks {marker!r}"
     place = description[at + len(marker):]
-    tail = place[3:]
-    return place == git_dir or (place.startswith("...") and git_dir.endswith(tail)
-                                and len(tail) >= min(24, len(git_dir)))
+    if not (place == git_dir or (place.startswith("...") and git_dir.endswith(place[3:])
+                                 and len(place) > 3
+                                 and len(place[3:]) >= min(24, len(git_dir)))):
+        return "lost the place: the git directory is neither whole nor a tail of 24"
+    if not receipts:
+        # The page gives no form for a judgement that names no review: the place alone.
+        return None
+    lead = f"{how}; review {receipts[0]}; "
+    if not description.startswith(lead):
+        return f"does not begin with {lead!r}"
+    reader = description[len(lead):at]
+    names = {reader_of(readers[rid]) for rid in receipts if rid in readers}
+    if reader in names:
+        whole = lead + reader + marker + git_dir
+        if len(whole) <= 140 and description != whole:
+            return "gave way though the whole fits"
+        return None
+    cut = [n for n in names if reader.endswith("...") and n.startswith(reader[:-3])]
+    if not cut:
+        return f"names {reader!r}, no reader of its receipts"
+    if all(len(lead + n + marker + git_dir) <= 140 for n in cut):
+        return "cut the reader's name though the whole fits"
+    if len(place) > 27:
+        return "cut the reader's name while the place could still give way"
+    return None
 
 
 def published_where(events, actor):
-    """Section 1, Published where: every success the call posted landed on a commit that
-    was then the head of a branch of R."""
-    return [f"publish posted success on {e.commit[:10]}, which was not the head of a "
-            "branch of R" for e in events
-            if e.action == "post" and e.actor == actor and e.state == "success" and not e.heads]
+    """Section 1, Published where, as section 5 judges it while branches move: every
+    success the call posted was on a commit that its last `branch_heads` before that POST
+    named the head of a branch of R, and that read came after the call's `compare`."""
+    found = []
+    mine = [e for e in events if e.actor == actor]
+    for i, e in enumerate(mine):
+        if e.action != "post" or e.state != "success":
+            continue
+        asked = [j for j in range(i) if mine[j].action == "heads" and mine[j].commit == e.commit]
+        if not asked or not mine[asked[-1]].heads:
+            found.append(f"publish posted success on {e.commit[:10]}, which its last "
+                         "branch_heads before the POST did not name the head of a branch of R"
+                         + ("" if asked else " (it asked none)"))
+        elif not any(x.action == "compare" and x.commit == e.commit for x in mine[:asked[-1]]):
+            found.append(f"publish asked branch_heads of {e.commit[:10]} before its compare")
+    return found
 
 
 def contested(events, actor, head):
@@ -214,7 +314,7 @@ def contested(events, actor, head):
     unanswered = False
     read_back = False
     for event in events:
-        if event.commit != head or event.action in ("unread", "refused"):
+        if event.commit != head or event.action not in ("read", "post"):
             continue
         if event.action == "read":
             if event.actor == actor:
@@ -247,11 +347,33 @@ def excused(mine):
     return False
 
 
+def unconfirmed_holds(events, actor):
+    """Section 4, `unconfirmed`: a POST of the call was sent and not confirmed. Not
+    confirmed: a POST was refused or its answer lost, a request after the first POST
+    failed, or no read of the call after its last recorded POST showed that status as the
+    newest."""
+    mine = [e for e in events if e.actor == actor]
+    sent = posts_of(events, actor)
+    if not sent:
+        return False
+    first = next(i for i, e in enumerate(mine) if e is sent[0])
+    if any(e.action in ("refused", "unread") for e in mine[first:]):
+        return True
+    last = max(i for i, e in enumerate(mine) if e.action == "post")
+    reads = [e for e in mine[last:] if e.action == "read" and e.commit == mine[last].commit]
+    return not reads or reads[-1].status is not mine[last].status
+
+
 def final(before, events, actor, head, newest, answer):
     """Check publish against the history on entry and the actual writes during it."""
     outcome = answer["outcome"]
     mine = [e for e in events if e.actor == actor and e.commit == head]
     cut = any(e.action == "unread" and e.actor == actor for e in events)
+    first = next((e for e in mine if e.action == "read"), None)
+    if first and first.state == "failure" and posts_of(mine, actor):
+        # Final: a first read that shows the failure newest posts nothing at all.
+        return ("publish posted on a commit whose first read showed a failure as the "
+                "newest verify/verdict")
     if "failure" in before:
         if before[0] == "success":
             # A success hides a failure: post no success, put the failure back.
@@ -276,7 +398,11 @@ def final(before, events, actor, head, newest, answer):
         # A call that was cut off is judged by its rerun (section 1, Cut off). Final's one
         # exception holds here too: the failure it put back, or the read after it, failed
         # or was refused (section 4, Refused), or that read still showed a success.
+        # Section 4, Refused: the success refused, the answer is `unread`, the failure stands.
+        refused = outcome == "unread" and any(e.action == "refused" and e.state == "success"
+                                              for e in mine)
         if (newest != "failure" or outcome != "withdrawn") and not (
-                outcome == "unconfirmed" and excused(mine)):
+                outcome == "unconfirmed" and excused(mine)) and not (
+                refused and newest == "failure"):
             return (f"publish raced a withdrawal and left {newest!r} "
                     f"({outcome}), expected failure and withdrawn")

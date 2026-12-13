@@ -16,20 +16,21 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 from cases import CASES
-from generator import generate
+from generator import RANGE, generate
 from mutations import MUTATIONS, RULE, WITNESSES, DoesNotApply, load, source
 from server import REFUSALS
-from world import World
+from world import CureMade, World
 
 HERE = Path(__file__).resolve().parent
 REPOSITORY = HERE.parents[4]
 COMMAND = "~/.endoxia-ops/heavy-slot.sh --line light python3 harness/run.py"
 # Counts of shapes and honest refusals are by distinct world, even when a world publishes
-# several heads. Exceptional reds need a direct push or merge on main and cannot witness a
-# mutation. On the rule as it is, exit 1 signals an ordinary red and a run whose only reds
-# are exceptional exits 0. With --mutation, exit 1 signals a mutation that does not apply or
-# that no world in the selection turned red while the rule kept it green; with
-# --regressions, one of the four faults `regressions` names. Exit 2 is a harness error.
+# several heads. Exceptional reds are about a success that stood before a direct push or
+# merge on main (section 5) and cannot witness a mutation. On the rule as it is, exit 1
+# signals an ordinary red and a run whose only reds are exceptional exits 0. With
+# --mutation, exit 1 signals a mutation that does not apply or that no world in the
+# selection turned red while the rule kept it green; with --regressions, one of the faults
+# `regressions` names. Exit 2 is a harness error.
 
 
 def isolate():
@@ -48,11 +49,14 @@ def isolate():
 
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--seeds", help="inclusive ranges e.g. 0-299 or 0-7,23,62, plus fixed cases")
+    parser.add_argument("--seeds", help="inclusive ranges e.g. 0-299 or 0-7,23,62, plus fixed "
+                                            "cases; without it the suite's own range "
+                                            f"{RANGE.start}-{RANGE.stop - 1}")
     parser.add_argument("--no-cases", action="store_true",
-                        help="with --seeds, judge the seeds alone (the unit run judges the cases)")
+                        help="judge the seeds alone (the unit run judges the cases)")
     parser.add_argument("--plan", type=int, metavar="N",
-                        help="print N contiguous shards covering the one range of --seeds, as JSON")
+                        help="print N contiguous shards covering the suite's range (or the one "
+                             "range of --seeds), as JSON")
     parser.add_argument("--summary", metavar="FILE",
                         help="also append the counts as Markdown to FILE, outside the repository "
                              "(a CI job's $GITHUB_STEP_SUMMARY)")
@@ -69,12 +73,15 @@ def arguments():
         parser.error("--regressions takes --mutation NAME or all and selects its own worlds")
     if args.first and not args.mutation:
         parser.error("--first searches for a mutation's witness: give --mutation")
-    if args.no_cases and (args.case or not args.seeds):
-        parser.error("--no-cases takes --seeds")
+    if args.no_cases and args.case:
+        parser.error("--no-cases judges seeds, --case one fixed case")
     if args.summary and Path(args.summary).resolve().is_relative_to(REPOSITORY):
         parser.error("the runner writes no file in the repository: "
                      "give --summary a path outside it")
     args.selections = []
+    if not (args.seeds or args.case or args.regressions):
+        # The range the suite claims is the runner's own (section 7): the workflow names none.
+        args.seeds = f"{RANGE.start}-{RANGE.stop - 1}"
     if args.seeds:
         try:
             for selection in args.seeds.split(","):
@@ -134,6 +141,10 @@ class Report:
         # class that runs a whole command between two requests, per pair of commands.
         self.cuts = defaultdict(Counter, publish=Counter(), withdraw=Counter())
         self.cut_worlds = Counter()
+        # The cure class: the refusals of publish that named a review, by the review's
+        # kind, made READY in a rebuild each.
+        self.cures = Counter()
+        self.cure_worlds = 0
         self.started = time.monotonic()
 
     def add(self, name, world, error, comparison):
@@ -151,13 +162,13 @@ class Report:
             self.errors += 1
             self.failures.append(f"- {name} ERROR `{replay}`\n\n```\n{error}\n```")
         elif world.problems:
-            status = "exceptional red" if all(x for x, _ in world.problems) else "red"
+            status = "exceptional red" if all(apart for apart, _, _ in world.problems) else "red"
             if status == "red":
                 self.first.setdefault(label, str(name))
                 if comparison == "green":
                     self.witnesses[label].append(str(name))
                     self.caught.append(str(name))
-            reasons = list(dict.fromkeys(msg for _, msg in world.problems))
+            reasons = list(dict.fromkeys(f"[{prop}] {msg}" for _, prop, msg in world.problems))
             trace = " → ".join(world.events)
             paired = f" (rule {comparison})" if comparison else ""
             self.failures.append(f"- {name} {status}{paired} `{replay}` " + " / ".join(reasons)
@@ -193,6 +204,9 @@ class Report:
                 lines.append(f"Between, {command}: before each of requests 1-"
                              f"{max((n for _, n in requests), default=0)}, "
                              f"{sum(cuts.values())} runs in {self.cut_worlds[command]} worlds.")
+        lines.append(f"The cure holds: {sum(self.cures.values())} refusals of publish named a "
+                     f"review, in {self.cure_worlds} worlds, each made READY in a rebuild: "
+                     f"{counts(self.cures)}.")
         return lines
 
     def save(self, state):
@@ -248,13 +262,17 @@ class Report:
         return "\n".join(lines) + "\n"
 
 
-def exercise(name, build, rule, reader_shift=0, cut=None):
+def exercise(name, build, rule, reader_shift=0, cut=None, cure=None):
     with tempfile.TemporaryDirectory(prefix="review-world-", dir="/tmp") as root:
         # Keep host-level attributes and configuration out of every baseline world.
         os.environ.update(HOME=root, XDG_CONFIG_HOME=str(Path(root) / ".config"))
         seed = name if isinstance(name, int) else 0
-        world = World(Path(root), seed, rule, reader_shift=reader_shift, cut=cut)
-        build(world)
+        world = World(Path(root), seed, rule, reader_shift=reader_shift, cut=cut, label=name,
+                      cure=cure)
+        try:
+            build(world)
+        except CureMade:
+            pass
         return world
 
 
@@ -276,7 +294,8 @@ def differences(uncut, cut):
 
 
 def judge(name, build, rule, *, rename, report=None):
-    """One world, its renamed replay, and, for the cut-off class, every cut of it."""
+    """One world, its renamed replay, for the cut-off class every cut of it, and for the
+    cure class every refusal of publish that named a review, cured."""
     world = exercise(name, build, rule)
     if rename:
         renamed = exercise(name, build, rule, reader_shift=1)
@@ -284,7 +303,8 @@ def judge(name, build, rule, *, rename, report=None):
             changed = next(f"{a} became {b}" for a, b in zip(world.outcomes, renamed.outcomes)
                            if a != b) if len(world.outcomes) == len(renamed.outcomes) else (
                 f"{len(world.outcomes)} answers became {len(renamed.outcomes)}")
-            world.red("renaming readers changed covers/publish/withdraw outcomes: " + changed)
+            world.red("renaming readers changed covers/publish/withdraw outcomes: " + changed,
+                      "renamed")
     for cut in world.trace or ():
         method, occurrence, mode = cut
         label = (f"{world.subject}, before its request #{occurrence}" if method == "between"
@@ -294,16 +314,26 @@ def judge(name, build, rule, *, rename, report=None):
         common = next((i for i, (a, b) in enumerate(zip(world.events, other.events)) if a != b),
                       min(len(world.events), len(other.events)))
         trail = " | then " + " → ".join(other.events[common:]) if other.events[common:] else ""
-        for exceptional, why in other.problems:
-            world.problems.append((exceptional, f"{label}: {why}{trail}"))
+        for apart, prop, why in other.problems:
+            world.problems.append((apart, prop, f"{label}: {why}{trail}"))
         # After a refusal the rerun is refused again: the report is judged, not the end.
         if world.compare and mode not in REFUSALS:
             for found in differences(world.final, other.final):
-                world.red(f"{label}: {found}{trail}")
+                world.red(f"{label}: {found}{trail}", "cut-off")
         if report:
             report.cuts[world.subject][cut] += 1
     if world.trace and report:
         report.cut_worlds[world.subject] += 1
+    for number in world.cures:
+        # Section 1, The cure holds: the same world, its refusal numbered so cured.
+        other = exercise(name, build, rule, cure=number)
+        made = sorted(shape[5:] for shape in other.shapes if shape.startswith("cure-"))
+        for apart, prop, why in other.problems:
+            world.problems.append((apart, prop, f"cure of refusal #{number}: {why}"))
+        if report:
+            report.cures.update(made or ["not made"])
+    if world.cures and report:
+        report.cure_worlds += 1
     return world
 
 
@@ -314,7 +344,7 @@ def run(args, jobs, rule, digest):
         error = comparison = world = None
         try:
             world = judge(name, build, rule, report=report, rename=not args.mutation)
-            if args.mutation and any(not exceptional for exceptional, _ in world.problems):
+            if args.mutation and any(not apart for apart, _, _ in world.problems):
                 # Only a green run of the identical history on the rule as it is can
                 # witness a mutation.
                 baseline = judge(name, build, real, rename=False)
@@ -353,10 +383,11 @@ def world_of(name):
 
 def regressions(args, names, witnesses=WITNESSES, resolve=world_of):
     """INTERFACE.md section 6, held: each named mutation is red on every one of its pinned
-    worlds, and the rule as it is is green on each. Red (1) when a replacement does not
-    apply exactly once, a mutation has no pinned world, a mutation is green on one of its
-    pinned worlds, or the rule is red on one; 2 when a world or a mutant errors. Prints a
-    line per mutation and, with --summary, appends the table as Markdown."""
+    worlds for the property that world names, and the rule as it is is green on each. Red
+    (1) when a replacement does not apply exactly once, a mutation has no pinned world, a
+    mutation is green on one of its pinned worlds or red there only for another property,
+    or the rule is red on one; 2 when a world or a mutant errors. Prints a line per
+    mutation and, with --summary, appends the table as Markdown."""
     started = time.monotonic()
     real = load(None)
     # The rule's verdict on a pinned world, judged once however many mutations pin it.
@@ -373,38 +404,45 @@ def regressions(args, names, witnesses=WITNESSES, resolve=world_of):
             faults = [f"{name} does not load: {type(exc).__name__}: {exc}"]
         if mutant and not pinned:
             faults.append(f"{name} has no pinned world")
-        for witness in pinned if mutant else ():
+        for witness, wanted in pinned if mutant else ():
             try:
                 world, build = resolve(witness)
                 if witness not in on_rule:
                     on_rule[witness] = judge(world, build, real, rename=False).problems
                 if on_rule[witness]:
-                    faults.append(f"the rule is red on {witness}: {on_rule[witness][0][1]}")
-                elif not any(not exceptional for exceptional, _
-                             in judge(world, build, mutant, rename=False).problems):
+                    faults.append(f"the rule is red on {witness}: [{on_rule[witness][0][1]}] "
+                                  f"{on_rule[witness][0][2]}")
+                    continue
+                found = {prop for apart, prop, _ in
+                         judge(world, build, mutant, rename=False).problems if not apart}
+                if not found:
                     faults.append(f"green on {witness}")
+                elif wanted not in found:
+                    faults.append(f"red on {witness} for {', '.join(sorted(found))}, not for "
+                                  f"{wanted}")
             except Exception as exc:
                 status = 2
                 faults.append(f"error on {witness}: {type(exc).__name__}: {exc}")
         status = max(status, int(bool(faults)))
         rows.append((name, pinned, faults))
         print(f"- {name}: " + ("; ".join(faults) if faults else "red on " + ", ".join(
-            map(str, pinned))), flush=True)
+            f"{world} ({prop})" for world, prop in pinned)), flush=True)
     held = sum(not faults for _, _, faults in rows)
     clean = sum(not problems for problems in on_rule.values())
     state = "Stopped on error" if status == 2 else "Complete"
-    head = (f"{state}. {len(rows)} mutations: {held} red on every pinned world, "
-            f"{len(rows) - held} not. {len(on_rule)} distinct pinned worlds judged, the rule "
-            f"green on {clean}.")
+    head = (f"{state}. {len(rows)} mutations: {held} red on every pinned world for its "
+            f"property, {len(rows) - held} not. {len(on_rule)} distinct pinned worlds judged, "
+            f"the rule green on {clean}.")
     timing = f"Run time {time.monotonic() - started:.0f} s."
     print("", head, timing, sep="\n", flush=True)
     if args.summary:
         digest = hashlib.sha256(RULE.read_bytes()).hexdigest()
         lines = [f"### Property suite: mutations / regressions @ {digest[:12]}", "", head, "",
-                 "| Mutation | Pinned worlds | Verdict |", "|---|---|---|"]
-        lines.extend(f"| `{name}` | {', '.join(map(str, pinned)) or 'none'} | "
-                     + ("; ".join(faults).replace("|", "\\|") if faults
-                        else "red on every pinned world") + " |"
+                 "| Mutation | Pinned worlds (property) | Verdict |", "|---|---|---|"]
+        lines.extend(f"| `{name}` | "
+                     + (", ".join(f"{world} ({prop})" for world, prop in pinned) or "none")
+                     + " | " + ("; ".join(faults).replace("|", "\\|") if faults
+                                else "red on every pinned world") + " |"
                      for name, pinned, faults in rows)
         rebuild = [f"- `{COMMAND} --regressions --mutation {name}`"
                    for name, _, faults in rows if faults]

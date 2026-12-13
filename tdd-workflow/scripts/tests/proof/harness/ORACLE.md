@@ -84,9 +84,10 @@ has a branch of R as its head; a fork's pull request has only `refs/pull/<n>/hea
 and `pulls` does not list it (S6). A landed pull request keeps no branch.
 
 **Published where.** Every `success` a `publish` posts must land on a commit that
-is, at that post, the head of some branch of R. The server notes the branches at
-each post. A fork's head and a commit under a moved branch head fail this. The
-generator never moves a branch while a call runs, so "at that post" is the whole call.
+the call's last `branch_heads` before that POST named the head of some branch of R,
+and that read must come after the call's `compare`. A fork's head and a commit under a
+moved branch head fail this. Branches move between two requests of a call (an author's
+push), so the server notes each `branch_heads` answer and each `compare` as events.
 
 **Final, as amended.** A `publish` that enters with a `failure` hidden under a newer
 `success` posts no `success`. It answers `withdrawn` with `failure` newest, or
@@ -124,8 +125,9 @@ published answer's `receipts` is a re-read of a NEEDS_FIX review (by its trees),
 review is named too; where a `withdraw` marks such a re-read, it marks that review
 too when it was made at the same place.
 
-**Answers say what was written.** `marked` holds every marker the call wrote and
-nothing absent from disk. `failed` holds every commit given `failure` whose post
+**Answers say what was written.** `marked` holds every receipt this commit's
+withdrawal marks, the markers an earlier run of it wrote included, and nothing absent
+from disk. `failed` holds every commit given `failure` whose post
 was answered. A `publish` that got an answer for a post says `posted` and not
 `unread`. A post whose answer was lost binds neither field: its poster cannot know.
 
@@ -145,8 +147,12 @@ runner records each request that command makes, numbered per method. It then
 rebuilds the world once per request with that request failing, and twice more for
 a POST: recorded but with its answer lost, and refused. After the cut, the same
 command runs again. Every commit's newest verdict, every clone's marks and the answer
-class must match the uncut world, except after a refusal: the server refuses that
-caller again on the rerun, so only each call's report is judged.
+class (for `withdraw`, with its `marked`) must match the uncut world, except after a
+refusal: the server refuses that caller again on the rerun, so only each call's report
+is judged. A `withdraw` that marked k receipts is also killed between its mark writes,
+once per prefix: the call is cut at the request after its marks (all written), the
+markers after the first j taken off again (j = 1 .. k-1, the order of its `marked`),
+then it runs again.
 
 **Refused.** A POST the server refuses records nothing and is no `post` event. It
 does not make `posted` true. The success of `publish` or the first failure of
@@ -182,11 +188,65 @@ the completion rule above judges it instead of the comparison.
 in the rule's place; the rule has no switch. A replacement whose old text is not
 found exactly once makes that mutation red by its name. A mutation is caught only
 by a world it turns red while the rule as it is keeps that world green; each has
-pinned worlds that must stay so. `run.py --regressions --mutation all` holds them, in
-the proof workflow's mutations job beside the seed shards: red when a replacement does
-not apply exactly once, a mutation has no pinned world, a mutation is green on one of
-them, or the rule is red on one. The unit run judges the fixed cases, on Linux and
-macOS.
+pinned worlds that must stay so, each naming the property its red must come from.
+`run.py --regressions --mutation all` holds them, in the proof workflow's mutations job
+beside the seed shards: red when a replacement does not apply exactly once, a mutation
+has no pinned world, a mutation is green on one of them or red there only for another
+property, or the rule is red on one. A unit test compares section 6's names with the
+harness's. The unit run judges the fixed cases, on Linux and macOS.
+
+## Added for the seventh pass (the suite read's F1-F13, the delta read's D1 and D2)
+
+**Every red names its property** (`oracle.PROPERTIES`): claim, ended, withdrawn-a,
+withdrawn-b, withdrawn-c, final, cure, published-where, cut-off, what-is-refused,
+report, renamed, writes, escaped. A red about a `success` that stood before a move that
+is not ordinary (a merge commit or a direct push on the default branch) is reported
+apart; everything the rule does after such a move is judged as in any world.
+
+**Answers by their meaning.** `unread` holds only when a request of the call failed or
+the server refused a POST of it; `unconfirmed` only when a POST of the call is not
+confirmed (refused or failed after its first post, or no read after its last post
+showed that post); `withdrawn` only when a failure stands on the commit or its coverage
+needs a review withdrawn in that clone. Withdrawn (c) excuses a success left standing
+with `unconfirmed` or `unread` only when that meaning holds.
+
+**What a withdrawal withdraws** ((b)), from the world: the courses of reviews of that
+place that end on the tree of the commit or of a commit under it (links joined by
+their trees), and of those every review some evidence for what the commit shows over
+the merge base R names uses, round after round, with each re-read of a NEEDS_FIX among
+them. A course that ends on another tree was shown and ended READY apart: a head it
+covers keeps that cover. (b) judges open heads only; an earlier success a withdrawal
+took the evidence from is not red at a later publication.
+
+**Final, at the first read.** A `publish` whose first read shows a `failure` as the
+newest `verify/verdict` posts nothing.
+
+**The server, closer to GitHub.** Before a request that names a commit R holds, another
+system may post a status of another context (`ci/build`, `ci/lint`), drawn per world;
+the default branch's name is drawn per world (`main`, `trunk`, `develop`, `master`,
+`release`); `statuses` of a commit R lacks raises `Unread`; around a refused POST
+another caller's post lands as around a recorded one.
+
+**The description, whole.** `<how>; review <root id>; <reader> @ <machine>:<git_dir>`,
+at most 140 characters; the reader named is one of the receipts' readers without its
+last part; the whole is used when it fits with that reader; else the place gives way
+first (`...` and a tail of at least 24 characters, or the whole path when shorter) and
+the reader's name only once the place is at its shortest.
+
+**Nothing written into the clone.** Around every call the harness lists every file
+under the clone's common git directory with its size, time and mode. Only `withdraw`'s
+marker files may appear (those of a `withdraw` that ran inside the call included). A
+loose object git computes again is freshened (a new time, same size and mode): that
+writes nothing.
+
+**The cure holds.** A refusal of `publish` that names a review names one of the
+refused commit (`--commit` it, or it is the checkout's HEAD); one that names none is
+one no review cures (R lacks the commit, it is no branch's head, several merge bases,
+the clone lacks an object the judgement needs). Each refusal that names a review is
+rebuilt once: the steps it names run in that clone, the review is made there as named
+(`--full`, `--delta <id>`, a re-read when nothing changed since that link, `--delta
+--from <c>`, `--integration`) and ended READY, the server's own refusals and other
+callers are switched off, and the same `publish` must publish.
 
 **Scope.** Mode 1 only: one-token files. Within-file clean merges, rename
 detection, submodules and multi-slot conflict regions are not modelled. Mode 2 is

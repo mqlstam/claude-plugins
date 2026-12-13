@@ -1,52 +1,53 @@
-# The property suite (tdd-workflow/scripts/tests/proof) against the publish rule: its
-# whole seed range, and every mutation of INTERFACE.md section 6 on its pinned worlds,
-# when a file a world loads or runs, the script that writes the receipts it reads, the
-# suite or this file changes. The witnesses depend on the rule's logic only, so they run
-# here, on Linux; tdd-workflow-tests.yml runs on every change, on both systems, and judges
-# the fixed cases, which carry what depends on the system. A file of its own so that
-# GitHub's own path filter decides when it runs. Not a required check: a run the filter
-# skips never reports, so a required one would hold every other pull request; making it
-# required means one workflow that always runs and skips its jobs with `if:` instead.
-# No secrets; read-only token.
+# The property suite (tdd-workflow/scripts/tests/proof) against the publish rule: the seed
+# range the runner owns, and every mutation of INTERFACE.md section 6 on its pinned worlds.
+# It reports on every pull request and every push to main, so that its last job can be a
+# required check: the first job decides from the changed files whether the shards and the
+# mutations run (harness/trigger.py: a file a world loads or runs, the suite, the script
+# that writes the receipts, or this file), and the last gives the verdict either way. The
+# witnesses depend on the rule's logic only, so they run here, on Linux;
+# tdd-workflow-tests.yml runs on every change, on both systems, and judges the fixed cases,
+# which carry what depends on the system. No secrets; read-only token.
 name: tdd-workflow proof range
 
 on:
   pull_request:
-    # What a world loads or runs (RangeTriggerTest in test_proof_suite.py computes that
-    # set and is red when one is missing here), and the script that writes the receipts.
-    paths:
-      - tdd-workflow/scripts/verify_verdict.py
-      - tdd-workflow/scripts/bounded.py
-      - tdd-workflow/scripts/verify-state.py
-      - tdd-workflow/scripts/tests/proof/**
-      - .github/workflows/tdd-workflow-proof.yml
   push:
     branches: [main]
-    # What a world loads or runs (RangeTriggerTest in test_proof_suite.py computes that
-    # set and is red when one is missing here), and the script that writes the receipts.
-    paths:
-      - tdd-workflow/scripts/verify_verdict.py
-      - tdd-workflow/scripts/bounded.py
-      - tdd-workflow/scripts/verify-state.py
-      - tdd-workflow/scripts/tests/proof/**
-      - .github/workflows/tdd-workflow-proof.yml
 
 permissions:
   contents: read
 
 env:
-  # 0-490 as the generator has always built them; 491-573 every clone in several shapes;
-  # 574-672 the re-read courses, a command between two requests and S10 broken, then
-  # every family once more.
-  SEEDS: 0-672
-  # Most of the time is the 21 cut-off worlds of 405-432; eight shards put a boundary at
-  # 420, inside them, so the slowest two take about five minutes, the rest one to two
-  # (1m07 to 4m50 on GitHub at d6922bc).
+  # Eight shards: the cut-off worlds of 405-432 are most of the time, and the slowest shard
+  # took 4m50 on GitHub at d6922bc.
   SHARDS: 8
   RUNNER: tdd-workflow/scripts/tests/proof/harness/run.py
+  TRIGGER: tdd-workflow/scripts/tests/proof/harness/trigger.py
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    # A diff and an AST walk take seconds; five minutes ends a hung runner.
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      # GitHub's own checkout, pinned to the commit of v7.0.1; the whole history, so that
+      # the commit the change starts from is there to diff against.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Does the change touch a file a world loads or runs
+        id: decide
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.sha }}
+        run: python3 "$TRIGGER" "$BASE" "$HEAD" | tee -a "$GITHUB_OUTPUT"
+
   plan:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     # Splitting a range takes a second; five minutes ends a hung runner.
     timeout-minutes: 5
@@ -57,10 +58,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Shards that cover the range exactly
+      # The runner plans its own range: this file names none.
+      - name: Shards that cover the suite's range exactly
         id: plan
         run: |
-          shards=$(python3 "$RUNNER" --seeds "$SEEDS" --plan "$SHARDS")
+          shards=$(python3 "$RUNNER" --plan "$SHARDS")
           echo "$shards"
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
 
@@ -90,9 +92,12 @@ jobs:
           python3 "$RUNNER" --seeds "$SHARD" --no-cases --summary "$GITHUB_STEP_SUMMARY"
 
   mutations:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
-    # The 43 pinned worlds take 60 s on a loaded workstation, and GitHub ran the shards about
-    # 1.5 times as long as here: ten ends a hung world with room for a slow runner.
+    # The 43 pinned worlds of 23 mutations took 60 s on a loaded workstation, and GitHub ran
+    # the shards about 1.5 times as long as there: ten ends a hung world with room for a
+    # slow runner.
     timeout-minutes: 10
     steps:
       # GitHub's own checkout, pinned to the commit of v7.0.1.
@@ -100,9 +105,28 @@ jobs:
         with:
           persist-credentials: false
       # Red when a replacement does not apply exactly once, a mutation has no pinned world,
-      # a mutation is green on one of its pinned worlds, or the rule is red on one.
+      # a mutation is green on one of its pinned worlds or red there for another property
+      # than the one it names, or the rule is red on one.
       - name: Every mutation on its pinned worlds
         run: |
           python3 --version
           git --version
           python3 "$RUNNER" --regressions --mutation all --summary "$GITHUB_STEP_SUMMARY"
+
+  verdict:
+    # The one verdict, whether the jobs ran or were skipped: the check to require.
+    if: always()
+    needs: [changes, plan, seeds, mutations]
+    runs-on: ubuntu-latest
+    # Reading four results takes a second; five minutes ends a hung runner.
+    timeout-minutes: 5
+    steps:
+      # GitHub's own checkout, pinned to the commit of v7.0.1.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # Red when a job that ran failed or was cancelled, or the decision did not pass.
+      - name: Every job that ran passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 "$TRIGGER" verdict

@@ -4,7 +4,7 @@ import os
 import shutil
 from pathlib import Path
 
-from server import blobs, git, merge, tree
+from server import REFUSALS, blobs, git, merge, tree
 from world import commit, edit, review_dir
 
 
@@ -38,14 +38,14 @@ def retract(w, kind):
                 w.server.put(head, "success", "review completed")
                 w.server.actor = "reviewer"
     elif kind == "before-delta":
-        w.withdraw(a, rid)
+        w.withdraw(a)
         h = w.change(a, "post-withdrawal", {"more": "more"})
         w.review(h, start=a)
         w.publish(h)
         w.mark("withdraw-before-delta")
         return
     w.mark("withdraw-" + kind)
-    w.withdraw(a, rid)
+    w.withdraw(a)
 
 
 def user_driver(w, source):
@@ -216,8 +216,8 @@ def shallow(w):
     h = w.clean(u, x, "H")
     w.send(h, branch="feature")
     reader = w.clone("--depth=2", "--single-branch", "-b", "feature")
-    git(reader, "fetch", "-q", "--depth=1", "origin", "main:refs/remotes/origin/main")
-    assert git(reader, "merge-base", h, "origin/main") == u
+    git(reader, "fetch", "-q", "--depth=1", "origin", f"{w.server.branch}:{w.tracking}")
+    assert git(reader, "merge-base", h, w.tracking) == u
     assert git(reader, "rev-parse", "--is-shallow-repository") == "true"
     w.mark("shallow-clone")
     w.review(h, repo=reader)
@@ -267,7 +267,7 @@ def withdraw(w):
     w.mark("withdraw-identical", "withdraw-delta", "delta-apart", "different-parent")
     for head in (h, k):
         w.publish(head)
-    w.withdraw(a, first)
+    w.withdraw(a)
 
 
 def copy_clone(w, *, other_machine=False):
@@ -298,7 +298,7 @@ def copy_clone(w, *, other_machine=False):
         copy.rename(w.root / "laptop-disk")
         original.rename(w.dev)
         w.machines[w.dev] = old_machine
-    w.withdraw(a, rid)
+    w.withdraw(a)
 
 
 def old_receipt(w):
@@ -314,7 +314,7 @@ def withdrawal(w, kind):
     w.mark(kind)
     if kind == "withdraw-absent":
         assert not w.server.history.get(a)
-        w.withdraw(a, rid)
+        w.withdraw(a)
         # A refused attempt must leave the local review usable.
         w.publish(a)
         return
@@ -326,11 +326,14 @@ def withdrawal(w, kind):
         h = w.change(a, "next", {"continued": "continued"})
         w.review(h, after=rid)
         w.publish(h)
-        w.withdraw(a, rid, repo=other)
+        w.withdraw(a, repo=other)
         return
     if kind in ("withdraw-race", "withdraw-contested"):
         def intervene(commit_id, state):
-            assert commit_id == a and state == "failure"
+            if state != "failure":
+                w.server.after_post = intervene
+                return
+            assert commit_id == a
             with w.server.as_actor("colleague"):
                 w.server.put(a, "success", "published concurrently")
             w.events.append(f"colleague superseded failure on {a[:10]}")
@@ -338,7 +341,7 @@ def withdrawal(w, kind):
                 w.server.after_post = intervene
 
         w.server.after_post = intervene
-        w.withdraw(a, rid)
+        w.withdraw(a)
         return
     if kind in ("withdraw-clean-merge", "withdraw-delta-from-merge"):
         head = w.clean(a, w.on_main({"main": "main"}))
@@ -350,17 +353,17 @@ def withdrawal(w, kind):
     w.publish(head)
     if kind == "withdraw-delta-from-merge":
         fix = w.change(head, "fix", {"extra": "fix"})
-        delta = w.review(fix, start=head)
+        w.review(fix, start=head)
         w.mark("delta-from-commit", "fix")
         w.publish(fix)
-        w.withdraw(fix, rid, delta)
+        w.withdraw(fix)
         return
-    w.withdraw(head, rid)
+    w.withdraw(head)
 
 
 def publish_withdraw_race(w):
     a = w.change(w.base, "reviewed", {"topic": "topic"})
-    rid = w.review(a)
+    w.review(a)
     w.send(a, branch="feature")
     other = w.clone("-b", "feature")
 
@@ -371,7 +374,7 @@ def publish_withdraw_race(w):
             w.events.append(f"publisher read statuses on {a[:10]} before withdrawal")
             w.mark("publish-withdraw-race")
         with w.server.as_actor("reader"):
-            w.withdraw(a, rid, repo=other)
+            w.withdraw(a, repo=other)
 
     w.server.before_post = intervene
     w.publish(a)
@@ -413,9 +416,10 @@ THIRD_PASS = {
 }
 
 
-def covered_head(w):
+def covered_head(w, shape=None):
     """A head publish has something to do for: a READY review of this clone covers it."""
-    shape = w.rand.choice(["full", "chain", "clean-merge", "integration"])
+    drawn = w.rand.choice(["full", "chain", "clean-merge", "integration"])
+    shape = shape or drawn
     w.mark("covered-" + shape)
     if shape == "integration":
         base = w.on_main({"item": "initial"}, "base")
@@ -444,12 +448,14 @@ def covered_head(w):
     return h
 
 
-def cut_publish(w):
+def cut_publish(w, shape=None, move=False):
     """Cut off, then run again: publish of a covered head, maybe with a withdrawal
-    from another clone landing just before or just after publish's POST."""
-    h = covered_head(w)
+    from another clone landing just before or just after publish's POST. A fixed case names
+    the shape and the move the seeds draw."""
+    h = covered_head(w, shape)
     w.open_pull(h)
-    move = w.rand.choice([None, "before_post", "after_post"])
+    drawn = w.rand.choice([None, "before_post", "after_post"])
+    move = drawn if move is False else move
     if move:
         other = w.clone()
 
@@ -482,7 +488,7 @@ def dependants(w):
             w.review(h, start=a)
         w.mark("dependant-" + kind)
         w.publish(h)
-    return a, rid
+    return a
 
 
 def contest(w, target):
@@ -502,20 +508,20 @@ def contest(w, target):
 def cut_withdraw(w):
     """Cut off, then run again: withdraw of a published head with dependants, maybe
     with one other poster's success landing on its first failure."""
-    a, rid = dependants(w)
+    a = dependants(w)
     if w.rand.choice([True, False]):
         contest(w, a)
-    w.attempt("withdraw", lambda: w.withdraw(a, rid))
+    w.attempt("withdraw", lambda: w.withdraw(a))
 
 
 def completion(w):
     """A withdrawal is completed by the next one: a cut-off withdrawal, then a withdrawal
     of an unrelated commit in the same clone."""
-    a, rid = dependants(w)
+    a = dependants(w)
     z = w.change(w.base, "independent", {"own": "own"})
-    own = w.review(z)
+    w.review(z)
     w.publish(z)
-    w.attempt("withdraw", lambda: w.withdraw(a, rid), after=lambda: w.withdraw(z, own))
+    w.attempt("withdraw", lambda: w.withdraw(a), after=lambda: w.withdraw(z))
 
 
 def beneath(w):
@@ -590,8 +596,8 @@ def lane_withdraw(w):
     f = w.change(y, "checkout follow", {"follow": "lane-follow"})
     w.review(f, after=yid)
     w.publish(f)
-    w.withdraw(a, rid)
-    w.withdraw(y, yid, repo=lane)
+    w.withdraw(a)
+    w.withdraw(y, repo=lane)
 
 
 def lane_copies(w):
@@ -636,7 +642,7 @@ def lane_copies(w):
     w.dev.rename(w.root / "laptop-disk")
     original.rename(w.dev)
     w.machines[w.dev] = "desktop"
-    w.withdraw(a, rid, repo=lane)
+    w.withdraw(a, repo=lane)
 
 
 def symlink_place(w):
@@ -646,7 +652,7 @@ def symlink_place(w):
     link = w.link(w.dev)
     w.mark("symlink")
     a = w.change(w.base, "through the link", {"linked": "link-a"}, repo=link)
-    first = w.review(a, repo=link)
+    w.review(a, repo=link)
     w.publish(a)
     m = w.clean(a, w.on_main({"update": "link-update"}, "update"))
     w.publish(m, repo=link)
@@ -659,11 +665,11 @@ def symlink_place(w):
     lane = w.worktree(w.dev, w.base)
     lane_link = w.link(lane)
     d = w.checkout(lane, w.change(w.base, "lane behind a link", {"lane": "link-d"}, repo=lane))
-    third = w.review(d, repo=lane_link)
+    w.review(d, repo=lane_link)
     w.publish(d, repo=lane)
-    w.withdraw(a, first)
-    w.withdraw(b, second, repo=link)
-    w.withdraw(d, third, repo=lane_link)
+    w.withdraw(a)
+    w.withdraw(b, repo=link)
+    w.withdraw(d, repo=lane_link)
 
 
 def bare_place(w):
@@ -674,17 +680,17 @@ def bare_place(w):
     lane = w.worktree(bare)
     w.mark("bare-clone", "worktree")
     a = w.change(w.base, "in the bare clone", {"bare": "bare-a"}, repo=bare)
-    first = w.review(a, repo=bare)
+    w.review(a, repo=bare)
     w.publish(a, repo=lane)
     b = w.checkout(lane, w.change(w.base, "in its worktree", {"lane": "bare-b"}, repo=lane))
-    second = w.review(b, repo=lane)
+    w.review(b, repo=lane)
     w.publish(b, repo=bare)
     main = w.on_main({"update": "bare-update"}, "update")
     w.track(bare)
     m = w.clean(a, main, repo=bare)
     w.publish(m, repo=lane)
-    w.withdraw(a, first, repo=lane)
-    w.withdraw(b, second, repo=bare)
+    w.withdraw(a, repo=lane)
+    w.withdraw(b, repo=bare)
     view = w.bare_view(w.dev)
     w.mark("git-dir")
     c = w.change(w.base, "in the checkout", {"checkout": "bare-c"})
@@ -693,7 +699,7 @@ def bare_place(w):
     d = w.change(c, "through the git directory", {"view": "bare-d"}, repo=view)
     w.review(d, after=third, repo=view)
     w.publish(d)
-    w.withdraw(c, third, repo=view)
+    w.withdraw(c, repo=view)
 
 
 FIFTH_PASS = {
@@ -735,7 +741,7 @@ def course(w):
             w.mark("course-apart")
     w.publish(h)
     if w.rand.choice([True, False]):
-        w.withdraw(h, *ids)
+        w.withdraw(h)
 
 
 def reread_later(w):
@@ -747,7 +753,7 @@ def reread_later(w):
     one = w.review(a, "NEEDS_FIX")
     h = w.change(a, "fixed", {"fixed": "later-h"})
     two = w.review(h, "NEEDS_FIX", after=one)
-    three = w.review(h, "READY", after=two, reread=True)
+    w.review(h, "READY", after=two, reread=True)
     w.mark("reread-later")
     w.publish(h)
     b = w.change(w.base, "second course", {"second": "later-b"})
@@ -756,7 +762,7 @@ def reread_later(w):
     w.review(b, "READY", after=five, reread=True)
     w.mark("reread-of-reread")
     w.publish(b)
-    w.withdraw(h, one, two, three)
+    w.withdraw(h)
 
 
 def reread_astray(w):
@@ -791,21 +797,28 @@ def course_left_open(w):
     w.publish(b)
 
 
-def short_lists(w):
+def short_lists(w, listed=None):
     """S10 broken: `open_heads` reads a pull request's verdict from its last listed commit,
-    here the head's parent, which has no verdict, while the head is green. A withdrawal
-    that marks the review the head rests on must read the head's own statuses."""
+    here the head's parent, while the head is green. The parent has no verdict, or (with
+    `listed`) a success of its own or a failure another poster gave it. A withdrawal that
+    marks the review the head rests on must read the head's own statuses."""
     w.server.short_lists = True
     w.mark("short-lists")
     a = w.change(w.base, "listed", {"listed": "short-a"})
     rid = w.review(a)
+    if listed:
+        w.publish(a)
+        w.mark("listed-" + listed)
     h = w.change(a, "head", {"head": "short-h"})
     w.review(h, after=rid)
     w.publish(h)
+    if listed == "failure":
+        with w.server.as_actor("reader"):
+            w.server.put(a, "failure", "withdrawn: elsewhere")
     k = w.clean(a, w.on_main({"main": "short-main"}, "update"))
     w.mark("clean-merge")
     w.publish(k)
-    w.withdraw(k, rid)
+    w.withdraw(k)
 
 
 def between(w, outer, across):
@@ -826,14 +839,14 @@ def between(w, outer, across):
         return run
 
     a = w.change(w.base, "shared", {"shared": "between-a"})
-    rid = w.review(a)
+    w.review(a)
     if across:
         w.send(a, branch="second")
         other = w.clone("-b", "second")
         w.review(a, repo=other)
         w.mark("between-clones")
         calls = {"publish": lambda: w.publish(a, repo=other),
-                 "withdraw": lambda: w.withdraw(a, rid)}
+                 "withdraw": lambda: w.withdraw(a)}
     else:
         w.publish(a)
         main = w.on_main({"update": "between-main"}, "update")
@@ -841,7 +854,7 @@ def between(w, outer, across):
         h = w.checkout(lane, w.clean(a, main, repo=lane))
         w.mark("worktree", "clean-merge", "between-lanes")
         calls = {"publish": lambda: w.publish(h, repo=lane),
-                 "withdraw": lambda: w.withdraw(a, rid)}
+                 "withdraw": lambda: w.withdraw(a)}
     inner = "withdraw" if outer == "publish" else "publish"
 
     def waiting():
@@ -866,6 +879,310 @@ SIXTH_PASS = {
 }
 
 
+def republish_marked(w):
+    """Section 1, Withdrawn (c), at `publish`'s step 3: a branch head without a pull request
+    is green on a review that a withdrawal of another head then marks in this clone (no
+    open head, so that withdrawal leaves it green). Published again, it must not keep its
+    success: the call puts a failure back over it."""
+    a = w.change(w.base, "topic", {"topic": "again-a"})
+    first = w.review(a)
+    w.send(a, branch="topic")
+    w.publish(a, pull=False)
+    b = w.change(a, "follow", {"follow": "again-b"})
+    w.review(b, after=first)
+    w.publish(b)
+    w.withdraw(b)
+    w.mark("branch-head-without-pull")
+    w.publish(a, pull=False)
+
+
+def republish_between(w):
+    """Section 1, Withdrawn (c): the same withdrawal, run in a linked worktree by a second
+    session of the same person between two requests of the republication, before each in
+    turn: marked before the judgement the call puts the failure back at step 3, marked after
+    it the call finds its own success standing and reads the marks again. Once both have
+    ended, the head has no success."""
+    w.server.identities["session"] = w.server.actor
+    a = w.change(w.base, "topic", {"topic": "between-again-a"})
+    first = w.review(a)
+    w.send(a, branch="topic")
+    w.publish(a, pull=False)
+    b = w.change(a, "follow", {"follow": "between-again-b"})
+    w.review(b, after=first)
+    w.publish(b)
+    lane = w.worktree(w.dev, b)
+    w.mark("worktree", "branch-head-without-pull")
+    answers = {}
+
+    def outer():
+        answers["publish"] = w.publish(a, pull=False)
+        return answers["publish"]
+
+    def inner():
+        with w.server.as_actor("session"):
+            w.withdraw(b, repo=lane)
+
+    w.between("withdraw inside republish", outer, inner)
+    if w.cut:
+        # Only a withdrawal between two of its requests is the publish's to answer for:
+        # run after it, the withdrawal leaves a head with no pull request green ((b)).
+        w.marked_success(w.dev, a, answers["publish"], "both", excuse=False)
+
+
+def readback_other(w):
+    """Section 4, `unconfirmed`: another identity's success lands between publish's POST
+    and its readback, so the readback shows that one as the newest."""
+    h = w.change(w.base, "work", {"work": "other-success"})
+    w.review(h)
+
+    def other(commit_id, state):
+        with w.server.as_actor("colleague"):
+            w.server.put(commit_id, "success", "published by a colleague")
+        w.mark("readback-other-success")
+
+    w.server.after_post = other
+    w.publish(h)
+
+
+def withdraw_unfetched(w):
+    """Section 1, Withdrawn (a): said in a clone that does not hold the commit, R holds it,
+    so it gets its failure; the clone holds no review of it and marks nothing."""
+    other = w.clone()
+    a = w.change(w.base, "elsewhere", {"topic": "unfetched-a"})
+    w.review(a)
+    w.publish(a)
+    w.mark("withdraw-clone-lacks-commit")
+    w.withdraw(a, repo=other)
+
+
+def withdraw_unjudged(w):
+    """Section 1, Withdrawn (a): said in a shallow clone that holds the commit but not its
+    merge base, which therefore cannot judge it: the failure is posted, nothing is marked."""
+    a = w.change(w.base, "reviewed", {"topic": "unjudged-a"})
+    w.review(a)
+    w.publish(a)
+    w.send(a, branch="feature")
+    reader = w.clone("--depth=1", "--single-branch", "-b", "feature")
+    git(reader, "fetch", "-q", "--depth=1", "origin", f"{w.server.branch}:{w.tracking}")
+    w.mark("withdraw-base-not-judged")
+    w.withdraw(a, repo=reader)
+
+
+def refusing(w, commit, occurrence):
+    """Refuse the current caller's POST number `occurrence` on the commit, counted from
+    now, in a scope drawn apart from the history."""
+    scope = REFUSALS[w.label_rand.random() < 0.5]
+    w.server.refuse(commit, occurrence, scope)
+    w.mark("planned-" + scope.replace(" ", "-"))
+
+
+def withdraw_repost_refused(w, dependant):
+    """Section 4, Refused, and Withdrawn (a)'s second exception: another poster's success
+    follows `withdraw`'s failure once, on the named commit or on a dependent head, and the
+    server refuses the failure the call posts again at its readback. That success stays the
+    newest; the answer is `unconfirmed`, and the call goes on with its other commits."""
+    a = w.change(w.base, "reviewed", {"topic": "repost-a"})
+    rid = w.review(a)
+    w.publish(a)
+    h = w.change(a, "follow", {"later": "repost-h"})
+    w.review(h, after=rid)
+    w.publish(h)
+    target = h if dependant else a
+    contest(w, target)
+    # The withdrawal's own failure on the target is its first POST there, the re-post the second.
+    refusing(w, target, 2)
+    w.mark("repost-refused-" + ("dependant" if dependant else "named"))
+    w.withdraw(a)
+
+
+def put_back_refused(w):
+    """Section 4, Refused: `publish` finds a success over a failure and the server refuses
+    the failure it puts back. That success stays the newest; the answer is `unconfirmed`."""
+    a = w.change(w.base, "reviewed", {"topic": "put-back-a"})
+    w.review(a)
+    w.send(a)
+    with w.server.as_actor("reader"):
+        w.server.put(a, "failure", "withdrawn")
+    with w.server.as_actor("colleague"):
+        w.server.put(a, "success", "published concurrently")
+    refusing(w, a, 1)
+    w.mark("publish-over-failure", "put-back-refused")
+    w.publish(a)
+
+
+def twice_reviewed(w):
+    """Section 1, Withdrawn (b): two READY reviews of the same commit, each covering it alone.
+    Its success needs neither, yet a withdrawal marks both (round after round), and a head
+    resting on either does not stay green."""
+    a = w.change(w.base, "reviewed", {"topic": "twice-a"})
+    first = w.review(a)
+    w.review(a)
+    w.publish(a)
+    h = w.change(a, "follow", {"later": "twice-h"})
+    w.review(h, after=first)
+    w.publish(h)
+    w.mark("reviewed-twice")
+    w.withdraw(a)
+
+
+def branch_moves(w):
+    """Section 5: the pull request's branch moves (its author pushes) between two requests
+    of `publish`, before each in turn. Published where is judged at the rule's last
+    `branch_heads` before its POST, which comes after its `compare`."""
+    a = w.change(w.base, "pushed over", {"topic": "moved-a"})
+    rid = w.review(a)
+    number = w.open_pull(a)
+    later = w.change(a, "pushed", {"later": "moved-later"})
+    if w.rand.choice([True, False]):
+        w.review(later, after=rid)
+    w.send(later)
+    w.mark("branch-moves-during-publish")
+
+    def push():
+        w.server.push(number, later)
+        w.events.append(f"pr-{number} moved to {later[:10]}")
+
+    w.between("push inside publish", lambda: w.publish(a, pull=False), push)
+    w.publish(later, pull=False)
+
+
+def reread_labels(w):
+    """Section 1, Ended: a re-read only by its trees, never by its request's word. A delta
+    from where the NEEDS_FIX ended whose request says `reread` is a delta; a review shown
+    the NEEDS_FIX's diff again whose request says nothing (or `reread: false`) is a re-read;
+    one that says `reread` and was shown the work against itself settles nothing."""
+    a = w.change(w.base, "labelled", {"one": "label-a"})
+    first = w.review(a, "NEEDS_FIX")
+    b = w.change(a, "fixed", {"one": "label-b"})
+    w.review(b, after=first, label=True)
+    w.mark("reread-label-on-delta")
+    w.publish(b)
+    c = w.change(w.base, "answered", {"two": "label-c"})
+    second = w.review(c, "NEEDS_FIX")
+    w.review(c, after=second, reread=True, label=False)
+    w.mark("reread-without-label")
+    w.publish(c)
+    d = w.change(w.base, "astray", {"three": "label-d"})
+    third = w.review(d, "NEEDS_FIX")
+    e = w.change(d, "changed", {"three": "label-e"})
+    w.review(e, after=third, start=e, label=True)
+    w.mark("reread-label-astray")
+    w.publish(e)
+
+
+def withdraw_continued(w):
+    """Section 1, Withdrawn (b): the withdrawn head's course is a delta that continues a
+    READY review of the commit under it, and that commit is an open head green on that
+    review alone. The course is what the head's success needs, the READY review it continues
+    among it, so the commit under it loses its success."""
+    a = w.change(w.base, "under", {"under": "continued-a"})
+    first = w.review(a)
+    w.publish(a)
+    b = w.change(a, "over", {"over": "continued-b"})
+    w.review(b, after=first)
+    w.publish(b)
+    w.mark("withdraw-continued")
+    w.withdraw(b)
+
+
+def several_bases(w):
+    """S3 and section 5: after a merge on the default branch, a head with two merge bases
+    with its tip. Each base hides a change that lands (the head takes out again a file of
+    each side), so a judgement from the base the server names, its count not compared with
+    `ahead_by`, rests on a review that was not shown all that lands. The rule refuses it,
+    and the refusal is the named kind `several-bases`."""
+    m = w.change(w.base, "M", {"mside": "several-m"})
+    s = w.change(w.base, "W", {"wside": "several-w"})
+    d = w.clean(m, s, "D")
+    w.advance(d, "merge-on-main")
+    w.track()
+    h = w.change(w.clean(s, m, "J"), "H", {"mside": None, "wside": None, "own": "several-h"})
+    bases = sorted(git(w.dev, "merge-base", "--all", d, h).split())
+    assert len(bases) == 2
+    # S3: the server names one of them by seed; here the one the review is made from.
+    w.server.seed = bases.index(git(w.dev, "merge-base", h, w.tracking))
+    w.mark("criss-cross")
+    w.review(h)
+    w.publish(h)
+
+
+def other_context_newest(w):
+    """S7, section 4: a verdict is read in its own context. A withdrawn head whose newest
+    status is now another system's `success` is published again: its newest
+    `verify/verdict` is the failure, so the call posts nothing and answers withdrawn."""
+    a = w.change(w.base, "other", {"other": "context-a"})
+    w.review(a)
+    w.publish(a)
+    w.withdraw(a)
+    w.server.contexts = None
+    w.server.other_context(a, "ci/build", "success")
+    w.mark("other-context-newest")
+    w.publish(a)
+
+
+def reread_link_withdrawn(w):
+    """Section 1, Ended (the delta read's D1): a NEEDS_FIX review of a commit settled by a
+    re-read, the commit published; a delta that continues the same review to the commit
+    over it, published; that head withdrawn. A re-read has no place without its link, so
+    the commit under it loses its success. The withdrawal is of the cut-off class, killed
+    between its mark writes too, and run again it marks what one call marks."""
+    a = w.change(w.base, "linked", {"linked": "link-a"})
+    link = w.review(a, "NEEDS_FIX")
+    w.review(a, after=link, reread=True)
+    w.publish(a)
+    b = w.change(a, "over", {"over": "link-b"})
+    w.review(b, after=link)
+    w.publish(b)
+    w.mark("withdraw-reread-link")
+    w.attempt("withdraw", lambda: w.withdraw(b))
+
+
+def withdraw_opened_later(w):
+    """Section 1, Withdrawn (b): a branch head green on a review that the withdrawal of the
+    commit under it marks while the head has no pull request; its pull request opens
+    after. Once a withdrawal of another commit in that clone answers, no open head keeps a
+    success that needs a withdrawn review, whichever withdrawal marked it."""
+    a = w.change(w.base, "under", {"under": "opened-a"})
+    first = w.review(a)
+    w.publish(a)
+    h = w.change(a, "over", {"over": "opened-h"})
+    w.review(h, after=first)
+    w.send(h, branch="over")
+    w.publish(h, pull=False)
+    w.withdraw(a)
+    w.server.add_pull(h)
+    other = w.change(w.base, "other", {"other": "opened-o"})
+    w.review(other)
+    w.publish(other)
+    w.mark("withdraw-opened-later")
+    w.withdraw(other)
+
+
+SEVENTH_PASS = {
+    "republish-marked": republish_marked,
+    "withdraw-inside-republish": republish_between,
+    "readback-other-success": readback_other,
+    "withdraw-unfetched": withdraw_unfetched,
+    "withdraw-unjudged": withdraw_unjudged,
+    "repost-refused-named": lambda w: withdraw_repost_refused(w, False),
+    "repost-refused-dependant": lambda w: withdraw_repost_refused(w, True),
+    "put-back-refused": put_back_refused,
+    "reviewed-twice": twice_reviewed,
+    "withdraw-continued": withdraw_continued,
+    "several-bases": several_bases,
+    "other-context-newest": other_context_newest,
+    "reread-link-withdrawn": reread_link_withdrawn,
+    "withdraw-opened-later": withdraw_opened_later,
+    "branch-moves": branch_moves,
+    "reread-labels": reread_labels,
+    "short-lists-green": lambda w: short_lists(w, "success"),
+    "short-lists-red": lambda w: short_lists(w, "failure"),
+    "cut-publish-full": lambda w: cut_publish(w, "full", "before_post"),
+    "cut-publish-chain": lambda w: cut_publish(w, "chain", "after_post"),
+    "cut-publish-integration": lambda w: cut_publish(w, "integration", None),
+}
+
+
 CASES = {
     "A": linear, "B": own_squash, "intbase": shallow_integration, "legacy": legacy,
     "move": movement, "movedirect": lambda w: movement(w, True), "multi": multi,
@@ -873,5 +1190,5 @@ CASES = {
     "withdraw": withdraw, "read-A": linear, "read-B": own_squash, "read-C": compact,
     "copy-review": lambda w: retract(w, "other-clone"),
     "clone-driver": lambda w: conflict(w, driver=True),
-    **ADDITIONS, **THIRD_PASS, **FOURTH_PASS, **FIFTH_PASS, **SIXTH_PASS,
+    **ADDITIONS, **THIRD_PASS, **FOURTH_PASS, **FIFTH_PASS, **SIXTH_PASS, **SEVENTH_PASS,
 }
