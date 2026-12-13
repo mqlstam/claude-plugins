@@ -29,7 +29,7 @@ block). Only a later CHANGES_REQUESTED, a dismissal (GitHub rewrites the review'
 state to DISMISSED) or a commit pushed after the approval (the review names the
 commit it approved) voids it.
 
-    python3 agent_app.py review <PR> [-R owner/repo]   # what the owner's review says
+    python3 agent_app.py review <PR> -R owner/repo     # what the owner's review says
 """
 from __future__ import annotations
 
@@ -162,8 +162,10 @@ def read_review(pr: str, repo: str, config: AppConfig, run=subprocess.run, env: 
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) not in (2, 4) or argv[0] != "review" or (len(argv) == 4 and argv[2] not in ("-R", "--repo")):
-        print("usage: agent_app.py review <PR> [-R owner/repo]", file=sys.stderr)
+    # The repository is never left to gh: its default one need not be the one the PR is on.
+    if len(argv) != 4 or argv[0] != "review" or argv[2] not in ("-R", "--repo") \
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", argv[3]):
+        print("usage: agent_app.py review <PR> -R owner/repo", file=sys.stderr)
         return 2
     try:
         config = load_config()
@@ -173,15 +175,10 @@ def main(argv: list[str]) -> int:
     if config is None:
         print(f"no agent App on this machine ({config_path()} is absent): the owner approves with `/approve ship`")
         return 1
-    if len(argv) == 4:
-        repo = argv[3]
-    else:
-        out = subprocess.run(["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
-                             capture_output=True, text=True, timeout=GH_CALL_TIMEOUT_S)
-        repo = out.stdout.strip() if out.returncode == 0 else ""
+    repo = argv[3]
     review = read_review(argv[1], repo, config)
     if review is None:
-        print(f"the review of PR {argv[1]} in {repo or '?'} could not be read from GitHub")
+        print(f"the review of PR {argv[1]} in {repo} could not be read from GitHub")
         return 1
     print(("APPROVED: " if review.approved else "NOT APPROVED: ") + review.reason)
     return 0 if review.approved else 1

@@ -8,6 +8,9 @@ argument-hint: "[PR number or branch name]"
 # Merge
 
 Every command is one plain call with literal values. Never pipe the merge.
+`<REPO>` is the `<owner>/<name>` in `git remote get-url origin`, the repository every
+push here goes to. Every `gh` call and script below names it (`-R <REPO>`,
+`repos/<REPO>/…`, `--repo <REPO>`), so none reads gh's default repository.
 Use this merge approval throughout; do not invoke another release skill. It is
 spent by the PR becoming MERGED, never by a failed attempt, and covers the merge
 only: no deploy. Where this machine has the agent App
@@ -17,7 +20,7 @@ runs: APPROVED on exactly the head `--match-head-commit` names. A push of an upd
 in step 1 makes a new head, which that review no longer covers: report it and STOP.
 Never rewrite history or force-push.
 Read main's newest `endoxia/main-health` status with
-`gh api repos/:owner/:repo/commits/main/statuses --jq '[.[] | select(.context == "endoxia/main-health")][0] // null'`.
+`gh api repos/<REPO>/commits/main/statuses --jq '[.[] | select(.context == "endoxia/main-health")][0] // null'`.
 Print a red and whether this PR fixes it. A red main never blocks a ship or this merge; main CI checks the merged
 range and promote gates production. Report missing or pending health too. Through a
 merge queue a merge can no longer turn main red by a semantic conflict with another
@@ -26,9 +29,13 @@ PR: the queue proves the merge result before main moves.
 ## Process
 
 1. **Identify the PR.** `$ARGUMENTS` is the PR number or branch, else the current
-   branch: `gh pr view <PR-or-branch> --json number,state,headRefOid,headRefName`.
-   `<PR>`, `<SHA>` (its head) and `<BRANCH>` are written literally from here on.
-   State must be `OPEN`; otherwise STOP and report it.
+   branch (`git branch --show-current`). A number:
+   `gh pr view <number> -R <REPO> --json number,state,headRefOid,headRefName,baseRefName`.
+   A branch: `gh pr list -R <REPO> --head <branch> --base main --state open --json number,state,headRefOid,headRefName,isCrossRepository`,
+   its entry with `isCrossRepository` false (`gh pr view <branch>` would read a branch
+   named `123` as PR #123). `<PR>`, `<SHA>` (its head) and `<BRANCH>` are written
+   literally from here on. State must be `OPEN` and the base `main` (this skill lands
+   into main only); otherwise STOP and report it.
 
    **VERIFY covers the PR head, always.** `git fetch origin <BRANCH>`, then
    `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py check --commit <SHA>` must exit 0. It runs from any
@@ -41,7 +48,7 @@ PR: the queue proves the merge result before main moves.
    use the PR branch's own checkout, with a clean tree and HEAD equal to `<SHA>`.
    If this session is elsewhere, STOP and name the required checkout; never switch
    a shared branch. Then `git fetch origin main`, then
-   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py adopt-squash` (it records
+   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py adopt-squash --repo <REPO>` (it records
    the branch's own squash-merged PRs as merged when main's squash commit has the
    PR head's exact tree, so the merge does not replay them against later edits;
    exit 1 names what to fix first), then
@@ -70,12 +77,10 @@ PR: the queue proves the merge result before main moves.
    inspecting the new remote head and validating the integrated tree; never force
    the push. Keep this PR; do not create another one.
 
-   **Which landing path.** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode`
+   **Which landing path.** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode --repo <REPO>`
    reads main's active rules: `0` `merge_queue=required` → "Through the merge
    queue" below replaces steps 2 to 4; `1` `merge_queue=none` → steps 2 to 4 as
-   they stand; `2` → GitHub could not be read: report it and STOP, never guess. It
-   prints `repo=<REPO>`: every `wait-mergeable.py`, `await` and `dequeue` below takes
-   `--repo <REPO>`.
+   they stand; `2` → GitHub could not be read: report it and STOP, never guess.
 
 2. **Wait for GitHub to settle its mergeability**, in the background
    (`run_in_background: true`), and act on the completion notification (its
@@ -85,17 +90,17 @@ PR: the queue proves the merge result before main moves.
    in that window is answered "merge conflicts" for a branch without any.
    - `0` `CLEAN` / `HAS_HOOKS` → merge (3).
    - `6` `UNSTABLE` at the 180 s bound → a check that is not required is failing or
-     pending. `gh pr checks <PR>`: a check from a workflow that is disabled in the
-     Actions UI (`gh api 'repos/{owner}/{repo}/actions/workflows' --jq '.workflows[] | "\(.state)  \(.name)"'`)
+     pending. `gh pr checks <PR> -R <REPO>`: a check from a workflow that is disabled in the
+     Actions UI (`gh api 'repos/<REPO>/actions/workflows' --jq '.workflows[] | "\(.state)  \(.name)"'`)
      reflects a stale run and is ignored; otherwise name it in the report. Merge (3).
    - `3` `DIRTY` / `BEHIND` → conflicts or main moved: STOP and report.
    - `4` `BLOCKED` → a required check or review is missing: STOP and report.
      `--admin` only when the user explicitly asks to force:
-     `gh pr merge <PR> --squash --admin --match-head-commit <SHA>`. Never silently.
+     `gh pr merge <PR> -R <REPO> --squash --admin --match-head-commit <SHA>`. Never silently.
    - `5` `merge_state_wait_deadline` → report the state it names and STOP.
    - `7` → no longer open: go to (4).
 
-3. **Squash-merge:** `gh pr merge <PR> --squash --match-head-commit <SHA>`.
+3. **Squash-merge:** `gh pr merge <PR> -R <REPO> --squash --match-head-commit <SHA>`.
    No `--delete-branch`: in a worktree gh merges on GitHub, then checks out `main`
    to delete the local branch, fails with `fatal: 'main' is already used by
    worktree at …` and exits 1 after a SUCCESSFUL merge, before it reaches the
@@ -113,12 +118,12 @@ PR: the queue proves the merge result before main moves.
    separate **`/promote`**.
 
 4. **The verdict comes from the PR, never from the merge's exit code:**
-   `gh pr view <PR> --json state,mergedAt,mergeCommit --jq '{state, mergedAt, sha: .mergeCommit.oid}'`.
+   `gh pr view <PR> -R <REPO> --json state,mergedAt,mergeCommit --jq '{state, mergedAt, sha: .mergeCommit.oid}'`.
    `MERGED` is the verdict; anything else is a failed merge, and the merge
    command's output is the reason.
 
 5. **Delete the remote branch, after `MERGED` only:**
-   `gh api -X DELETE repos/:owner/:repo/git/refs/heads/<BRANCH>`. Never `main` or
+   `gh api -X DELETE repos/<REPO>/git/refs/heads/<BRANCH>`. Never `main` or
    `master`. A 422 "Reference does not exist" means the repository already deleted
    it ("Automatically delete head branches").
 
@@ -133,10 +138,10 @@ contract, with each exit, is /ship's "Land through the merge queue"
 a. `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/wait-mergeable.py <PR> --head <SHA> --queue --repo <REPO>`,
    in the background. `0` (`CLEAN` / `HAS_HOOKS` / `BEHIND`) → (b). `3` `DIRTY` →
    conflicts: prepare the PR as step 1 says, then wait again. `4` `BLOCKED` at the
-   bound → the PR's own required check or a review is missing (`gh pr checks <PR>`):
+   bound → the PR's own required check or a review is missing (`gh pr checks <PR> -R <REPO>`):
    a check still running, wait again; otherwise STOP and report. `5`, `6`, `7` → as
    in step 2.
-b. `gh pr merge <PR> --squash --match-head-commit <SHA>`: on a queue branch gh adds
+b. `gh pr merge <PR> -R <REPO> --squash --match-head-commit <SHA>`: on a queue branch gh adds
    the PR to the queue (`will be added to the merge queue for main when ready`, or
    `is already queued to merge`); any other output is a failed enqueue.
 c. `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py await <PR> --head <SHA> --slice-min 9 --repo <REPO>`

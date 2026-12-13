@@ -38,6 +38,7 @@ machine are left alone: their sessions keep their own habits.
 """
 from __future__ import annotations
 
+import functools
 import itertools
 import json
 import os
@@ -50,9 +51,10 @@ from shell_text import inert_regions, mask_inert, simple_commands
 HOME = os.path.expanduser("~")
 # Directories that hold what an agent makes for itself: a checkout or worktree there
 # is its own. `~/scratch` is the convention the repository's sweep reads; the rest
-# are the system's temporary and cache roots.
+# are the system's temporary and cache roots. Listed in any form: they are compared
+# canonically (`_canon`), so macOS's /tmp and /var/folders are their /private targets.
 SCRATCH_ROOTS = tuple(os.path.join(p, "") for p in (
-    os.path.join(HOME, "scratch"), os.path.join(HOME, ".cache"), "/tmp", "/private/tmp", "/var/folders"))
+    os.path.join(HOME, "scratch"), os.path.join(HOME, ".cache"), "/tmp", "/var/folders"))
 _CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "release-approval-gate.json")
 
 
@@ -68,7 +70,16 @@ _REMOTE_URL = re.compile(r"^\s*url\s*=\s*(\S+)", re.M)
 _REPO_NAME = re.compile(r"[:/]([\w.-]+/[\w.-]+?)(?:\.git)?/?$")
 
 
+def _canon(path: str) -> str:
+    """The one form a path takes inside the resolver: absolute, symlinks resolved. git
+    writes resolved paths into `.git` files and `commondir`; a path given by a command
+    or the harness need not be resolved (macOS's /var/folders is /private/var/folders).
+    Every comparison of checkouts and roots is made in this form."""
+    return os.path.realpath(path)
+
+
 class Checkout(NamedTuple):
+    """Both paths are canonical (`_canon`)."""
     root: str  # the working tree's top directory
     primary: str  # the working tree of the repository's primary checkout
     guarded: bool
@@ -80,8 +91,14 @@ class Checkout(NamedTuple):
         return self.root == self.primary and not _is_scratch(self.root)
 
 
+@functools.lru_cache(maxsize=4)
+def _canon_roots(roots: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(os.path.join(_canon(r), "") for r in roots)
+
+
 def _is_scratch(path: str) -> bool:
-    return os.path.join(path, "").startswith(SCRATCH_ROOTS)
+    """`path` (canonical) lies under a scratch root."""
+    return os.path.join(path, "").startswith(_canon_roots(SCRATCH_ROOTS))
 
 
 class Resolver:
@@ -101,7 +118,7 @@ class Resolver:
         return self._cache[path]
 
     def _read(self, path: str) -> Checkout | None:
-        d = os.path.abspath(path)
+        d = _canon(path)
         while True:
             dot = os.path.join(d, ".git")
             if os.path.isdir(dot):
@@ -110,11 +127,11 @@ class Resolver:
                 try:
                     with open(dot) as f:
                         gitdir = f.read().split("gitdir:", 1)[1].strip()
-                    gitdir = os.path.join(d, gitdir)
+                    gitdir = _canon(os.path.join(d, gitdir))
                     common = gitdir
                     if os.path.isfile(os.path.join(gitdir, "commondir")):
                         with open(os.path.join(gitdir, "commondir")) as f:
-                            common = os.path.normpath(os.path.join(gitdir, f.read().strip()))
+                            common = _canon(os.path.join(gitdir, f.read().strip()))
                 except (OSError, IndexError):
                     return None
                 primary = os.path.dirname(common) if os.path.basename(common) == ".git" else common
@@ -264,13 +281,18 @@ def _strip(words: list[str]) -> tuple[list[str], str | None]:
     return words[i:], moved
 
 
-def _resolve(base: str | None, path: str) -> str | None:
+def _resolve(base: str | None, path: str, logical: bool = False) -> str | None:
+    """`path` from `base`. The kernel resolves `..` after the symlink before it (`git -C
+    link/..`, `rm -r link/../x` act on the link target's parent), so `..` is kept for the
+    resolver's realpath; only the shell's own `cd`, which is logical (`cd -L`), collapses
+    it here."""
     if not path or re.search(r"[$`*?]", path) or base == _UNKNOWN:
         return None
     path = os.path.expanduser(path)
-    if os.path.isabs(path):
-        return os.path.normpath(path)
-    return os.path.normpath(os.path.join(base, path)) if base else None
+    joined = path if os.path.isabs(path) else os.path.join(base, path) if base else None
+    if joined is None:
+        return None
+    return os.path.normpath(joined) if logical else joined
 
 
 _HEREDOC_START = re.compile(r"<<(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
@@ -368,10 +390,32 @@ def _scan(text: str, start: int, inner: bool, tag: int = 0) -> tuple[str, list[s
     return "".join(out), bodies, n
 
 
-def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -> list[Cmd]:
-    """Every simple command `text` runs, in order, with the directory it runs in."""
+# Every combination of logical and physical is read for this many of a command's `cd`s
+# (16 readings); past them the rest are read all logical and all physical. Four cds that
+# each cross a link and then `..` are more than an agent's command holds.
+MIXED_CDS = 4
+
+
+class CdReading:
+    """Which `cd`s a reading takes physically (`cd -P`, `set -P`): bit i of `mask` for the
+    i-th cd met, nested readings included. `seen` counts the cds met."""
+
+    def __init__(self, mask: int = 0):
+        self.mask, self.seen = mask, 0
+
+    def physical(self) -> bool:
+        taken = bool(self.mask >> self.seen & 1)
+        self.seen += 1
+        return taken
+
+
+def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
+             reading: CdReading | None = None) -> list[Cmd]:
+    """Every simple command `text` runs, in order, with the directory it runs in, each `cd`
+    taken logically (bash's default) or physically as `reading` says."""
     if depth > 4:
         return []
+    reading = reading or CdReading()
     tag = next(_TAGS)
     text, substituted, _end = _scan(text, 0, False, tag)
     masked = mask_inert(text)
@@ -392,7 +436,8 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
         # A substitution runs first, in the directory its command runs in.
         for m in _PLACEHOLDER.finditer(text, start, end):
             if int(m.group(1)) == tag:
-                out += commands(substituted[int(m.group(2))], None if here == _UNKNOWN else here, remote, depth + 1)
+                out += commands(substituted[int(m.group(2))], None if here == _UNKNOWN else here, remote, depth + 1,
+                                reading)
         if not words:
             if sep == ")" and stack:
                 here, before = stack.pop()
@@ -406,8 +451,14 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
         prog = os.path.basename(words[0])
         if prog in ("cd", "pushd") and not remote:
             if sep not in ("|", "|&", "&") and not (k and parsed[k - 1][5] in ("|", "|&")):
-                target = next((w for w in words[1:] if w == "-" or not w.startswith("-")), "~")
-                here, before = (before if target == "-" else _resolve(here, target) or _UNKNOWN), here
+                flags = list(itertools.takewhile(lambda w: w.startswith("-") and w not in ("-", "--"), words[1:]))
+                rest = words[1 + len(flags):]
+                rest = rest[1:] if rest[:1] == ["--"] else rest
+                target = rest[0] if rest else "~"
+                physical = reading.physical()
+                new = before if target == "-" else _resolve(here, target, logical=not physical)
+                # A physical `cd` leaves the shell in the link's target, so later `..` start there.
+                here, before = (_canon(new) if new and new != _UNKNOWN and physical else new) or _UNKNOWN, here
             if sep == ")" and stack:
                 here, before = stack.pop()
             continue
@@ -446,7 +497,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
                     and k2 + 2 < len(words) and words[k2 + 1] == "run":
                 inner.append((shlex.join(words[k2 + 2:]), remote))
         for body, is_remote in inner:
-            out += commands(body, None if is_remote else run_dir, is_remote, depth + 1)
+            out += commands(body, None if is_remote else run_dir, is_remote, depth + 1, reading)
         if sep == ")" and stack:
             here, before = stack.pop()
     return out
@@ -636,7 +687,7 @@ def worktree_rm_rule(cmd: Cmd, resolver: Resolver) -> str | None:
         if not path or (os.path.islink(path) and not a.endswith("/")):
             continue
         co = resolver.checkout(path) if os.path.isdir(path) else None
-        if co and co.guarded and co.root == path:
+        if co and co.guarded and co.root == _canon(path):
             return _FORCED_REMOVAL.format(what=f"`rm {' '.join(args)}`")
     return None
 
@@ -820,7 +871,16 @@ def refusal(command: str, cwd: str | None, resolver: Resolver | None = None) -> 
         return None
     session = resolver.checkout(cwd)
     session_guarded = bool(session and session.guarded)
-    for cmd in commands(command, cwd):
+    # Whether a `cd` follows links (`cd -P`, `set -P`, `set -o physical`, and every spelling
+    # of those through flags, `cd -`, substitutions and eval) is shell state this reader
+    # does not replay: it reads each cd both ways and refuses what any combination reaches.
+    first = CdReading()
+    readings = [commands(command, cwd, reading=first)]
+    mixed = min(first.seen, MIXED_CDS)
+    readings += [commands(command, cwd, reading=CdReading(mask)) for mask in range(1, 2 ** mixed)]
+    if first.seen > mixed:
+        readings.append(commands(command, cwd, reading=CdReading(-1)))
+    for cmd in itertools.chain.from_iterable(readings):
         why = git_rule(cmd, resolver, session) or worktree_rm_rule(cmd, resolver)
         if why:
             return why

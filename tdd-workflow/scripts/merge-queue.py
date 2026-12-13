@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Whether a branch lands through GitHub's merge queue, and the wait for a queued PR.
 
-    python3 merge-queue.py mode [--repo owner/name] [--branch B]
+    python3 merge-queue.py mode --repo owner/name [--branch B]
         Exit 0, `merge_queue=required branch=<B>`: the branch's active rules include a
         `merge_queue` rule (REST `GET /repos/{o}/{r}/rules/branches/{B}`), so a PR lands
         by `gh pr merge`, which then adds it to the queue, and a push to it is refused.
@@ -38,7 +38,7 @@
         A PR not in the queue yet but with auto-merge enabled (it waits for its own
         required check before GitHub adds it) is waited for too.
 
-    python3 merge-queue.py queued <PR> [--repo owner/name]
+    python3 merge-queue.py queued <PR> --repo owner/name
         Whether the PR is in the queue or waiting to enter it (auto-merge on). Exit 0
         `queued=yes pr=<PR>`, 1 `queued=no pr=<PR>`, 2 `gh` failed. /ship reads it
         before it pushes the landing's integration of main: a push evicts a queued PR.
@@ -49,8 +49,8 @@
         cannot land under the old enqueue. Not a release: it un-queues. Exit 0 did it,
         1 nothing was queued or pending, 2 `gh` failed.
 
-`--repo` is required on `await` and `dequeue`: without it gh acts on its default
-repository, which need not be the one the PR was merged in (a fork, `gh repo
+`--repo` is required on every subcommand: without it gh acts on its default
+repository, which need not be the one the PR lives in (a fork, `gh repo
 set-default`), and a wait reported another repository's merge (landing-v2-read #3).
 
 Why the wait is sliced (release-run.py, "a release wait that cannot outlive its
@@ -163,9 +163,9 @@ def _graphql(query: str, fields: dict[str, str], ints: dict[str, str] | None = N
     return got["data"]
 
 
-def repo_info(repo: str | None, timeout: float = GH_CALL_TIMEOUT_S) -> tuple[str, str] | None:
-    """(owner/name, default branch) of `repo`, or of the checkout gh reads."""
-    got = gh_json(["repo", "view", *([repo] if repo else []), "--json", "nameWithOwner,defaultBranchRef"],
+def repo_info(repo: str, timeout: float = GH_CALL_TIMEOUT_S) -> tuple[str, str] | None:
+    """(owner/name, default branch) of `repo`."""
+    got = gh_json(["repo", "view", repo, "--json", "nameWithOwner,defaultBranchRef"],
                   timeout)
     if not isinstance(got, dict) or not got.get("nameWithOwner"):
         return None
@@ -179,7 +179,7 @@ def _split(slug: str) -> tuple[str, str]:
 
 # --- mode -------------------------------------------------------------------------
 
-def mode(repo: str | None, branch: str | None) -> tuple[int, str]:
+def mode(repo: str, branch: str | None) -> tuple[int, str]:
     info = repo_info(repo)
     if info is None:
         return 2, "merge_queue=unknown: `gh repo view` failed; STOP and report, never guess the path"
@@ -382,7 +382,7 @@ def await_merge(pr: str, head: str, repo: str, slice_s: float, until: float | No
 
 # --- queued -----------------------------------------------------------------------
 
-def queued(pr: str, repo: str | None) -> tuple[int, str]:
+def queued(pr: str, repo: str) -> tuple[int, str]:
     info = repo_info(repo)
     if info is None:
         return 2, "queued unread: `gh repo view` failed"
@@ -444,7 +444,7 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     m = sub.add_parser("mode")
-    m.add_argument("--repo")
+    m.add_argument("--repo", required=True, type=_repo, help="owner/name of the repository (origin's)")
     m.add_argument("--branch")
     a = sub.add_parser("await")
     a.add_argument("pr", type=_pr)
@@ -457,7 +457,7 @@ def main(argv: list[str]) -> int:
     a.add_argument("--poll-s", type=_bound, default=POLL_S)
     q = sub.add_parser("queued")
     q.add_argument("pr", type=_pr)
-    q.add_argument("--repo")
+    q.add_argument("--repo", required=True, type=_repo, help="owner/name of the PR's repository")
     d = sub.add_parser("dequeue")
     d.add_argument("pr", type=_pr)
     d.add_argument("--repo", required=True, type=_repo, help="owner/name of the PR's repository (as `mode` printed it)")

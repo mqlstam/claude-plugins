@@ -9,6 +9,9 @@ VERIFY runs it at READY; `/ship` runs it when the PR is missing or its marker is
 stale. Many chats do this in parallel, each for its own branch.
 
 Each command is one plain call with literal values. Stay on this branch.
+`<REPO>` is the `<owner>/<name>` in `git remote get-url origin`, the repository every
+push here goes to. Every `gh` call and script below names it (`-R <REPO>`,
+`repos/<REPO>/…`, `--repo <REPO>`), so none reads gh's default repository.
 
 **Who acts.** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/agent-github-token.py run <git push|gh pr ...>`
 runs the push and the PR text as the agent's GitHub App when this machine has one
@@ -28,7 +31,7 @@ push to main, no tag) and adds the owner as the reviewer of a PR it creates.
 
 3. **Integrate main only when GitHub reports a conflict.** Opening a PR merges
    nothing in: the merge queue builds the head on current main and proves that
-   result. Once the PR exists, read `gh pr view <PR> --json mergeable`; only on
+   result. Once the PR exists, read `gh pr view <PR> -R <REPO> --json mergeable`; only on
    `CONFLICTING` integrate main as `/ship` does (its "Integrate main" section:
    fetch, `adopt-squash`, the merge with its conventional subject, `verify-state.py
    integrate`), then push again; what runs after it is
@@ -51,13 +54,14 @@ push to main, no tag) and adds the owner as the reviewer of a PR it creates.
    - `## After release`: one `- [ ] staging:|production:|both: <step>` line per
      thing this change owes once it reaches that environment (an ops command, a
      backfill, a capability flag), or the heading alone. The session that performs
-     a step ticks it with `gh pr edit`.
+     a step ticks it with `gh pr edit <PR> -R <REPO>`.
    Use the PR title the user gave, else a conventional title.
 
 6. **Create the PR, or update the one this branch has.**
-   `gh pr view <BRANCH> --json number,state,url` tells which. No open PR:
-   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/agent-github-token.py run gh pr create --title "<title>" --body-file .claude/gate-out/pr-body.md`.
-   An open one: `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/agent-github-token.py run gh pr edit <PR> --body-file .claude/gate-out/pr-body.md`.
+   `gh pr list -R <REPO> --head <BRANCH> --state open --json number,url,isCrossRepository` tells which:
+   the entry with `isCrossRepository` false (`gh pr view <BRANCH>` would read a branch named `123` as PR #123). No open PR:
+   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/agent-github-token.py run gh pr create -R <REPO> --head <BRANCH> --title "<title>" --body-file .claude/gate-out/pr-body.md`.
+   An open one: `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/agent-github-token.py run gh pr edit <PR> -R <REPO> --body-file .claude/gate-out/pr-body.md`.
 Under the owner's standing approval for `ship` (`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release-approval-gate.py
 --status --session ${CLAUDE_SESSION_ID} --cwd "$PWD"` prints `Standing approval ON` naming ship),
 nothing waits for the owner: do steps 7 and 8, then land it at once with `/ship`
@@ -76,5 +80,5 @@ nothing waits for the owner: do steps 7 and 8, then land it at once with `/ship`
    `/ship` in this chat. Nothing merged; production stays `/promote`.
 
 Read main's newest `endoxia/main-health` status with
-`gh api repos/:owner/:repo/commits/main/statuses --jq '[.[] | select(.context == "endoxia/main-health")][0] // null'`
+`gh api repos/<REPO>/commits/main/statuses --jq '[.[] | select(.context == "endoxia/main-health")][0] // null'`
 and name a red one in the report, and whether this change fixes it. It never blocks.

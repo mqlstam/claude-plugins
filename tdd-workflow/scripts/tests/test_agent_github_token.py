@@ -6,6 +6,7 @@ most 10 minutes ahead, iss the client or app ID) and
 generating-an-installation-access-token-for-a-github-app
 (POST /app/installations/{id}/access_tokens, Bearer JWT, one hour)."""
 import base64
+import contextlib
 import importlib.util
 import io
 import json
@@ -14,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
@@ -365,12 +367,25 @@ class Fixes1223Test(Base):
                   "sys.exit(bounded.run_attached(['gh'], 2))\n")
         wrapper = subprocess.Popen([sys.executable, "-c", script], env={**os.environ, **env}, stdin=follower,
                                    stdout=follower, stderr=follower, preexec_fn=take_terminal)
+        # A terminal is read, as a real one is: on macOS an exiting session leader waits
+        # while what it wrote sits unread in the pty.
+        drain = threading.Thread(target=self.read_until_closed, args=(leader,), daemon=True)
+        drain.start()
         try:
             self.assertEqual(wrapper.wait(timeout=20), 124)
-            self.assertTrue(termios.tcgetattr(follower)[3] & termios.ECHO, "echo was left off")
+            # Asked of the leader end: once the session leader has gone, macOS answers
+            # ENOTTY on the follower.
+            self.assertTrue(termios.tcgetattr(leader)[3] & termios.ECHO, "echo was left off")
         finally:
             os.close(follower)
             os.close(leader)
+            drain.join(timeout=5)
+
+    @staticmethod
+    def read_until_closed(fd):
+        with contextlib.suppress(OSError):
+            while os.read(fd, 4096):
+                pass
 
     def test_a_background_job_at_the_bound_is_not_stopped_by_its_terminal(self):
         import fcntl
@@ -477,6 +492,17 @@ class Fixes1223Test(Base):
             os.close(follower)
             os.close(leader)
         self.assertEqual(marker.read_text(), "tty")
+
+    def test_the_freeze_reads_the_tree_until_nothing_new_is_born(self):
+        # A tree that gains a generation on each of three reads: every one is signalled.
+        import bounded
+        reads = iter([[100], [100, 101], [100, 101, 102], [100, 101, 102]])
+        sent = []
+        child = unittest.mock.Mock(pid=100)
+        with unittest.mock.patch.object(bounded, "_tree", lambda root: next(reads)), \
+                unittest.mock.patch.object(bounded.os, "kill", lambda pid, sig: sent.append((pid, sig))):
+            bounded._signal_tree(child, signal.SIGKILL)
+        self.assertEqual(sorted(p for p, sig in sent if sig == signal.SIGKILL), [100, 101, 102])
 
     def test_a_hung_openssl_is_stopped_at_its_bound(self):
         env = self.fake_on_path("openssl", "import time\ntime.sleep(20)")

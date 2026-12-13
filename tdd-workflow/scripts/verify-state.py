@@ -16,10 +16,13 @@ unchanged; editing, adding or deleting any file does not.
     verify-state.py record                 # VERIFY reached READY: from the receipt
     verify-state.py check                  # before staging: the working tree
     verify-state.py check --commit <rev>   # after committing, and before pushing
-    verify-state.py adopt-squash           # right before merging main in
+    verify-state.py adopt-squash --repo <owner/name>       # right before merging main in
     verify-state.py integrate              # right after merging main in
     verify-state.py review-marker          # the marker the PR body carries
-    verify-state.py review-covers <PR>     # /ship: the PR head is the reviewed work
+    verify-state.py review-covers <PR> --repo <owner/name> # /ship: the PR head is the reviewed work
+
+The two that read GitHub take the repository the branch was pushed to; gh reads an
+absent one as its own default repository, which need not be origin's.
 
 A verdict is the end of a review, never the author's claim. Until 1.22.0 `record` wrote
 READY for whatever the tree held; on endoxia-worker-1, 2026-11-12..12-12, 185 of 238
@@ -745,11 +748,11 @@ def is_commit(root, oid):
                           capture_output=True).returncode == 0
 
 
-def merged_prs(root, branch):
+def merged_prs(root, branch, repo):
     """This branch's merged PRs, latest merge first, as (number, head, squash), and
     a note; or None and the reason they could not be read."""
-    command = ["gh", "pr", "list", "--head", branch, "--state", "merged", "--limit", str(MERGED_PR_LIMIT),
-               "--json", "number,headRefOid,mergeCommit,mergedAt"]
+    command = ["gh", "pr", "list", "-R", repo, "--head", branch, "--state", "merged",
+               "--limit", str(MERGED_PR_LIMIT), "--json", "number,headRefOid,mergeCommit,mergedAt"]
     try:
         out = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=GH_CALL_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -771,7 +774,7 @@ def merged_prs(root, branch):
     return [(number, head, squash) for _merged, number, head, squash in prs if squash], note
 
 
-def adopt_squash(root):
+def adopt_squash(root, repo):
     """Record this branch's own squash-merged PRs as merged, so merging main in starts
     from them instead of replaying their changes against this branch's later work."""
     branch = git(root, "branch", "--show-current").decode().strip()
@@ -787,7 +790,7 @@ def adopt_squash(root):
     if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=root).returncode != 0:
         print("refused: changes are staged; commit them first, so that the adoption changes no file")
         return 1
-    prs, note = merged_prs(root, branch)
+    prs, note = merged_prs(root, branch, repo)
     if prs is None:
         print(f"adopted nothing: {note}. Merging main in may then report this branch's merged "
               "changes as conflicts")
@@ -865,10 +868,15 @@ def review_marker(root):
     return 0
 
 
-def review_covers(root, pr):
+def is_repo(text):
+    """owner/name, never empty: gh reads an absent repository as its default one."""
+    return re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", text) is not None
+
+
+def review_covers(root, pr, repo):
     """The PR's head is the reviewed work, and its marker names that verdict."""
     try:
-        out = subprocess.run(["gh", "pr", "view", pr, "--json", "state,headRefOid,body,url"], cwd=root,
+        out = subprocess.run(["gh", "pr", "view", pr, "-R", repo, "--json", "state,headRefOid,body,url"], cwd=root,
                              capture_output=True, text=True, timeout=GH_CALL_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired) as error:
         print(f"`gh pr view {pr}` did not answer ({error.__class__.__name__})")
@@ -929,12 +937,12 @@ def main(argv):
             return check_commit(root, args[2])
         if args == ["integrate"]:
             return integrate(root)
-        if args == ["adopt-squash"]:
-            return adopt_squash(root)
+        if len(args) == 3 and args[:2] == ["adopt-squash", "--repo"] and is_repo(args[2]):
+            return adopt_squash(root, args[2])
         if args == ["review-marker"]:
             return review_marker(root)
-        if len(args) == 2 and args[0] == "review-covers":
-            return review_covers(root, args[1])
+        if len(args) == 4 and args[0] == "review-covers" and args[2] == "--repo" and is_repo(args[3]):
+            return review_covers(root, args[1], args[3])
     except Refusal as refusal:
         print(f"refused: {refusal}")
         return 1
@@ -944,7 +952,7 @@ def main(argv):
         return 1
     print("usage: verify-state.py review-start --full|--delta [<review id>]|--integration | "
           "review-end <id> READY|NEEDS_FIX --reviewer <identity> | record | check [--commit <rev>] | "
-          "adopt-squash | integrate | review-marker | review-covers <PR>", file=sys.stderr)
+          "adopt-squash --repo <owner/name> | integrate | review-marker | review-covers <PR> --repo <owner/name>", file=sys.stderr)
     return 2
 
 

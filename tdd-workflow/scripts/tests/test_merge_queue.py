@@ -100,7 +100,7 @@ def run_await(gh, slice_s=540, until=None, deadline_s=None, poll_s=30):
 class ModeTest(unittest.TestCase):
     def mode(self, gh, branch=None):
         with unittest.mock.patch.object(mq, "gh_json", gh):
-            return mq.mode(None, branch)
+            return mq.mode("o/r", branch)
 
     def test_a_merge_queue_rule_is_required(self):
         gh = FakeGh([None], rules=[{"type": "pull_request"}, {"type": "merge_queue", "parameters": {}}])
@@ -228,9 +228,11 @@ class Fixes1223Test(unittest.TestCase):
         until = mq.derive_until(pr(position=1), queue(timeout_s=20280, total=1), WALL0)
         self.assertEqual(until - WALL0, 40_860)
 
-    def test_await_and_dequeue_refuse_to_run_without_repo(self):
+    def test_every_subcommand_refuses_to_run_without_repo(self):
         # gh's default repository held the same PR number, merged: 1.22.1 reported it.
-        for argv in (["await", "12", "--head", HEAD, "--slice-min", "9"], ["dequeue", "12"]):
+        # `mode` and `queued` read it too until 1.22.4.
+        for argv in (["await", "12", "--head", HEAD, "--slice-min", "9"], ["dequeue", "12"], ["queued", "12"],
+                     ["mode"], ["mode", "--branch", "main"]):
             gh = FakeGh([pr(state="MERGED", queued=False, merge=M)])
             with unittest.mock.patch.object(mq, "gh_json", gh), \
                     unittest.mock.patch("sys.stderr", io.StringIO()), \
@@ -367,7 +369,8 @@ class Fixes1223Test(unittest.TestCase):
         self.assertNotIn("enqueue-unread", line)
 
     def test_an_empty_repo_is_refused(self):
-        for argv in (["await", "12", "--head", HEAD, "--slice-min", "9", "--repo", ""], ["dequeue", "12", "--repo", ""]):
+        for argv in (["await", "12", "--head", HEAD, "--slice-min", "9", "--repo", ""], ["dequeue", "12", "--repo", ""],
+                     ["queued", "12", "--repo", ""], ["mode", "--repo", ""]):
             gh = FakeGh([pr(state="MERGED", queued=False, merge=M)])
             with unittest.mock.patch.object(mq, "gh_json", gh), \
                     unittest.mock.patch("sys.stderr", io.StringIO()), \
@@ -425,7 +428,7 @@ class DequeueTest(unittest.TestCase):
 class QueuedTest(unittest.TestCase):
     def queued(self, gh):
         with unittest.mock.patch.object(mq, "gh_json", gh):
-            return mq.queued("12", None)
+            return mq.queued("12", "o/r")
 
     def test_in_the_queue_or_waiting_to_enter_it(self):
         self.assertEqual(self.queued(FakeGh([pr()])), (0, "queued=yes pr=12"))
@@ -497,7 +500,7 @@ class SkillContractTest(unittest.TestCase):
             text = self.skill(name)
             queue = text[text.index("Through the merge queue" if name == "merge" else "## Land through the merge queue"):]
             self.assertIn("wait-mergeable.py <PR> --head <SHA> --queue", queue, name)
-            self.assertIn("`gh pr merge <PR> --squash --match-head-commit <SHA>`", queue, name)
+            self.assertIn("`gh pr merge <PR> -R <REPO> --squash --match-head-commit <SHA>`", queue, name)
             self.assertIn("merge-queue.py await <PR> --head <SHA> --slice-min 9", queue, name)
             self.assertIn("merge-queue.py dequeue <PR>", queue, name)
             self.assertNotIn("gh pr merge <PR> --auto", queue, name)
@@ -532,8 +535,8 @@ class SkillContractTest(unittest.TestCase):
         text = self.skill("quickship")
         self.assertIn("release-actions: push-main | merge", text)
         self.assertIn("git push origin HEAD:refs/heads/quickship/<S>", text)
-        self.assertIn("gh pr create --base main --head quickship/<S>", text)
-        self.assertIn("gh pr merge <PR> --squash --match-head-commit <C>", text)
+        self.assertIn("gh pr create -R <REPO> --base main --head quickship/<S>", text)
+        self.assertIn("gh pr merge <PR> -R <REPO> --squash --match-head-commit <C>", text)
         self.assertIn("`<P>` is `<M>`", text)
         self.assertIn("Only main, in the primary checkout.", text)
 

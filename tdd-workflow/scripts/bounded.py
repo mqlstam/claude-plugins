@@ -51,6 +51,10 @@ REAP_S = 5
 # kill it serves.
 PS_TIMEOUT_S = 10
 
+# Reads of the tree at the bound, at most: far beyond any command's depth (see
+# _signal_tree), and each read is milliseconds.
+FREEZE_PASSES = 16
+
 _PR_SET_PDEATHSIG = 1
 
 
@@ -134,15 +138,24 @@ def _terminal_kept():
 
 
 def _signal_tree(child: subprocess.Popen, sig: int) -> None:
-    """Freeze the child's tree, read it again for what was born meanwhile, then signal
+    """Freeze the child's tree, reading it again for what was born meanwhile, then signal
     every process in it (a frozen one is let go on to receive a signal it can handle)."""
     frozen: list[int] = []
-    for _ in range(2):
-        for pid in _tree(child.pid):
-            if pid not in frozen:
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.kill(pid, signal.SIGSTOP)
-                    frozen.append(pid)
+    seen: set[int] = set()  # read once, frozen or not (one that cannot be signalled is not retried)
+    # A frozen process forks no more, but one born between a read and its freeze is
+    # still running and may fork in turn: read again until a pass freezes nothing new.
+    # Each pass freezes at least one generation, and a command's tree (git, its ssh, a
+    # hook and what it runs) is a few deep; FREEZE_PASSES ends a tree that forks faster
+    # than it is read, after which what was frozen is killed and the rest is not.
+    for _ in range(FREEZE_PASSES):
+        new = [pid for pid in _tree(child.pid) if pid not in seen]
+        seen.update(new)
+        for pid in new:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGSTOP)
+                frozen.append(pid)
+        if not new:
+            break
     for pid in frozen:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.kill(pid, sig)

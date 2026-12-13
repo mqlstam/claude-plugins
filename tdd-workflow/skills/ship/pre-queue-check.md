@@ -5,6 +5,10 @@ where main requires the merge queue, **the queue's required check, which is the
 proof**. Through the queue, landing runs that same check once more, on the PR merged
 with current main. Nothing is dispatched for a PR head.
 
+`<REPO>` is the `<owner>/<name>` in `git remote get-url origin`, the repository every
+push here goes to. Every `gh` call and script below names it (`-R <REPO>`,
+`repos/<REPO>/…`, `--repo <REPO>`), so none reads gh's default repository.
+
 ## 1. Which command
 
 Read this checkout's own `package.json` (never a remote branch's):
@@ -37,7 +41,8 @@ body's validation evidence names the command, the commit it ran on and its resul
 
 ## 3. Integrating main
 
-Read `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode` once for the landing.
+Read `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode --repo <REPO>` once for the
+landing.
 
 - **Through the merge queue** (`0` `merge_queue=required`): landing integrates main
   once, when the head lacks current main, and runs the check of section 1 on that

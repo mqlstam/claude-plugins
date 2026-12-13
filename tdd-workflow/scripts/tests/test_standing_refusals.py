@@ -34,7 +34,12 @@ class Checkouts(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.mkdtemp()
+        # Everything is built under a symlink to the real directory, as macOS's temp
+        # directory is (/var/folders -> /private/var/folders): git writes the resolved
+        # form into `.git` files, a command names the other.
+        cls.real = tempfile.mkdtemp()
+        cls.tmp = cls.real + ".link"
+        os.symlink(cls.real, cls.tmp)
         home = os.path.join(cls.tmp, "home")
         cls.primary = os.path.join(home, "Endoxia")
         cls.lane = os.path.join(home, ".t3", "worktrees", "Endoxia", "lane")
@@ -58,7 +63,8 @@ class Checkouts(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         sr.SCRATCH_ROOTS = cls.saved
-        shutil.rmtree(cls.tmp)
+        os.unlink(cls.tmp)
+        shutil.rmtree(cls.real)
 
     def refusal(self, command, cwd=None):
         return sr.refusal(command, cwd or self.lane, sr.Resolver(GUARDED))
@@ -81,14 +87,86 @@ class PrimaryCheckoutTest(Checkouts):
     def test_the_checkouts_are_read_from_git_files(self):
         r = sr.Resolver(GUARDED)
         lane, own, clone, primary = (r.checkout(p) for p in (self.lane, self.own, self.clone, self.primary))
-        self.assertEqual((lane.root, lane.primary, lane.guarded), (self.lane, self.primary, True))
+        real = os.path.realpath
+        self.assertEqual((lane.root, lane.primary, lane.guarded), (real(self.lane), real(self.primary), True))
+        self.assertEqual(primary.root, real(self.primary), "one form for the path given and what git wrote")
         self.assertTrue(primary.is_primary)
         self.assertFalse(lane.is_primary or own.is_primary)
         self.assertFalse(clone.is_primary, "a separate clone under a scratch root is no one else's primary")
         self.assertTrue(clone.guarded, "an scp-style remote names the repository too")
         self.assertFalse(r.checkout(self.other).guarded)
         os.makedirs(os.path.join(self.primary, "packages", "core"), exist_ok=True)
-        self.assertEqual(r.checkout(os.path.join(self.primary, "packages", "core")).root, self.primary)
+        self.assertEqual(r.checkout(os.path.join(self.primary, "packages", "core")).root, real(self.primary))
+
+    def test_the_agents_own_clone_by_its_resolved_path_is_its_own(self):
+        r = sr.Resolver(GUARDED)
+        # The agent's own clone named by its resolved path is still under the scratch root
+        # (named through the link): its own, and no one's primary. Before: a refusal there.
+        self.assertFalse(r.checkout(os.path.realpath(self.clone)).is_primary)
+        self.allowed("git switch -c x", cwd=os.path.realpath(self.clone))
+
+    def test_the_primary_reached_through_a_scratch_link_is_still_the_primary(self):
+        # Before: a missed refusal.
+        r = sr.Resolver(GUARDED)
+        link = os.path.join(os.path.dirname(self.clone), "primary-link")
+        os.symlink(self.primary, link)
+        try:
+            self.assertTrue(r.checkout(link).is_primary)
+            self.refused("git switch main", cwd=link, word="primary checkout")
+            self.refused(f"rm -rf {self.lane}/", cwd=link)
+            self.refused(f"rm -rf {os.path.realpath(self.lane)}", cwd=link)
+        finally:
+            os.unlink(link)
+
+    def test_dot_dot_after_a_symlink_is_taken_where_the_kernel_takes_it(self):
+        # `link` points into the primary checkout; `link/..` is then the primary's
+        # `packages`, not `link`'s own parent (git -C and rm resolve the link first).
+        os.makedirs(os.path.join(self.primary, "packages", "core"), exist_ok=True)
+        link = os.path.join(self.tmp, "home", "core-link")
+        os.symlink(os.path.join(self.primary, "packages", "core"), link)
+        try:
+            self.refused(f"git -C {link}/.. switch main", cwd=self.lane, word="primary checkout")
+            self.refused(f"rm -rf {link}/../..", cwd=self.lane)
+            self.refused("git -C ../.. switch main", cwd=link, word="primary checkout")
+            # A cd is logical or physical by shell state (`cd -P`, `set -P`, `set -euo physical`)
+            # that reaches through `cd -`, substitutions and eval. The guard reads the command
+            # both ways, so every spelling that can end in the link's target is refused, the
+            # plain logical one included (it ends in `home`, which costs only that refusal).
+            for command in (f"cd -P {link}/.. && git switch main", f"cd -LP {link}/.. && git switch main",
+                            f"set -P; cd {link}/.. && git switch main",
+                            f"set -euo physical; cd {link}/.. && git switch -c topic",
+                            f"cd -P {link} && cd .. && git switch main",
+                            f"cd {link} && cd .. && cd -P - && cd .. && git switch -c topic",
+                            f"set -P; result=$(cd {link}/.. && git switch -c topic)",
+                            f"set -P; eval 'cd {link}/.. && git switch -c topic'",
+                            f"cd {link}/.. && git switch main"):
+                self.refused(command, cwd=self.lane, word="primary checkout")
+            # Reading both ways refuses nothing new where no link leads elsewhere.
+            for command in (f"cd -P {self.lane} && git switch main", f"set -P; cd {self.lane} && git switch main",
+                            f"set args -P; cd {self.lane} && git switch main"):
+                self.allowed(command, cwd=self.lane)
+        finally:
+            os.unlink(link)
+
+    def test_each_cd_is_read_both_ways_in_every_combination(self):
+        # pkg/.. is the primary only physically, vendor/.. is the primary only logically:
+        # neither all-logical nor all-physical ends there; `cd -P pkg/.. && cd vendor/..` does.
+        os.makedirs(os.path.join(self.primary, "packages"), exist_ok=True)
+        pkg, vendor = os.path.join(self.lane, "pkg"), os.path.join(self.primary, "vendor")
+        os.symlink(os.path.join(self.primary, "packages"), pkg)
+        os.symlink(self.other, vendor)
+        try:
+            self.refused("cd -P pkg/.. && cd vendor/.. && git switch -c topic", cwd=self.lane,
+                         word="primary checkout")
+            self.refused("cd -P pkg/.. && bash -c 'cd vendor/.. && git switch -c topic'", cwd=self.lane,
+                         word="primary checkout")
+        finally:
+            os.unlink(pkg)
+            os.unlink(vendor)
+
+    def test_a_cd_back_to_an_unknown_directory_still_reads_the_rest(self):
+        self.refused(f"cd $HOME && cd - && cd - && git -C {self.primary} switch -c topic", cwd=self.lane,
+                     word="primary checkout")
 
     def test_moving_or_discarding_in_the_primary_checkout_is_refused(self):
         for command in ("git switch -c hotfix/x abc123", "git switch main", "git checkout -b x",

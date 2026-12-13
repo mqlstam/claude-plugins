@@ -171,7 +171,7 @@ class DirectReleaseTest(unittest.TestCase):
 class ReleaseRedesignContractTest(unittest.TestCase):
     def test_version_and_no_retired_mechanisms(self):
         manifest = json.loads(read(os.path.join(ROOT, ".claude-plugin", "plugin.json")))
-        self.assertEqual(manifest["version"], "1.22.3")
+        self.assertEqual(manifest["version"], "1.22.4")
         for relative in ("skills/ship/SKILL.md", "skills/ship/generic.md", "skills/merge/SKILL.md", "skills/quickship/SKILL.md",
                          "skills/feature/phases/04-verify.md", "skills/refactor/phases/05-verify.md",
                          "skills/tdd-methodology/SKILL.md",
@@ -189,12 +189,12 @@ class ReleaseRedesignContractTest(unittest.TestCase):
         self.assertIn("--reason", text)
         self.assertNotIn("--force-with-lease", text)
         self.assertNotIn("git rebase", text)
-        self.assertIn("gh pr merge <PR> --squash --match-head-commit <SHA>", text)
+        self.assertIn("gh pr merge <PR> -R <REPO> --squash --match-head-commit <SHA>", text)
 
     def test_a_branch_adopts_its_own_squash_merged_prs_before_merging_main(self):
         # PR #1422: 82 conflicted paths, 80 of them the branch's squash-merged #1397
         # replayed against its own later edits.
-        adopt = "python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py adopt-squash"
+        adopt = "python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py adopt-squash --repo <REPO>"
         for name in ("ship", "merge"):
             text = skill(name)
             self.assertIn(adopt, commands(text), name)
