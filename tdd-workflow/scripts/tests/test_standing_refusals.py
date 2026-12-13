@@ -128,18 +128,22 @@ class PrimaryCheckoutTest(Checkouts):
             self.refused(f"git -C {link}/.. switch main", cwd=self.lane, word="primary checkout")
             self.refused(f"rm -rf {link}/../..", cwd=self.lane)
             self.refused("git -C ../.. switch main", cwd=link, word="primary checkout")
-            # The shell's own cd is logical: `cd link/..` is the link's own parent.
-            self.allowed(f"cd {link}/.. && git switch main", cwd=self.lane)
-            # ...unless it is physical: `cd -P`, or every cd after `set -P`, ends in the target.
+            # A cd is logical or physical by shell state (`cd -P`, `set -P`, `set -euo physical`)
+            # that reaches through `cd -`, substitutions and eval. The guard reads the command
+            # both ways, so every spelling that can end in the link's target is refused, the
+            # plain logical one included (it ends in `home`, which costs only that refusal).
             for command in (f"cd -P {link}/.. && git switch main", f"cd -LP {link}/.. && git switch main",
                             f"set -P; cd {link}/.. && git switch main",
-                            f"set -o physical; cd {link}/.. && git switch main",
-                            f"cd -P {link} && cd .. && git switch main"):
+                            f"set -euo physical; cd {link}/.. && git switch -c topic",
+                            f"cd -P {link} && cd .. && git switch main",
+                            f"cd {link} && cd .. && cd -P - && cd .. && git switch -c topic",
+                            f"set -P; result=$(cd {link}/.. && git switch -c topic)",
+                            f"set -P; eval 'cd {link}/.. && git switch -c topic'",
+                            f"cd {link}/.. && git switch main"):
                 self.refused(command, cwd=self.lane, word="primary checkout")
-            for command in (f"cd -PL {link}/.. && git switch main",
-                            f"(set -P); cd {link}/.. && git switch main",
-                            f"set -P; set +P; cd {link}/.. && git switch main",
-                            f"set -- -P; cd {link}/.. && git switch main"):
+            # Reading both ways refuses nothing new where no link leads elsewhere.
+            for command in (f"cd -P {self.lane} && git switch main", f"set -P; cd {self.lane} && git switch main",
+                            f"set args -P; cd {self.lane} && git switch main"):
                 self.allowed(command, cwd=self.lane)
         finally:
             os.unlink(link)

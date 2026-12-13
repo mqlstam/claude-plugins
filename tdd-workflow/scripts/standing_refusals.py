@@ -390,8 +390,10 @@ def _scan(text: str, start: int, inner: bool, tag: int = 0) -> tuple[str, list[s
     return "".join(out), bodies, n
 
 
-def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -> list[Cmd]:
-    """Every simple command `text` runs, in order, with the directory it runs in."""
+def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
+             physical: bool = False) -> list[Cmd]:
+    """Every simple command `text` runs, in order, with the directory it runs in, every `cd`
+    taken logically (bash's default) or, with `physical`, as `cd -P` takes it."""
     if depth > 4:
         return []
     tag = next(_TAGS)
@@ -406,20 +408,20 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
         words, moved = _strip(words)
         parsed.append((words, redirects, moved, start, end, sep))
     out: list[Cmd] = []
-    here, before = cwd, cwd
-    # `set -P` (`set -o physical`): every later `cd` resolves links, as `cd -P` does.
-    physical = False
-    stack: list[tuple[str | None, str | None, bool]] = []
+    here = _canon(cwd) if physical and cwd and cwd != _UNKNOWN else cwd
+    before = here
+    stack: list[tuple[str | None, str | None]] = []
     for k, (words, redirects, moved, start, end, sep) in enumerate(parsed):
         if k and parsed[k - 1][5] == "(":
-            stack.append((here, before, physical))
+            stack.append((here, before))
         # A substitution runs first, in the directory its command runs in.
         for m in _PLACEHOLDER.finditer(text, start, end):
             if int(m.group(1)) == tag:
-                out += commands(substituted[int(m.group(2))], None if here == _UNKNOWN else here, remote, depth + 1)
+                out += commands(substituted[int(m.group(2))], None if here == _UNKNOWN else here, remote, depth + 1,
+                                physical)
         if not words:
             if sep == ")" and stack:
-                here, before, physical = stack.pop()
+                here, before = stack.pop()
             continue
         pipe_to: list[list[str]] = []
         j = k
@@ -428,29 +430,17 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
             if parsed[j][0]:
                 pipe_to.append(parsed[j][0])
         prog = os.path.basename(words[0])
-        in_place = sep not in ("|", "|&", "&") and not (k and parsed[k - 1][5] in ("|", "|&"))
-        if prog == "set" and in_place:
-            for i, w in enumerate(words[1:], 1):
-                if w in ("-", "--"):
-                    break  # positional parameters follow
-                if re.fullmatch(r"[-+][a-zA-Z]*P[a-zA-Z]*", w):
-                    physical = w[0] == "-"
-                elif w in ("-o", "+o") and words[i + 1:i + 2] == ["physical"]:
-                    physical = w == "-o"
         if prog in ("cd", "pushd") and not remote:
-            if in_place:
+            if sep not in ("|", "|&", "&") and not (k and parsed[k - 1][5] in ("|", "|&")):
                 flags = list(itertools.takewhile(lambda w: w.startswith("-") and w not in ("-", "--"), words[1:]))
                 rest = words[1 + len(flags):]
                 rest = rest[1:] if rest[:1] == ["--"] else rest
                 target = rest[0] if rest else "~"
-                phys = physical
-                for c in "".join(f[1:] for f in flags):
-                    phys = True if c == "P" else False if c == "L" else phys
-                new = before if target == "-" else _resolve(here, target, logical=not phys)
+                new = before if target == "-" else _resolve(here, target, logical=not physical)
                 # A physical `cd` leaves the shell in the link's target, so later `..` start there.
-                here, before = (_canon(new) if new and phys and target != "-" else new) or _UNKNOWN, here
+                here, before = (_canon(new) if new and physical else new) or _UNKNOWN, here
             if sep == ")" and stack:
-                here, before, physical = stack.pop()
+                here, before = stack.pop()
             continue
         if here == _UNKNOWN:
             run_dir = None
@@ -487,9 +477,9 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
                     and k2 + 2 < len(words) and words[k2 + 1] == "run":
                 inner.append((shlex.join(words[k2 + 2:]), remote))
         for body, is_remote in inner:
-            out += commands(body, None if is_remote else run_dir, is_remote, depth + 1)
+            out += commands(body, None if is_remote else run_dir, is_remote, depth + 1, physical)
         if sep == ")" and stack:
-            here, before, physical = stack.pop()
+            here, before = stack.pop()
     return out
 
 
@@ -861,7 +851,10 @@ def refusal(command: str, cwd: str | None, resolver: Resolver | None = None) -> 
         return None
     session = resolver.checkout(cwd)
     session_guarded = bool(session and session.guarded)
-    for cmd in commands(command, cwd):
+    # Whether a `cd` follows links (`cd -P`, `set -P`, `set -o physical`, and every spelling
+    # of those through flags, `cd -`, substitutions and eval) is shell state this reader
+    # does not replay: it reads the command both ways and refuses what either way reaches.
+    for cmd in commands(command, cwd) + commands(command, cwd, physical=True):
         why = git_rule(cmd, resolver, session) or worktree_rm_rule(cmd, resolver)
         if why:
             return why
