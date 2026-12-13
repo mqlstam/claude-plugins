@@ -311,8 +311,10 @@ class _ForgeOverHttp:
     def __init__(self, server, repo="o/r"):
         self.server, self.repo, self.refuse = server, repo, lambda commit, state: None
         # The commit GitHub lists last for a pull request (`commits(last:1)`): its head
-        # when S10 holds; a test may name another commit of it.
+        # when S10 holds; a test may name another commit of it, or none (None). Its head
+        # (`headRefOid`) likewise: a test may answer none.
         self.listed = lambda pr: pr.get("commit", pr["head"])
+        self.head = lambda pr: pr["head"]
         self.prefix = f"{vv.API_BASE}/repos/{repo}"
 
     @staticmethod
@@ -328,10 +330,11 @@ class _ForgeOverHttp:
                 nodes = []
                 for pr in s.open_heads():
                     listed = self.listed(pr)
-                    state = s.verdict(listed)
-                    nodes.append({"number": pr["number"], "headRefOid": pr["head"], "commits": {"nodes": [{
-                        "commit": {"oid": listed,
-                                   "status": {"context": {"state": state.upper()}} if state else None}}]}})
+                    state = s.verdict(listed) if listed else None
+                    commits = [{"commit": {"oid": listed,
+                                           "status": {"context": {"state": state.upper()}} if state else None}}]
+                    nodes.append({"number": pr["number"], "headRefOid": self.head(pr),
+                                  "commits": {"nodes": commits if listed else []}})
                 return _FakeHTTPResponse({"data": {"repository": {"pullRequests": {
                     "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}})
             if method == "POST" and url.startswith(f"{self.prefix}/statuses/"):
@@ -375,8 +378,9 @@ class OpenHeadsTest(unittest.TestCase):
         """F3: `withdraw` reads each open pull request's verdict from the commit GitHub lists
         last for it. When that is another commit than the head (a pull request past GitHub's
         commit list), the head's own statuses decide: a green head losing its review is
-        failed, never passed over as "not green". An answer without the listed commit is
-        unread (INTERFACE §4 `open_heads`, S10)."""
+        failed, never passed over as "not green", also when the answer names no listed commit
+        (the delta read's Q1). Only an answer without its head is unread (INTERFACE §4
+        `open_heads`, S10; landing-v2.md section 8)."""
 
         def setting(w: World):
             a = w.change(w.base, "A", {"f": "v1"})
@@ -398,25 +402,24 @@ class OpenHeadsTest(unittest.TestCase):
             self.assertEqual(w.server.verdict(h), "failure")
 
         def listed_commit_missing(w: World):
-            a, h, _forge = setting(w)
+            a, h, forge = setting(w)
+            forge.listed = lambda pr: None
+            answer = vs.withdraw(str(w.dev), a, "defect", vv.GitHubServer("o/r", "tok", urlopen=forge),
+                                 machine="desktop")
+            self.assertEqual(answer["outcome"], "withdrawn", answer)
+            self.assertIn(h, answer["failed"])
+            self.assertEqual(w.server.verdict(h), "failure")
 
-            class Answer:
-                def __init__(self, server):
-                    self.server = server
-
-                def __getattr__(self, name):
-                    return getattr(self.server, name)
-
-                def open_heads(self):
-                    return [{key: value for key, value in pr.items() if key != "commit"}
-                            for pr in self.server.open_heads()]
-
-            answer = vs.withdraw(str(w.dev), a, "defect", Answer(w.server), machine="desktop")
+        def head_missing(w: World):
+            a, h, forge = setting(w)
+            forge.head = lambda pr: None
+            answer = vs.withdraw(str(w.dev), a, "defect", vv.GitHubServer("o/r", "tok", urlopen=forge),
+                                 machine="desktop")
             self.assertEqual(answer["outcome"], "unread", answer)
-            self.assertIn("without its head or the commit its verdict was read from", answer["reason"])
+            self.assertIn("without its head", answer["reason"])
             self.assertEqual(w.server.verdict(h), "success")
 
-        for flow in (listed_is_another_commit, listed_commit_missing):
+        for flow in (listed_is_another_commit, listed_commit_missing, head_missing):
             with self.subTest(flow=flow.__name__):
                 _run_world(flow)
 

@@ -2760,22 +2760,19 @@ def withdraw(
                 seen_heads: set[str] = {commit}
                 for entry in open_prs:
                     head_oid, listed = entry.get("head"), entry.get("commit")
-                    if not (_is_full_oid(head_oid) and _is_full_oid(listed)):
+                    if not _is_full_oid(head_oid):
                         return reply(
                             "unread",
                             marked=marked_written,
                             failed=failed,
-                            msg=(
-                                f"open_heads answered pull request #{entry.get('number')} without its "
-                                "head or the commit its verdict was read from"
-                            ),
+                            msg=f"open_heads answered pull request #{entry.get('number')} without its head",
                         )
                     if head_oid in seen_heads:
                         continue
                     verdict = entry.get("verdict")
                     if listed != head_oid:
                         # The verdict was read from another commit of the pull request (S10
-                        # broken): the head's own statuses decide, never "not green".
+                        # broken), or from none: the head's own statuses decide, never "not green".
                         try:
                             newest = _newest_verdict_status(server.statuses(head_oid))
                         except Exception as exc:
