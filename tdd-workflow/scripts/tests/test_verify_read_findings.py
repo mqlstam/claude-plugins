@@ -7,6 +7,8 @@ import http.server
 import io
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -535,6 +537,58 @@ class CureTest(unittest.TestCase):
         for flow in (a_chain_below_a_covered_merge, an_uncovered_head, a_behind_clone):
             with self.subTest(flow.__name__):
                 _run_world(flow)
+
+
+class LinkedWorktreeTest(unittest.TestCase):
+    def test_publish_in_a_linked_worktree_takes_its_own_head(self):
+        """A linked worktree of the clone, its HEAD another commit than the main checkout's:
+        `publish` without a commit, run inside it, judges and posts on the worktree's HEAD
+        with a review made through the main checkout; `review-start` there reads the
+        worktree's tree on the worktree's HEAD. The receipts live in the common directory."""
+
+        def cli(cwd, *args):
+            result = subprocess.run([sys.executable, str(HERE.parent / "verify-state.py"), *args],
+                                    cwd=cwd, capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout
+
+        def reviewed(cwd, *args):
+            rid = re.search(r"^review ([0-9a-f]{16}) ", cli(cwd, "review-start", *args), re.M).group(1)
+            cli(w.dev, "review-end", rid, "READY", "--reviewer", "native")  # ended through the main checkout
+            return rid
+
+        def flow(world: World):
+            nonlocal w
+            w = world
+            main_head = hgit(w.dev, "rev-parse", "HEAD")
+            first = w.change(w.base, "H1", {"f": "worktree-1"})
+            tree_dir = w.root / "linked"
+            hgit(w.dev, "worktree", "add", "-q", "--detach", str(tree_dir), first)
+            w.send(first, branch="linked")
+
+            # A review made through the main checkout, of the worktree's commit.
+            reviewed(w.dev, "--full", "--commit", first)
+            code, lines = vv.publish_cli(str(tree_dir), None, server=w.server, repo="o/r", machine=None)
+            self.assertEqual(code, 0, lines)
+            self.assertEqual(w.server.verdict(first), "success")
+            self.assertIsNone(w.server.verdict(main_head))
+
+            # review-start inside the worktree: its tree, its HEAD.
+            (tree_dir / "f").write_text("worktree-2\n")
+            rid = reviewed(tree_dir, "--full")
+            request = json.loads((w.dev / ".git" / "verify-reviews" / f"{rid}.json").read_text())
+            self.assertEqual(request["head"], first)
+            hgit(tree_dir, "commit", "-q", "-am", "H2")
+            second = hgit(tree_dir, "rev-parse", "HEAD")
+            self.assertEqual(request["tree"], htree(tree_dir, second))
+            self.assertNotEqual(request["tree"], htree(w.dev, main_head))
+            w.send(second, branch="linked")
+            code, lines = vv.publish_cli(str(tree_dir), None, server=w.server, repo="o/r", machine=None)
+            self.assertEqual(code, 0, lines)
+            self.assertEqual(w.server.verdict(second), "success")
+
+        w = None
+        _run_world(flow)
 
 
 class DepthLimitTest(unittest.TestCase):
