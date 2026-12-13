@@ -127,10 +127,10 @@ class RealMachineIdTest(unittest.TestCase):
 
 class AstPortBoundaryTest(unittest.TestCase):
     """AST check (§4, §11): only designated ports touch bounded/urllib/time; no raw subprocess or
-    sleep; sandbox git verbs are strictly from the plumbing allowlist; the clone itself is asked
-    exactly the five locating things named in landing-v2.md §4 (held closed)."""
+    sleep; sandbox git verbs are strictly from the allowlist; the clone itself is asked exactly
+    the six locating things the module's docstring names (held closed)."""
 
-    PORT_OWNERS = {"read_machine_id", "GitPort", "_Sandbox", "TokenPort", "GitHubServer"}
+    PORT_OWNERS = {"read_machine_id", "GitPort", "_Sandbox", "ApiHttp", "TokenPort", "GitHubServer"}
     FORBIDDEN_ROOTS = {"subprocess", "urllib", "time", "bounded"}
     EXPECTED_GITPORT_METHODS = {
         "common_git_dir": ["git", "-c", "safe.directory=*", "rev-parse", "--git-common-dir"],
@@ -138,6 +138,7 @@ class AstPortBoundaryTest(unittest.TestCase):
         "resolve_commit": ["git", "-c", "safe.directory=*", "rev-parse", "--verify"],
         "origin_url": ["git", "-c", "safe.directory=*", "config", "--get", "remote.origin.url"],
         "push_url": ["git", "-c", "safe.directory=*", "remote", "get-url", "--push", "origin"],
+        "tracking_tip": ["git", "-c", "safe.directory=*", "rev-parse", "--verify", "--quiet"],
     }
 
     def test_ports_and_git_verb_boundaries(self):
@@ -162,7 +163,7 @@ class AstPortBoundaryTest(unittest.TestCase):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 owner = node.name
 
-                # Hold GitPort's method set and exact clone commands closed (§4 five things).
+                # Hold GitPort's method set and exact clone commands closed (the six things).
                 if owner == "GitPort" and isinstance(node, ast.ClassDef):
                     for item in node.body:
                         if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1131,17 +1132,17 @@ class GitHubHttpPortAndCliTest(unittest.TestCase):
                                 {
                                     "number": 7,
                                     "headRefOid": "a" * 40,
-                                    "commits": {"nodes": [{"commit": {"status": {"context": {"state": "SUCCESS"}}}}]},
+                                    "commits": {"nodes": [{"commit": {"oid": "a" * 40, "status": {"context": {"state": "SUCCESS"}}}}]},
                                 },
                                 {
                                     "number": 8,
                                     "headRefOid": "b" * 40,
-                                    "commits": {"nodes": [{"commit": {"status": {"context": {"state": "FAILURE"}}}}]},
+                                    "commits": {"nodes": [{"commit": {"oid": "b" * 40, "status": {"context": {"state": "FAILURE"}}}}]},
                                 },
                                 {
                                     "number": 9,
                                     "headRefOid": "c" * 40,
-                                    "commits": {"nodes": [{"commit": {"status": None}}]},
+                                    "commits": {"nodes": [{"commit": {"oid": "c" * 40, "status": None}}]},
                                 },
                             ],
                         }
@@ -1153,9 +1154,9 @@ class GitHubHttpPortAndCliTest(unittest.TestCase):
         self.assertEqual(
             srv.open_heads(),
             [
-                {"number": 7, "head": "a" * 40, "verdict": "success"},
-                {"number": 8, "head": "b" * 40, "verdict": "failure"},
-                {"number": 9, "head": "c" * 40, "verdict": None},
+                {"number": 7, "head": "a" * 40, "commit": "a" * 40, "verdict": "success"},
+                {"number": 8, "head": "b" * 40, "commit": "b" * 40, "verdict": "failure"},
+                {"number": 9, "head": "c" * 40, "commit": "c" * 40, "verdict": None},
             ],
         )
 
@@ -1273,9 +1274,19 @@ class GitHubHttpPortAndCliTest(unittest.TestCase):
             code3, _ = vv.publish_cli(str(w.dev), b, server=w.server, repo="EndoxiaBV/Endoxia", machine=None)
             self.assertEqual(code3, 0)
             desc = w.server.newest(b)["description"]
-            self.assertIn("; reader:acme:future-9 @ ", desc)
+            self.assertLessEqual(len(desc), vv.DESCRIPTION_LIMIT, desc)
             self.assertNotIn("coord-9", desc)
-            self.assertIn(f"@ {socket.gethostname()}:", desc)
+            head, at_host, place = desc.partition(f" @ {socket.gethostname()}:")
+            self.assertTrue(at_host, desc)
+            # INTERFACE §4: the place gives way first and the reader's name second, so the
+            # name is whole unless the place is already down to `...` and its 24-character
+            # tail (a CI runner's host name can be 60 characters long).
+            reader = head.removeprefix(f"reviewed; review {rid}; ")
+            if reader != "reader:acme:future-9":
+                self.assertTrue(reader.endswith("..."), desc)
+                self.assertTrue("reader:acme:future-9".startswith(reader[:-3]), desc)
+                self.assertEqual(place[:3], "...", desc)
+                self.assertEqual(len(place), 3 + vv.MIN_PATH_TAIL, desc)
 
         _run_world(flow)
 

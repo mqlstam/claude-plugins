@@ -1,0 +1,730 @@
+"""The full read of step 1 (READ-RULE findings F1 to F7 and its doubts), each held by a
+named test on the real rule: real git in a scratch world under /tmp and the property
+suite's server model, never GitHub."""
+from __future__ import annotations
+
+import http.server
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from test_verify_publish import _FakeHTTPResponse, _run_world, vs, vv  # noqa: E402
+import bounded  # noqa: E402  (the scripts directory, put on the path by the line above)
+from server import NotFound as HarnessNotFound, Unread as HarnessUnread  # noqa: E402
+from world import World, commit as hcommit  # noqa: E402
+from server import git as hgit, tree as htree  # noqa: E402
+
+
+def _marks(w: World) -> set[str]:
+    return {p.name[: -len(".withdrawn.json")] for p in (w.dev / ".git" / "verify-reviews").glob("*.withdrawn.json")}
+
+
+class RereadTest(unittest.TestCase):
+    def test_reread_settles_a_second_needs_fix(self):
+        """F1: a re-read of a NEEDS_FIX joins the chain where that review joined, at any
+        place in the course; it is one only by its trees, settles the one review it
+        continues, and both stay in the evidence (§4 the read chain, INTERFACE "Ended")."""
+
+        def covered(w, head):
+            return vs.covers(str(w.dev), head, w.base, machine="desktop")
+
+        def course_full_delta_reread(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            full = w.review(a, "NEEDS_FIX")
+            b = w.change(a, "B", {"f": "v2"})
+            delta = w.review(b, "NEEDS_FIX", after=full)
+            reread = w.review(b, "READY", after=delta, reread=True)
+            cov = covered(w, b)
+            self.assertTrue(cov["covered"], cov["reason"])
+            # (c) nothing leaves the evidence: the rejected review and its re-read, in order.
+            self.assertEqual(cov["receipts"], [full, delta, reread])
+            w.publish(b)
+            self.assertEqual(w.server.verdict(b), "success")
+            # (c) a withdrawal marks both.
+            answer = w.withdraw(b)
+            self.assertEqual(answer["outcome"], "withdrawn")
+            self.assertEqual(set(answer["marked"]), {full, delta, reread})
+            self.assertEqual(_marks(w), {full, delta, reread})
+
+        def course_reread_needs_fix_then_reread_ready(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            full = w.review(a, "NEEDS_FIX")
+            b = w.change(a, "B", {"f": "v2"})
+            delta = w.review(b, "NEEDS_FIX", after=full)
+            first = w.review(b, "NEEDS_FIX", after=delta, reread=True)
+            second = w.review(b, "READY", after=first, reread=True)
+            cov = covered(w, b)
+            self.assertTrue(cov["covered"], cov["reason"])
+            self.assertEqual(cov["receipts"], [full, delta, first, second])
+
+        def course_reread_of_the_first_link(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            full = w.review(a, "NEEDS_FIX")
+            reread = w.review(a, "READY", after=full, reread=True)
+            cov = covered(w, a)
+            self.assertTrue(cov["covered"], cov["reason"])
+            self.assertEqual(cov["receipts"], [full, reread])
+
+        def ready_with_those_trees_that_does_not_continue_it(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            full = w.review(a, "NEEDS_FIX")
+            b = w.change(a, "B", {"f": "v2"})
+            w.review(b, "NEEDS_FIX", after=full)
+            other = w.change(w.base, "O", {"o": "o1"})
+            unrelated = w.review(other)
+            # The same first and last tree as the delta's, but it continues no review, or
+            # another one: it settles nothing.
+            w.review(b, "READY", start=a)
+            w.review(b, "READY", start=a, after=unrelated)
+            cov = covered(w, b)
+            self.assertFalse(cov["covered"], cov["receipts"])
+
+        def limit_a_another_diff_is_no_reread(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            full = w.review(a, "NEEDS_FIX")
+            b = w.change(a, "B", {"f": "v2"})
+            delta = w.review(b, "NEEDS_FIX", after=full)
+            # Continues the delta and starts where it started, but ends on another tree.
+            c = w.change(a, "C", {"f": "v3"})
+            w.review(c, "READY", after=delta, start=a)
+            self.assertFalse(covered(w, c)["covered"])
+            self.assertFalse(covered(w, b)["covered"])
+
+        def limit_b_an_earlier_needs_fix_stays_open(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a, "NEEDS_FIX")
+            b = w.change(a, "B", {"f": "v2"})
+            # A delta from the commit, not continuing the full review, then its re-read.
+            loose = w.review(b, "NEEDS_FIX", start=a)
+            w.review(b, "READY", after=loose, reread=True)
+            cov = covered(w, b)
+            self.assertFalse(cov["covered"], cov["receipts"])
+
+        for flow in (
+            course_full_delta_reread,
+            course_reread_needs_fix_then_reread_ready,
+            course_reread_of_the_first_link,
+            ready_with_those_trees_that_does_not_continue_it,
+            limit_a_another_diff_is_no_reread,
+            limit_b_an_earlier_needs_fix_stays_open,
+        ):
+            with self.subTest(flow=flow.__name__):
+                w = _run_world(flow, rule=vs)
+                self.assertEqual([why for exc, why in w.problems if not exc], [])
+
+
+# The requests of the server port (INTERFACE.md section 4), each one a point between which
+# another session's command can run.
+PORT_METHODS = ("default_branch", "compare", "pulls", "branch_heads", "statuses", "post_status",
+                "open_heads", "identity")
+
+
+class _Between:
+    """The server as `publish` sees it: before or after its request number `point // 2`,
+    `act` runs once (another session in the same clone), on the server itself."""
+
+    def __init__(self, server, point, act):
+        self._server, self._point, self._act = server, point, act
+        self.requests = 0
+
+    def _fire(self, at):
+        if at == self._point and self._act is not None:
+            act, self._act = self._act, None
+            act()
+
+    def __getattr__(self, name):
+        target = getattr(self._server, name)
+        if name not in PORT_METHODS:
+            return target
+
+        def request(*args):
+            number = self.requests
+            self.requests += 1
+            self._fire(2 * number)
+            try:
+                return target(*args)
+            finally:
+                self._fire(2 * number + 1)
+
+        return request
+
+
+class PublishSeesWithdrawalTest(unittest.TestCase):
+    def test_publish_sees_a_withdrawal_made_in_this_clone(self):
+        """F2: a `withdraw` of another commit resting on the same review, run in the same clone
+        at each point between two requests of `publish`: when both have ended, the head has no
+        `success` (INTERFACE "Withdrawn" (c), design section 5 steps 3 and 6)."""
+
+        def setting(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            w.open_pull(a)
+            # The same tree committed again on main: it rests on the same review.
+            h2 = hcommit(w.dev, "h2", htree(w.dev, a), w.base)
+            w.open_pull(h2)
+            return a, h2
+
+        counted = {}
+
+        def count(w: World):
+            a, h2 = setting(w)
+            between = _Between(w.server, -1, None)
+            self.assertEqual(vs.publish(str(w.dev), h2, between, machine="desktop")["outcome"], "published")
+            counted["requests"] = between.requests
+
+        _run_world(count)
+        points = range(2 * counted["requests"] + 1)
+        self.assertGreater(len(points), 10)
+        for point in points:
+            answers = {}
+
+            def raced(w: World):
+                a, h2 = setting(w)
+
+                def withdraw_a():
+                    answers["withdraw"] = vs.withdraw(str(w.dev), a, "bad review", w.server,
+                                                      machine="desktop")
+
+                between = _Between(w.server, point, withdraw_a)
+                answers["publish"] = vs.publish(str(w.dev), h2, between, machine="desktop")
+                if "withdraw" not in answers:  # the point after publish's last request
+                    withdraw_a()
+                answers["newest"] = (w.server.verdict(a), w.server.verdict(h2))
+
+            with self.subTest(point=point):
+                _run_world(raced)
+                self.assertEqual(answers["withdraw"]["outcome"], "withdrawn", answers)
+                self.assertEqual(answers["newest"][0], "failure", answers)
+                self.assertNotEqual(answers["newest"][1], "success", answers)
+
+        def marked_after_it_went_green(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            w.open_pull(a)
+            h2 = hcommit(w.dev, "h2", htree(w.dev, a), w.base)
+            # A branch of R with no pull request: `withdraw` reaches open pull requests only.
+            w.send(h2, branch="h2-branch")
+            self.assertEqual(w.publish(h2, pull=False)["outcome"], "published")
+            answer = w.withdraw(a)
+            self.assertEqual(answer["outcome"], "withdrawn")
+            self.assertEqual(w.server.verdict(h2), "success")
+            code, lines = vv.publish_cli(str(w.dev), h2, server=w.server, repo="o/r", machine="desktop")
+            self.assertEqual(code, 4, lines)
+            self.assertEqual(w.server.verdict(h2), "failure")
+            self.assertEqual(w.server.newest(h2)["description"], "withdrawn: review retracted")
+            # Run again: the failure stands, nothing more is posted.
+            posted = len(w.server.history[h2])
+            code, lines = vv.publish_cli(str(w.dev), h2, server=w.server, repo="o/r", machine="desktop")
+            self.assertEqual(code, 4, lines)
+            self.assertEqual(len(w.server.history[h2]), posted)
+
+        w = _run_world(marked_after_it_went_green)
+        self.assertEqual([why for exc, why in w.problems if not exc], [])
+
+
+class _ForgeOverHttp:
+    """GitHub's REST and GraphQL answers for the suite's server model, so that the real
+    `GitHubServer` port and its HTTP mapping run against the rule. `refuse(state)` returns
+    an HTTP status code for a status POST of that state that GitHub answers and does not
+    record, or None."""
+
+    def __init__(self, server, repo="o/r"):
+        self.server, self.repo, self.refuse = server, repo, lambda state: None
+        # The commit GitHub lists last for a pull request (`commits(last:1)`): its head
+        # when S10 holds; a test may name another commit of it.
+        self.listed = lambda pr: pr.get("commit", pr["head"])
+        self.prefix = f"{vv.API_BASE}/repos/{repo}"
+
+    @staticmethod
+    def _error(url, code, body):
+        return urllib.error.HTTPError(url, code, "answer", {}, io.BytesIO(json.dumps(body).encode()))
+
+    def __call__(self, req, timeout=30):
+        url = req.full_url.split("?", 1)[0]
+        method = req.get_method()
+        s = self.server
+        try:
+            if method == "POST" and url == f"{vv.API_BASE}/graphql":
+                nodes = []
+                for pr in s.open_heads():
+                    listed = self.listed(pr)
+                    state = s.verdict(listed)
+                    nodes.append({"number": pr["number"], "headRefOid": pr["head"], "commits": {"nodes": [{
+                        "commit": {"oid": listed,
+                                   "status": {"context": {"state": state.upper()}} if state else None}}]}})
+                return _FakeHTTPResponse({"data": {"repository": {"pullRequests": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}})
+            if method == "POST" and url.startswith(f"{self.prefix}/statuses/"):
+                body = json.loads(req.data)
+                code = self.refuse(body["state"])
+                if code is not None:
+                    raise self._error(req.full_url, code, {"message": f"refused by the forge ({code})"})
+                s.post_status(url.rsplit("/", 1)[1], body["state"], body["description"])
+                return _FakeHTTPResponse({"state": body["state"]})
+            if method == "GET" and url == f"{vv.API_BASE}/user":
+                return _FakeHTTPResponse({"login": s.identity()})
+            if method == "GET" and url == self.prefix:
+                return _FakeHTTPResponse({"default_branch": s.default_branch()})
+            if method == "GET" and url.startswith(f"{self.prefix}/compare/"):
+                branch, head = url.rsplit("/", 1)[1].split("...")
+                answer = s.compare(branch, head)
+                return _FakeHTTPResponse({"merge_base_commit": {"sha": answer["merge_base"]},
+                                          "ahead_by": answer["ahead_by"]})
+            if method == "GET" and url.startswith(f"{self.prefix}/commits/"):
+                commit, what = url[len(self.prefix) + len("/commits/"):].split("/", 1)
+                if what == "branches-where-head":
+                    return _FakeHTTPResponse([{"name": n} for n in s.branch_heads(commit)])
+                if what == "pulls":
+                    return _FakeHTTPResponse([
+                        {"number": p["number"], "state": p["state"],
+                         "head": {"sha": p["head"], "repo": {"full_name": self.repo if p["head_in_repo"] else "fork/r"}},
+                         "base": {"ref": p["base"]}} for p in s.pulls(commit)])
+                if what == "statuses":
+                    return _FakeHTTPResponse([
+                        {"context": e["context"], "state": e["state"], "description": e["description"],
+                         "creator": {"login": e["creator"]}} for e in s.statuses(commit)])
+        except HarnessNotFound:
+            raise self._error(req.full_url, 404, {"message": "Not Found"}) from None
+        except HarnessUnread:
+            raise urllib.error.URLError("the forge did not answer") from None
+        raise AssertionError(f"request outside the port's shapes: {method} {req.full_url}")
+
+
+class OpenHeadsTest(unittest.TestCase):
+    def test_open_heads_are_read_by_their_own_commit(self):
+        """F3: `withdraw` reads each open pull request's verdict from the commit GitHub lists
+        last for it. When that is another commit than the head (a pull request past GitHub's
+        commit list), the head's own statuses decide: a green head losing its review is
+        failed, never passed over as "not green". An answer without the listed commit is
+        unread (INTERFACE §4 `open_heads`, S10)."""
+
+        def setting(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            first = w.review(a)
+            h = w.change(a, "H", {"g": "v2"})
+            w.review(h, after=first)
+            w.open_pull(h)
+            w.publish(h)
+            self.assertEqual(w.server.verdict(h), "success")
+            return a, h, _ForgeOverHttp(w.server)
+
+        def listed_is_another_commit(w: World):
+            a, h, forge = setting(w)
+            forge.listed = lambda pr: a  # the head's parent, which holds no verdict
+            answer = vs.withdraw(str(w.dev), a, "defect", vv.GitHubServer("o/r", "tok", urlopen=forge),
+                                 machine="desktop")
+            self.assertEqual(answer["outcome"], "withdrawn", answer)
+            self.assertIn(h, answer["failed"])
+            self.assertEqual(w.server.verdict(h), "failure")
+
+        def listed_commit_missing(w: World):
+            a, h, _forge = setting(w)
+
+            class Answer:
+                def __init__(self, server):
+                    self.server = server
+
+                def __getattr__(self, name):
+                    return getattr(self.server, name)
+
+                def open_heads(self):
+                    return [{key: value for key, value in pr.items() if key != "commit"}
+                            for pr in self.server.open_heads()]
+
+            answer = vs.withdraw(str(w.dev), a, "defect", Answer(w.server), machine="desktop")
+            self.assertEqual(answer["outcome"], "unread", answer)
+            self.assertIn("without its head or the commit its verdict was read from", answer["reason"])
+            self.assertEqual(w.server.verdict(h), "success")
+
+        for flow in (listed_is_another_commit, listed_commit_missing):
+            with self.subTest(flow=flow.__name__):
+                _run_world(flow)
+
+    def test_the_query_asks_for_the_listed_commit(self):
+        body = {"data": {"repository": {"pullRequests": {
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [{"number": 7, "headRefOid": "a" * 40, "commits": {"nodes": [{"commit": {
+                "oid": "b" * 40, "status": {"context": {"state": "SUCCESS"}}}}]}}]}}}}
+        sent = []
+
+        def urlopen(req, timeout=30):
+            sent.append(json.loads(req.data)["query"])
+            return _FakeHTTPResponse(body)
+
+        heads = vv.GitHubServer("o/r", "tok", urlopen=urlopen).open_heads()
+        self.assertEqual(heads, [{"number": 7, "head": "a" * 40, "commit": "b" * 40, "verdict": "success"}])
+        self.assertIn("commit{oid ", sent[0])
+
+
+class RefusedPostTest(unittest.TestCase):
+    def test_refused_post_is_not_unconfirmed(self):
+        """F4: a POST GitHub answers without recording is `unread` with GitHub's code (a
+        `success` or a first `failure`), or `unconfirmed` (a failure put back), never "may be
+        posted"; `posted` does not count it. An unanswered POST stays unconfirmed."""
+
+        def setting(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            w.open_pull(a)
+            forge = _ForgeOverHttp(w.server)
+            return a, forge, vv.GitHubServer("o/r", "tok", urlopen=forge)
+
+        def refused_success(w: World):
+            a, forge, github = setting(w)
+            for code, says in ((403, "HTTP 403 refused by the forge (403)"),
+                               (422, "HTTP 422 refused by the forge (422)"),
+                               (307, "the repository has moved: correct `remote.origin.url`")):
+                forge.refuse = lambda state, code=code: code
+                answer = vs.publish(str(w.dev), a, github, machine="desktop")
+                self.assertEqual(answer["outcome"], "unread", answer)
+                self.assertFalse(answer["posted"])
+                self.assertIn(says, answer["reason"])
+                self.assertIsNone(w.server.verdict(a))
+                exit_code, lines = vv.publish_cli(str(w.dev), a, server=github, repo="o/r", machine="desktop")
+                self.assertEqual(exit_code, 2, lines)
+                self.assertIn(says, lines[0])
+                self.assertNotIn("may be posted", lines[0])
+            # A server error is no answer: the POST may be recorded.
+            forge.refuse = lambda state: 503
+            answer = vs.publish(str(w.dev), a, github, machine="desktop")
+            self.assertEqual((answer["outcome"], answer["posted"]), ("unconfirmed", True))
+
+        def refused_put_back(w: World):
+            a, forge, github = setting(w)
+            w.server.put(a, "failure", "withdrawn: defect")
+            w.server.put(a, "success", "overwrote")
+            forge.refuse = lambda state: 403 if state == "failure" else None
+            answer = vs.publish(str(w.dev), a, github, machine="desktop")
+            self.assertEqual((answer["outcome"], answer["posted"]), ("unconfirmed", False), answer)
+            self.assertIn("HTTP 403", answer["reason"])
+            self.assertEqual(w.server.verdict(a), "success")
+            exit_code, lines = vv.publish_cli(str(w.dev), a, server=github, repo="o/r", machine="desktop")
+            self.assertEqual(exit_code, 5, lines)
+            self.assertNotIn("may be posted", lines[0])
+
+        def refused_withdrawal(w: World):
+            a, forge, github = setting(w)
+            w.publish(a)
+            forge.refuse = lambda state: 403
+            answer = vs.withdraw(str(w.dev), a, "bad", github, machine="desktop")
+            self.assertEqual(answer["outcome"], "unread", answer)
+            self.assertEqual((answer["failed"], answer["marked"]), ([], []))
+            self.assertIn("nothing was written", answer["reason"])
+            self.assertIn("HTTP 403", answer["reason"])
+            self.assertEqual(w.server.verdict(a), "success")
+            self.assertEqual(_marks(w), set())
+
+        def refused_put_back_by_withdraw(w: World):
+            a, forge, github = setting(w)
+            w.publish(a)
+            posts = []
+
+            def refuse(state):
+                posts.append(state)
+                if len(posts) == 1:
+                    # Another poster answers this failure with a success before the readback.
+                    w.server.after_post = lambda commit, state: w.server.put(commit, "success", "racer")
+                    return None
+                return 403
+
+            forge.refuse = refuse
+            answer = vs.withdraw(str(w.dev), a, "bad", github, machine="desktop")
+            self.assertEqual(answer["outcome"], "unconfirmed", answer)
+            self.assertIn("HTTP 403", answer["reason"])
+
+        def refused_on_an_open_head(w: World):
+            # The named commit's failure is written; the one over a green open head resting on
+            # the same review is refused: that head's success stays the newest.
+            a, forge, github = setting(w)
+            w.publish(a)
+            h = w.change(a, "H", {"g": "v2"})
+            w.review(h, start=a)
+            w.open_pull(h)
+            w.publish(h)
+            forge.refuse = lambda state: 403 if w.server.verdict(a) == "failure" else None
+            answer = vs.withdraw(str(w.dev), a, "bad", github, machine="desktop")
+            self.assertEqual(answer["outcome"], "unconfirmed", answer)
+            self.assertEqual(answer["failed"], [a])
+            self.assertIn("HTTP 403", answer["reason"])
+            self.assertIn("its success stays the newest", answer["reason"])
+            self.assertEqual((w.server.verdict(a), w.server.verdict(h)), ("failure", "success"))
+
+        for flow in (refused_success, refused_put_back, refused_withdrawal, refused_put_back_by_withdraw,
+                     refused_on_an_open_head):
+            with self.subTest(flow=flow.__name__):
+                _run_world(flow)
+
+    def test_refused_post_maps_at_the_port(self):
+        def answering(code, body):
+            def urlopen(req, timeout=30):
+                raise urllib.error.HTTPError(req.full_url, code, "answer", {}, io.BytesIO(body))
+            return vv.GitHubServer("o/r", "tok", identity_override="me", urlopen=urlopen)
+
+        refused = getattr(vv, "Refused", None)
+        self.assertIsNotNone(refused, "the port has no class for a refused POST")
+        for code in (301, 307, 401, 403, 409, 422):
+            with self.subTest(code=code):
+                with self.assertRaises(refused):
+                    answering(code, b'{"message":"no"}').post_status("0" * 40, "success", "d")
+        with self.assertRaises(vv.NotFound):
+            answering(422, b'{"message":"No commit found for SHA: 00"}').post_status("0" * 40, "failure", "d")
+        with self.assertRaises(vv.Unread):
+            answering(502, b"").post_status("0" * 40, "success", "d")
+        with self.assertRaises(vv.Unread):
+            answering(403, b'{"message":"no"}').statuses("0" * 40)
+
+
+class _Local(http.server.BaseHTTPRequestHandler):
+    """A local HTTP server: answers every request with `answer(handler)`, keeps what it got."""
+
+    def _serve(self):
+        self.server.seen.append((self.command, self.path, self.headers.get("Authorization")))
+        self.server.answer(self)
+
+    do_GET = do_POST = _serve
+
+    def log_message(self, *_args):
+        pass
+
+
+def _local_server(test, answer):
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Local)
+    server.seen, server.answer = [], answer
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    test.addCleanup(server.server_close)
+    test.addCleanup(server.shutdown)
+    return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+class RedirectTest(unittest.TestCase):
+    def test_redirect_stays_on_github(self):
+        """F4, the reader's first doubt: no request of the port follows a redirect to a URL
+        outside https://api.github.com/, so the token never reaches another host."""
+        other, other_url = _local_server(self, lambda h: (h.send_response(200), h.end_headers(),
+                                                          h.wfile.write(b"[]")))
+
+        def redirect(h):
+            h.send_response(302)
+            h.send_header("Location", f"{other_url}/elsewhere")
+            h.end_headers()
+
+        first, first_url = _local_server(self, redirect)
+        transport = vv.GitHubServer("o/r", "tok")._urlopen  # the port's own opener
+        for method, data in (("GET", None), ("POST", b"{}")):
+            with self.subTest(method=method):
+                request = urllib.request.Request(f"{first_url}/repos/o/r", data=data, method=method,
+                                                 headers={"Authorization": "Bearer tok"})
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    transport(request, timeout=10).close()
+                self.assertEqual(caught.exception.code, 302)
+                caught.exception.close()
+        self.assertEqual(len(first.seen), 2)
+        self.assertEqual(other.seen, [], "the token travelled to another host")
+
+        # Under api.github.com a GET follows its redirect (a renamed repository); a POST never does.
+        handler = vv.ApiHttp._Redirects()
+        moved = f"{vv.API_BASE}/repositories/1/commits/x/statuses"
+        get = urllib.request.Request(f"{vv.API_BASE}/repos/o/r/commits/x/statuses")
+        self.assertEqual(handler.redirect_request(get, None, 301, "Moved", {}, moved).full_url, moved)
+        post = urllib.request.Request(f"{vv.API_BASE}/repos/o/r/statuses/x", data=b"{}", method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            handler.redirect_request(post, io.BytesIO(b""), 307, "Moved", {}, moved)
+        caught.exception.close()
+
+
+class TokenThroughPipeTest(unittest.TestCase):
+    def test_the_token_never_passes_through_a_file(self):
+        """F6: `gh auth token` and the App's signing step hand their output over a pipe. The
+        stand-ins on PATH answer only when their stdout (and openssl's stdin) is a pipe; a
+        temporary file there, even an unlinked one, is refused."""
+        with tempfile.TemporaryDirectory(prefix="token-pipe-", dir="/tmp") as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "gh").write_text(
+                "#!/bin/sh\n"
+                "[ -p /dev/stdout ] || { echo 'stdout is not a pipe' >&2; exit 3; }\n"
+                "printf 'gho_standin\\n'\n")
+            (bin_dir / "openssl").write_text(
+                "#!/bin/sh\n"
+                "[ -p /dev/stdin ] && [ -p /dev/stdout ] || { echo 'not a pipe' >&2; exit 3; }\n"
+                "cat >/dev/null\nprintf 'signature'\n")
+            for name in ("gh", "openssl"):
+                (bin_dir / name).chmod(0o755)
+            key = Path(tmp) / "key.pem"
+            key.write_text("not read by the stand-in\n")
+            config = vv.VerdictAppConfig(issuer="1", installation_id="2", private_key_path=str(key),
+                                         repositories=frozenset({"o/r"}))
+            with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}):
+                self.assertEqual(vv.TokenPort.gh_auth_token(), "gho_standin")
+                jwt = vv.TokenPort.app_jwt(config, now_fn=lambda: 1_000_000)
+            self.assertEqual(jwt.rsplit(".", 1)[1], vv.TokenPort._b64(b"signature"))
+
+    def test_the_piped_run_keeps_its_bound(self):
+        started = time.monotonic()
+        res = bounded.run_secret([sys.executable, "-c", "import time; time.sleep(30)"], 1)
+        self.assertTrue(res.timed_out)
+        self.assertEqual(res.returncode, bounded.TIMED_OUT)
+        self.assertLess(time.monotonic() - started, 20)
+
+
+class CureTest(unittest.TestCase):
+    def test_refusal_names_the_cure(self):
+        """F7: publish's refusal names the review that would be accepted, from what the rule
+        found: a delta from the nearest covered commit under the head; else a full review,
+        after `git fetch origin` only when the base a full review takes in this clone is not
+        the server's (§4, "A refusal names the cure")."""
+
+        def refused(w, head):
+            w.send(head)
+            answer = vs.publish(str(w.dev), head, w.server, machine="desktop")
+            self.assertEqual(answer["outcome"], "refused", answer)
+            return answer["reason"]
+
+        def a_chain_below_a_covered_merge(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            full = w.review(a)
+            tip = w.on_main({"m": "main-m"})
+            merge = w.clean(a, tip)
+            fix = w.change(merge, "fix", {"f": "v2"})
+            w.review(fix, after=full)  # the plain delta: it continues the review from before the merge
+            reason = refused(w, fix)
+            self.assertTrue(reason.endswith(
+                f"the review that would be accepted: `review-start --delta --from {merge}` "
+                "(the nearest covered commit under it)"), reason)
+
+        def an_uncovered_head(w: World):
+            head = w.change(w.base, "H", {"f": "unread"})
+            reason = refused(w, head)
+            self.assertTrue(reason.endswith("the review that would be accepted: `review-start --full`"), reason)
+
+        def a_behind_clone(w: World):
+            # History A of the first read: main moves L -> M; the feature is built on M in a
+            # clone whose origin/main still names L, and its full review starts from L.
+            m = w.on_main({"m": "main-m"}, track=False)
+            hgit(w.dev, "fetch", "-q", "--refmap=", "origin", "main:refs/heads/upstream")
+            head = w.change(m, "H", {"f": "feature"})
+            w.review(head)
+            reason = refused(w, head)
+            self.assertTrue(reason.endswith(
+                "the review that would be accepted: `git fetch origin`, then `review-start --full` "
+                f"(this clone's origin/HEAD gives base {w.base[:12]}, the server's is {m[:12]})"), reason)
+
+        for flow in (a_chain_below_a_covered_merge, an_uncovered_head, a_behind_clone):
+            with self.subTest(flow.__name__):
+                _run_world(flow)
+
+
+class LinkedWorktreeTest(unittest.TestCase):
+    def test_publish_in_a_linked_worktree_takes_its_own_head(self):
+        """A linked worktree of the clone, its HEAD another commit than the main checkout's:
+        `publish` without a commit, run inside it, judges and posts on the worktree's HEAD
+        with a review made through the main checkout; `review-start` there reads the
+        worktree's tree on the worktree's HEAD. The receipts live in the common directory."""
+
+        def cli(cwd, *args):
+            result = subprocess.run([sys.executable, str(HERE.parent / "verify-state.py"), *args],
+                                    cwd=cwd, capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout
+
+        def reviewed(cwd, *args):
+            rid = re.search(r"^review ([0-9a-f]{16}) ", cli(cwd, "review-start", *args), re.M).group(1)
+            cli(w.dev, "review-end", rid, "READY", "--reviewer", "native")  # ended through the main checkout
+            return rid
+
+        def flow(world: World):
+            nonlocal w
+            w = world
+            main_head = hgit(w.dev, "rev-parse", "HEAD")
+            first = w.change(w.base, "H1", {"f": "worktree-1"})
+            tree_dir = w.root / "linked"
+            hgit(w.dev, "worktree", "add", "-q", "--detach", str(tree_dir), first)
+            w.send(first, branch="linked")
+
+            # A review made through the main checkout, of the worktree's commit.
+            reviewed(w.dev, "--full", "--commit", first)
+            code, lines = vv.publish_cli(str(tree_dir), None, server=w.server, repo="o/r", machine=None)
+            self.assertEqual(code, 0, lines)
+            self.assertEqual(w.server.verdict(first), "success")
+            self.assertIsNone(w.server.verdict(main_head))
+
+            # review-start inside the worktree: its tree, its HEAD.
+            (tree_dir / "f").write_text("worktree-2\n")
+            rid = reviewed(tree_dir, "--full")
+            request = json.loads((w.dev / ".git" / "verify-reviews" / f"{rid}.json").read_text())
+            self.assertEqual(request["head"], first)
+            hgit(tree_dir, "commit", "-q", "-am", "H2")
+            second = hgit(tree_dir, "rev-parse", "HEAD")
+            self.assertEqual(request["tree"], htree(tree_dir, second))
+            self.assertNotEqual(request["tree"], htree(w.dev, main_head))
+            w.send(second, branch="linked")
+            code, lines = vv.publish_cli(str(tree_dir), None, server=w.server, repo="o/r", machine=None)
+            self.assertEqual(code, 0, lines)
+            self.assertEqual(w.server.verdict(second), "success")
+
+        w = None
+        _run_world(flow)
+
+
+class DepthLimitTest(unittest.TestCase):
+    def test_depth_limit_on_one_path_leaves_another_open(self):
+        """The reader's doubt on MERGE_DEPTH: a commit first reached at the end of a long run
+        of merges, where its answer depends on the limit, is answered again on a shorter
+        path. Real depth: a run of MERGE_DEPTH - 2 reviewed integrations under A.
+
+        F has two read routes, M (older) and M2. Through M, P sits two merges deeper than
+        through M2; at that depth A is past the limit, so C falls to its rule-3 refusal.
+        Through M2 everything is within the limit and F is covered."""
+
+        def build(w: World):
+            seconds = iter(range(10_000))
+
+            def at_next_second():
+                # The rule reads ancestors oldest first; the dates put M before M2.
+                os.environ["GIT_COMMITTER_DATE"] = f"@{981_173_106 + next(seconds)} +0000"
+
+            def change(parent, subject, *others):
+                at_next_second()
+                return w.change(parent, subject, {subject: f"token-{subject}"}, *others)
+
+            r = change(w.base, "R")
+            covering = w.review(r)
+            below = r
+            for level in range(vv.MERGE_DEPTH - 2):
+                below = change(below, f"T{level}", w.base)
+                w.review(below, integration=covering)
+            a = below
+            q = change(a, "Q")
+            w.review(q)
+            c = change(q, "C", w.base)  # differs from the clean merge, no integration review
+            w.review(c, start=a)
+            p = change(c, "P", w.base)
+            w.review(p, integration=covering)
+            m = change(change(p, "M1", w.base), "M", w.base)
+            m2 = change(p, "M2", w.base)
+            w.review(m2, integration=covering)
+            f = change(m, "F", m2)
+            w.review(f, start=m)
+            w.review(f, start=m2)
+            cov = vs.covers(str(w.dev), f, w.base, machine="desktop")
+            self.assertTrue(cov["covered"], cov["reason"])
+
+        _run_world(build)
+
+
+if __name__ == "__main__":
+    unittest.main()

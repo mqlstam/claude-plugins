@@ -97,8 +97,8 @@ def app_jwt(config: agent_app.AppConfig, now: float | None = None) -> str:
     payload = _b64(json.dumps(claims, separators=(",", ":")).encode())
     if not os.path.isfile(config.private_key_path):
         raise TokenError(f"the App's private key {config.private_key_path} is missing")
-    signed = bounded.run(["openssl", "dgst", "-sha256", "-sign", config.private_key_path], OPENSSL_TIMEOUT_S,
-                         input=f"{header}.{payload}".encode(), text=False)
+    signed = bounded.run_secret(["openssl", "dgst", "-sha256", "-sign", config.private_key_path], OPENSSL_TIMEOUT_S,
+                                input=f"{header}.{payload}".encode())
     if signed.returncode != 0 or not signed.stdout:
         raise TokenError(f"openssl could not sign with the private key {config.private_key_path}")
     return f"{header}.{payload}.{_b64(signed.stdout)}"

@@ -17,6 +17,8 @@ receipt, and prints `repo=`, `queue=`, `base=` and, for the open PR into the def
 branch whose head is that commit, the merge line. It refuses a commit no review covers and names why:
 a delta review (VERIFY step 4), then `publish` again. Every commit you push for this PR
 is followed by `publish`. `<repo>`, `<base>` and `<SHA>` below are the ones it printed.
+Exit 5: run `publish` once more, then report. Exit 2 naming an HTTP code is GitHub
+refusing the status: report it with that reason.
 
 **Push** always as the commit you checked, never as a branch name:
 `$S/agent-github-token.py run git push origin <SHA>:refs/heads/<branch>`. A push to a PR
@@ -40,7 +42,8 @@ that asks for a change; changes asked → fix, VERIFY the fix, push, `publish`.
 
 **Land.** The approval is the typed `/ship`, `/approve ship`, the owner's approving
 GitHub review of exactly the head, or the standing approval naming `ship`. It covers one
-merge and is spent only when that merge takes effect. `publish` printed no merge line:
+merge and is spent only when that merge takes effect. `publish` printed no merge line
+and `queue=unread`: run `publish` again. No merge line otherwise:
 the PR does not go into the default branch, or its head is another commit; report that
 and stop.
 1. Once per landing, when `publish` printed `queue=yes` and the approval is not only a

@@ -513,6 +513,20 @@ class Fixes1223Test(Base):
                 tok.app_jwt(self.config, NOW)
         self.assertLess(time.monotonic() - start, 10)
 
+    def test_the_signature_never_passes_through_a_file(self):
+        """The App's signature is what a token is minted from: openssl hands it over a pipe.
+        The stand-in answers only when its stdin and stdout are pipes; a temporary file there,
+        even an unlinked one, is refused."""
+        env = self.fake_on_path("openssl", "\n".join((
+            "import os, stat, sys",
+            "if not all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in (0, 1)):",
+            "    sys.exit('not a pipe')",
+            "sys.stdin.buffer.read()",
+            "sys.stdout.buffer.write(b'signature')")))
+        with unittest.mock.patch.dict(os.environ, env):
+            jwt = tok.app_jwt(self.config, NOW)
+        self.assertEqual(jwt.rsplit(".", 1)[1], tok._b64(b"signature"))
+
     def test_a_branch_push_carries_no_tag_under_push_follow_tags(self):
         root = Path(self.tmp.name)
         remote, work = root / "remote.git", root / "work"

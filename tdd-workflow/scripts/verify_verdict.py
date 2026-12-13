@@ -3,18 +3,22 @@
 Implements landing-v2.md §§4, 5, 8, and 11.
 
 Ports boundary (§11):
-- Only the port classes/helpers (`GitPort`, `_Sandbox`, `TokenPort`, `GitHubServer`,
+- Only the port classes/helpers (`GitPort`, `_Sandbox`, `ApiHttp`, `TokenPort`, `GitHubServer`,
   `read_machine_id`) invoke external processes (`bounded.run`), network (`urllib`),
-  or clock (`time.time` for JWT iat/exp).
+  or clock (`time.time` for JWT iat/exp). `ApiHttp` follows a redirect only for a GET to
+  api.github.com, so the token never leaves it.
 - Every sandbox git call runs in an isolated empty bare repository with objects borrowed
   from the clone via `GIT_ALTERNATE_OBJECT_DIRECTORIES`, clean environment, and verbs
-  restricted to `SANDBOX_GIT_VERBS`.
-- The clone itself is asked five things that locate and decide nothing (§4, §11):
+  restricted to `SANDBOX_GIT_VERBS`. Its one write is `review-start`'s question: the commit
+  that does not exist yet, written into the sandbox's own object directory, never the clone's.
+- The clone itself is asked six things that locate and decide nothing (§4, §11):
   1. common git directory (`rev-parse --git-common-dir`),
   2. commit a name stands for (`rev-parse --verify HEAD^{commit}` or `<rev>^{commit}`),
   3. `remote.origin.url` (`config --get remote.origin.url`),
   4. object format (read from `<common_dir>/config`),
-  5. push URL for a 404 refusal (`remote get-url --push origin`).
+  5. push URL for a 404 refusal (`remote get-url --push origin`),
+  6. the commit it tracks as main (`origin/HEAD`, else `origin/main`): the base `review-start
+     --full` takes, and for a refusal's cure whether `git fetch origin` is part of it.
 """
 from __future__ import annotations
 
@@ -77,6 +81,9 @@ GH_TOKEN_TIMEOUT_S = 30
 # macOS `ioreg` bound: reading IOPlatformUUID takes milliseconds; 10 s bounds a stuck call.
 IOREG_TIMEOUT_S = 10
 
+# GitHub's error message kept in a refusal: its messages are one sentence; 200 keeps the line readable.
+REFUSAL_MESSAGE_LIMIT = 200
+
 # GitHub REST API origin (constant host: GH_HOST cannot redirect API calls, landing-v2.md §7).
 API_BASE = "https://api.github.com"
 API_VERSION = "2022-11-28"
@@ -100,7 +107,22 @@ SANDBOX_GIT_VERBS = frozenset({
     "ls-tree",
     "diff-tree",
     "cat-file",
+    # review-start's question (§4): the commit of the tree under review on HEAD, which does
+    # not exist yet, written into this repository's own objects and gone with it.
+    "commit-tree",
 })
+
+# The commit review-start asks about is never seen by anyone: a fixed name, so git reads no
+# identity, and a fixed date after every real commit's (2100-01-01), so git's date-ordered
+# walks take it first, as they take any tip, and no clock is read.
+QUESTION_COMMIT_ENV = {
+    "GIT_AUTHOR_NAME": "review-start",
+    "GIT_AUTHOR_EMAIL": "review-start@invalid",
+    "GIT_AUTHOR_DATE": "@4102444800 +0000",
+    "GIT_COMMITTER_NAME": "review-start",
+    "GIT_COMMITTER_EMAIL": "review-start@invalid",
+    "GIT_COMMITTER_DATE": "@4102444800 +0000",
+}
 
 _OID_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 # One reviewer pattern in one place (1.22.5 shape extended by `reader`, landing-v2.md §4):
@@ -119,7 +141,7 @@ _OPEN_HEADS_QUERY = (
     "repository(owner:$owner,name:$name){"
     "pullRequests(states:OPEN,first:100,after:$after){"
     "pageInfo{hasNextPage endCursor}"
-    "nodes{number headRefOid commits(last:1){nodes{commit{status{"
+    "nodes{number headRefOid commits(last:1){nodes{commit{oid status{"
     'context(name:"verify/verdict"){state}}}}}}}}}'
 )
 
@@ -130,6 +152,11 @@ class NotFound(Exception):
 
 class Unread(Exception):
     """A GitHub request failed, timed out, returned invalid data, or exceeded MAX_PAGES."""
+
+
+class Refused(Exception):
+    """GitHub answered a status POST and recorded nothing (INTERFACE.md §4): a token without
+    the permission, the 1,000-status limit, a redirect that is not followed for a POST."""
 
 
 class ConfigError(Exception):
@@ -209,7 +236,7 @@ def _clean_git_env() -> dict[str, str]:
 
 
 class GitPort:
-    """The clone's three locating calls (§4, §11), plus push URL on 404 refusal."""
+    """The clone's locating calls (§4, §11): the six things of the module docstring."""
 
     @staticmethod
     def common_git_dir(clone: str) -> Path | None:
@@ -283,6 +310,21 @@ class GitPort:
         url = res.stdout.strip()
         return url or None
 
+    @staticmethod
+    def tracking_tip(clone: str) -> tuple[str | None, str | None]:
+        """(ref, commit) the clone tracks as main: `origin/HEAD`, else `origin/main`; or (None, None)."""
+        for ref in ("refs/remotes/origin/HEAD", "refs/remotes/origin/main"):
+            res = bounded.run(
+                ["git", "-c", "safe.directory=*", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                GIT_TIMEOUT_S,
+                cwd=clone,
+                env=_clean_git_env(),
+            )
+            oid = res.stdout.strip() if res.returncode == 0 else ""
+            if _is_full_oid(oid):
+                return ref, oid
+        return None, None
+
 
 class _Sandbox:
     """Empty bare repository in a temp dir reading objects only from the clone's object store."""
@@ -354,7 +396,7 @@ class _Sandbox:
             self._tmp.cleanup()
             self._tmp = None
 
-    def git(self, *args: str):
+    def git(self, *args: str, extra_env: dict[str, str] | None = None):
         assert self._bare_dir is not None
         if not args or args[0] not in SANDBOX_GIT_VERBS:
             raise ValueError(f"disallowed sandbox git verb: {args[:1]!r}")
@@ -371,8 +413,17 @@ class _Sandbox:
             ],
             GIT_TIMEOUT_S,
             cwd=self._bare_dir,
-            env=self._env,
+            env={**self._env, **(extra_env or {})},
         )
+
+    def make_commit(self, tree: str, parents: list[str]) -> str | None:
+        """The commit of `tree` on `parents`, in this repository's own objects (review-start's question)."""
+        if not _is_full_oid(tree) or not all(self.is_commit(p) for p in parents):
+            return None
+        args = [arg for parent in parents for arg in ("-p", parent)]
+        res = self.git("commit-tree", tree, *args, "-m", "review-start question", extra_env=QUESTION_COMMIT_ENV)
+        oid = res.stdout.strip() if res.returncode == 0 else ""
+        return oid if _is_full_oid(oid) else None
 
     def has_shallow_file(self) -> bool:
         """Checked only after a bare-repo git call fails, to name it in the refusal (§5 step 2)."""
@@ -548,6 +599,27 @@ class _Sandbox:
         return res.stdout
 
 
+# --- HTTPS port to api.github.com -------------------------------------------------
+
+
+class ApiHttp:
+    """Every request to GitHub goes through this opener (§5 step 5): a redirect is followed
+    only for a GET and only to a URL under API_BASE, so the token never travels to another
+    host and a POST is never replayed elsewhere. A redirect it does not follow comes back as
+    the HTTP error it was (3xx): for a status POST that is a refusal, for a read an unread
+    request."""
+
+    class _Redirects(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if req.get_method() == "GET" and newurl.startswith(f"{API_BASE}/"):
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+            raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    @classmethod
+    def urlopen(cls, request: urllib.request.Request, timeout: float):
+        return urllib.request.build_opener(cls._Redirects).open(request, timeout=timeout)
+
+
 # --- token & verdict-app.json port ------------------------------------------------
 
 
@@ -623,11 +695,10 @@ class TokenPort:
         header = cls._b64(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
         claims = {"iat": now - JWT_BACKDATE_S, "exp": now + JWT_LIFETIME_S, "iss": config.issuer}
         payload = cls._b64(json.dumps(claims, separators=(",", ":")).encode())
-        signed = bounded.run(
+        signed = bounded.run_secret(
             ["openssl", "dgst", "-sha256", "-sign", config.private_key_path],
             OPENSSL_TIMEOUT_S,
             input=f"{header}.{payload}".encode("ascii"),
-            text=False,
         )
         if signed.returncode != 0 or not signed.stdout:
             raise Unread(f"openssl could not sign with {config.private_key_path}")
@@ -639,7 +710,7 @@ class TokenPort:
         config: VerdictAppConfig,
         repo: str,
         *,
-        urlopen=urllib.request.urlopen,
+        urlopen=ApiHttp.urlopen,
         now_fn=time.time,
     ) -> tuple[str, str]:
         """Mint an in-memory installation token and bot login (never printed or written to disk)."""
@@ -699,14 +770,15 @@ class TokenPort:
     @staticmethod
     def gh_auth_token() -> str:
         env = {k: v for k, v in os.environ.items() if k != "GH_HOST"}
-        res = bounded.run(
+        res = bounded.run_secret(
             ["gh", "auth", "token", "--hostname", "github.com"],
             GH_TOKEN_TIMEOUT_S,
             env=env,
         )
-        if res.returncode != 0 or not res.stdout.strip():
+        token = res.stdout.decode("utf-8", errors="replace").strip()
+        if res.returncode != 0 or not token:
             raise Unread("`gh auth token --hostname github.com` failed")
-        return res.stdout.strip()
+        return token
 
     @classmethod
     def resolve(
@@ -714,7 +786,7 @@ class TokenPort:
         repo: str,
         *,
         verdict_app_path: str | None = None,
-        urlopen=urllib.request.urlopen,
+        urlopen=ApiHttp.urlopen,
         now_fn=time.time,
     ) -> tuple[str, str | None]:
         """Return (bearer_token, precomputed_identity_or_None)."""
@@ -736,7 +808,7 @@ class GitHubServer:
         token: str,
         *,
         identity_override: str | None = None,
-        urlopen=urllib.request.urlopen,
+        urlopen=ApiHttp.urlopen,
     ) -> None:
         if not _REPO_SLUG_RE.fullmatch(repo):
             raise ValueError(f"invalid repository slug: {repo!r}")
@@ -762,7 +834,7 @@ class GitHubServer:
         url: str,
         *,
         body: dict | None = None,
-        not_found_on_422_missing_commit: bool = False,
+        status_post: bool = False,
     ) -> tuple[object, str | None]:
         if not url.startswith(f"{API_BASE}/"):
             raise Unread(f"refused non-GitHub API URL: {url}")
@@ -790,12 +862,10 @@ class GitHubServer:
                     pass
             if exc.code == 404:
                 raise NotFound(url) from None
-            if (
-                not_found_on_422_missing_commit
-                and exc.code == 422
-                and "No commit found for SHA" in err_body
-            ):
+            if status_post and exc.code == 422 and "No commit found for SHA" in err_body:
                 raise NotFound(url) from None
+            if status_post and exc.code < 500:
+                raise Refused(self._refusal(exc.code, err_body, url)) from None
             raise Unread(f"GitHub HTTP {exc.code} on {method} {url}") from None
         except (urllib.error.URLError, OSError, TimeoutError) as exc:
             raise Unread(f"GitHub request failed ({exc.__class__.__name__})") from None
@@ -809,6 +879,20 @@ class GitHubServer:
             if m:
                 next_url = m.group(1)
         return data, next_url
+
+    @staticmethod
+    def _refusal(code: int, err_body: str, url: str) -> str:
+        """GitHub's code and message for a POST it refused, with the cure where there is one."""
+        try:
+            message = json.loads(err_body).get("message")
+        except (ValueError, AttributeError):
+            message = None
+        text = f"GitHub refused POST {url[len(API_BASE):]}: HTTP {code}"
+        if isinstance(message, str) and message:
+            text += f" {message[:REFUSAL_MESSAGE_LIMIT]}"
+        if 300 <= code < 400:
+            text += "; the repository has moved: correct `remote.origin.url`"
+        return text
 
     def _get_paginated(self, path: str) -> list[dict]:
         sep = "&" if "?" in path else "?"
@@ -904,7 +988,7 @@ class GitHubServer:
                 "context": CONTEXT,
                 "description": description[:DESCRIPTION_LIMIT],
             },
-            not_found_on_422_missing_commit=True,
+            status_post=True,
         )
 
     def open_heads(self) -> list[dict]:
@@ -933,9 +1017,12 @@ class GitHubServer:
                 head_oid = node.get("headRefOid")
                 num = node.get("number")
                 commits_nodes = ((node.get("commits") or {}).get("nodes")) or []
+                listed: str | None = None
                 verdict: str | None = None
                 if commits_nodes and isinstance(commits_nodes[0], dict):
                     commit_obj = commits_nodes[0].get("commit") or {}
+                    listed_oid = commit_obj.get("oid")
+                    listed = listed_oid if isinstance(listed_oid, str) else None
                     status_obj = commit_obj.get("status") or {}
                     ctx_obj = status_obj.get("context") or {}
                     raw_state = ctx_obj.get("state")
@@ -943,12 +1030,13 @@ class GitHubServer:
                         lowered = raw_state.lower()
                         if lowered in ("success", "failure"):
                             verdict = lowered
-                if isinstance(head_oid, str) and head_oid:
-                    out.append({
-                        "number": int(num) if isinstance(num, int) else 0,
-                        "head": head_oid,
-                        "verdict": verdict,
-                    })
+                # The rule decides what an answer without a head or a listed commit means.
+                out.append({
+                    "number": int(num) if isinstance(num, int) else 0,
+                    "head": head_oid if isinstance(head_oid, str) else None,
+                    "commit": listed,
+                    "verdict": verdict,
+                })
             page_info = prs.get("pageInfo") or {}
             if not page_info.get("hasNextPage"):
                 return out
@@ -1009,6 +1097,46 @@ def _write_json_atomic(path: Path, data: dict) -> None:
     os.replace(partial, path)
 
 
+def _receipt_of(rid: str, request: dict, receipt: dict) -> _Receipt | None:
+    """A receipt as the rule reads it from its request and its receipt, or None (§4)."""
+    kind = request.get("kind")
+    verdict = receipt.get("verdict")
+    tree = request.get("tree")
+    if kind not in ("full", "delta", "integration"):
+        return None
+    if verdict not in ("READY", "NEEDS_FIX"):
+        return None
+    if not isinstance(tree, str) or not tree or receipt.get("tree") != tree:
+        return None
+    base = request.get("base")
+    if base is not None and not isinstance(base, str):
+        return None
+    predecessor = request.get("predecessor")
+    if predecessor is not None and not isinstance(predecessor, str):
+        predecessor = None
+    merge = request.get("merge")
+    if merge is not None and not isinstance(merge, str):
+        merge = None
+    raw_parents = request.get("parents")
+    parents: tuple[str, ...] = ()
+    if isinstance(raw_parents, list) and all(isinstance(p, str) for p in raw_parents):
+        parents = tuple(raw_parents)
+    reviewer = receipt.get("reviewer")
+    ended = receipt.get("ended")
+    return _Receipt(
+        id=rid,
+        kind=kind,
+        base=base,
+        tree=tree,
+        predecessor=predecessor,
+        merge=merge,
+        parents=parents,
+        verdict=verdict,
+        reviewer=reviewer if isinstance(reviewer, str) else "",
+        ended=ended if isinstance(ended, str) else "",
+    )
+
+
 def _load_receipts(
     common_dir: Path,
     *,
@@ -1056,42 +1184,9 @@ def _load_receipts(
             if skipped_origins is not None:
                 skipped_origins.append(f"{rid} @ {orig_machine}:{orig_git_dir}")
             continue
-        kind = request.get("kind")
-        verdict = receipt.get("verdict")
-        tree = request.get("tree")
-        if kind not in ("full", "delta", "integration"):
-            continue
-        if verdict not in ("READY", "NEEDS_FIX"):
-            continue
-        if not isinstance(tree, str) or not tree or receipt.get("tree") != tree:
-            continue
-        base = request.get("base")
-        if base is not None and not isinstance(base, str):
-            continue
-        predecessor = request.get("predecessor")
-        if predecessor is not None and not isinstance(predecessor, str):
-            predecessor = None
-        merge = request.get("merge")
-        if merge is not None and not isinstance(merge, str):
-            merge = None
-        raw_parents = request.get("parents")
-        parents: tuple[str, ...] = ()
-        if isinstance(raw_parents, list) and all(isinstance(p, str) for p in raw_parents):
-            parents = tuple(raw_parents)
-        reviewer = receipt.get("reviewer")
-        ended = receipt.get("ended")
-        loaded[rid] = _Receipt(
-            id=rid,
-            kind=kind,
-            base=base,
-            tree=tree,
-            predecessor=predecessor,
-            merge=merge,
-            parents=parents,
-            verdict=verdict,
-            reviewer=reviewer if isinstance(reviewer, str) else "",
-            ended=ended if isinstance(ended, str) else "",
-        )
+        parsed = _receipt_of(rid, request, receipt)
+        if parsed is not None:
+            loaded[rid] = parsed
     return loaded
 
 
@@ -1114,18 +1209,47 @@ def _can_follow(prev: _Receipt, nxt: _Receipt) -> bool:
     return nxt.base == prev.tree
 
 
+def _reread_lineage(receipts: dict[str, _Receipt], r: _Receipt) -> list[str]:
+    """`r` and the NEEDS_FIX links it re-reads, oldest first (§4, the read chain).
+
+    A re-read continues a NEEDS_FIX link (the pointer selects it) and was shown that link's
+    own diff: the same first and the same last tree (the trees decide). It stands in the
+    link's place in the chain, and the link stays in the evidence. A review that continues
+    a NEEDS_FIX and was shown another diff is no re-read: a delta, or nothing.
+    """
+    lineage = [r.id]
+    cur = r
+    while cur.kind == "delta" and cur.predecessor in receipts and cur.predecessor not in lineage:
+        link = receipts[cur.predecessor]
+        if not (
+            link.kind in ("full", "delta")
+            and link.verdict == "NEEDS_FIX"
+            and link.base == cur.base
+            and link.tree == cur.tree
+        ):
+            break
+        lineage.insert(0, link.id)
+        cur = link
+    return lineage
+
+
 def _find_read_chain(
     receipts: dict[str, _Receipt], start_tree: str, target_tree: str
 ) -> list[str] | None:
-    """Shortest valid read chain of receipt IDs from start_tree to target_tree, or None."""
+    """Shortest valid read chain of receipt IDs from start_tree to target_tree, or None.
+
+    Each node is a receipt; a re-read joins where the link it re-reads joins, and the
+    chain names both (`_reread_lineage`).
+    """
     if start_tree == target_tree:
         return []
+    lineages = {rid: _reread_lineage(receipts, r) for rid, r in receipts.items()}
     queue: deque[tuple[str, list[str]]] = deque()
     visited: set[str] = set()
     for rid, r in receipts.items():
         if r.kind in ("full", "delta") and r.base == start_tree:
             visited.add(rid)
-            queue.append((rid, [rid]))
+            queue.append((rid, lineages[rid]))
     while queue:
         prev_id, path = queue.popleft()
         prev = receipts[prev_id]
@@ -1134,9 +1258,9 @@ def _find_read_chain(
         for rid, nxt in receipts.items():
             if rid in visited:
                 continue
-            if _can_follow(prev, nxt):
+            if any(_can_follow(prev, receipts[link]) for link in lineages[rid]):
                 visited.add(rid)
-                queue.append((rid, path + [rid]))
+                queue.append((rid, _dedup_preserve(path + lineages[rid])))
     return None
 
 
@@ -1288,8 +1412,12 @@ def _covers_at(
             p1, p2 = parents
             ok_p2, p2_on_main = sandbox.is_ancestor(p2, base)
             if not ok_p2:
-                res = _not_covered("failed to check whether second parent is on main")
-                memo[key] = res
+                res = _not_covered(
+                    "failed to check whether second parent is on main",
+                    hit_depth_limit=any_depth_limit,
+                )
+                if not any_depth_limit:
+                    memo[key] = res
                 return res
             if p2_on_main:
                 p1_mb = sandbox.unique_merge_base(p1, base)
@@ -1337,12 +1465,16 @@ def _covers_at(
                                     return cov
                             res = _not_covered(
                                 f"rule 3: merge {commit[:12]} differs from git's clean merge of "
-                                f"{p1[:12]} and {p2[:12]} and has no READY integration receipt"
+                                f"{p1[:12]} and {p2[:12]} and has no READY integration receipt",
+                                hit_depth_limit=any_depth_limit,
                             )
                             if not any_depth_limit:
                                 memo[key] = res
                             return res
-                        res = _not_covered("git merge-tree failed (missing object or unrelated histories)")
+                        res = _not_covered(
+                            "git merge-tree failed (missing object or unrelated histories)",
+                            hit_depth_limit=any_depth_limit,
+                        )
                         if not any_depth_limit:
                             memo[key] = res
                         return res
@@ -1352,8 +1484,7 @@ def _covers_at(
             if r.verdict == "READY" and r.kind in ("full", "delta") and r.tree == commit_tree and r.base != base_tree:
                 res = _not_covered(
                     f"rule 1: receipt {rid} covers tree {commit_tree[:12]} from base "
-                    f"{(r.base or '-')[:12]}, not server base {base[:12]} (tree {base_tree[:12]}); "
-                    "`git fetch origin`, then `review-start --full`",
+                    f"{(r.base or '-')[:12]}, not base {base[:12]} (tree {base_tree[:12]})",
                     hit_depth_limit=any_depth_limit,
                 )
                 if not any_depth_limit:
@@ -1375,6 +1506,91 @@ def _evaluate_covers(
     sandbox: _Sandbox, receipts: dict[str, _Receipt], commit: str, base: str
 ) -> _Coverage:
     return _covers_at(sandbox, receipts, commit, base, MERGE_DEPTH, {}, set(), {})
+
+
+def _cure(
+    sandbox: _Sandbox,
+    receipts: dict[str, _Receipt],
+    head: str,
+    base: str,
+    *,
+    full_base: str | None,
+    tracking_ref: str | None,
+) -> str:
+    """The review that would be accepted for `head` at `base`, from what the rule finds (§4).
+
+    The nearest commit under `head` that rule 1b could start from (its base's tree is
+    `base`'s, and it is covered) names a delta from it; none names a full review, with
+    `git fetch origin` first when the base a full review takes here (`full_base`) is not
+    `base`.
+    """
+    base_tree = sandbox.tree_of(base)
+    memo: dict[tuple[str, str], _Coverage] = {}
+    in_progress: set[tuple[str, str]] = set()
+    chain_cache: dict[tuple[str, str], list[str] | None] = {}
+    ok, ancestors = sandbox.ancestors_between(base, head)
+    for anc_commit, _anc_tree in reversed(ancestors if ok else []):
+        if anc_commit == head:
+            continue
+        anc_mb = sandbox.unique_merge_base(anc_commit, base)
+        if anc_mb is None or sandbox.tree_of(anc_mb) != base_tree:
+            continue
+        cov = _covers_at(sandbox, receipts, anc_commit, anc_mb, MERGE_DEPTH, memo, in_progress, chain_cache)
+        if cov.covered:
+            return f"`review-start --delta --from {anc_commit}` (the nearest covered commit under it)"
+    if full_base == base:
+        return "`review-start --full`"
+    tracked = (
+        f"this clone's {tracking_ref.removeprefix('refs/remotes/')} gives base {full_base[:12]}"
+        if tracking_ref and full_base
+        else "this clone tracks no main (`origin/HEAD` or `origin/main`) it shares one merge base with"
+    )
+    return f"`git fetch origin`, then `review-start --full` ({tracked}, the server's is {base[:12]})"
+
+
+def refusal_before_review(
+    clone: str, sandbox: _Sandbox, machine: str | None, request: dict, head: str
+) -> str | None:
+    """review-start's question (§4): would a commit of the request's tree on `head` be covered
+    if this review ended READY? None when it would; else the refusal, naming the cure.
+
+    The receipts are this clone's plus this one; the base is taken as `--full` takes it.
+    """
+    if machine is None:
+        return "missing machine identifier (/etc/machine-id or IOPlatformUUID); `publish` reads no receipts"
+    tracking_ref, tip = GitPort.tracking_tip(clone)
+    if tip is None:
+        return (
+            "this clone tracks no main (`origin/HEAD` or `origin/main`), so a review has no base "
+            "`publish` accepts: `git fetch origin`, `git remote set-head origin --auto`, then "
+            "`review-start --full`"
+        )
+    tree = request.get("tree")
+    commit = head if sandbox.tree_of(head) == tree else sandbox.make_commit(str(tree), [head])
+    if commit is None:
+        return f"cannot write the commit of tree {str(tree)[:12]} on {head[:12]} in the rule's repository"
+    ok, bases = sandbox.merge_bases(commit, tip)
+    if not ok or not bases:
+        msg = f"cannot compute the merge base of {head[:12]} and {tracking_ref}"
+        return f"shallow clone ({msg})" if sandbox.has_shallow_file() else msg
+    if len(bases) > 1:
+        return (
+            f"{head[:12]} and {tracking_ref} have {len(bases)} merge bases, and `publish` refuses a "
+            "commit with more than one; merge the tracked main in first"
+        )
+    receipts = _load_receipts(sandbox.common_dir, machine=machine)
+    # Named so, not by its id: no receipt of it exists, and the refusal's reason may name it.
+    this_review = _receipt_of("(this review)", request, {"tree": tree, "verdict": "READY"})
+    if this_review is None:
+        return "this review's request is not one the rule reads"
+    cov = _evaluate_covers(sandbox, {**receipts, this_review.id: this_review}, commit, bases[0])
+    if cov.covered:
+        return None
+    cure = _cure(sandbox, receipts, commit, bases[0], full_base=bases[0], tracking_ref=tracking_ref)
+    return (
+        f"a commit of this tree on {head[:12]} would not be covered if this review ended READY "
+        f"({cov.reason}); the review that would be accepted: {cure}"
+    )
 
 
 def _nearest_receipt_diff(
@@ -1598,32 +1814,78 @@ def _resolve_base_with_server(
     return _BaseResolution(status="ok", base=base)
 
 
+def _withdrawal_description(reason: str) -> str:
+    """The description of a `failure` that withdraws a verdict, as `withdraw` words it (§8)."""
+    return f"withdrawn: {reason}"[:DESCRIPTION_LIMIT]
+
+
+def _overwritten_failure_description(statuses: list[dict]) -> str:
+    """The newest `failure`'s own description, to put that withdrawal back (§5 steps 4 and 6)."""
+    prior_fail = _newest_verdict_failure(statuses)
+    prior_desc = prior_fail.get("description") if prior_fail is not None else ""
+    return (
+        prior_desc[:DESCRIPTION_LIMIT]
+        if isinstance(prior_desc, str) and prior_desc
+        else "withdrawn (restored after publish race)"
+    )
+
+
+def _mark_description(common_dir: Path, receipt_ids) -> str | None:
+    """The withdrawal description for the first of these receipts marked in this clone, or None."""
+    reviews = common_dir / "verify-reviews"
+    for rid in receipt_ids:
+        mark_path = reviews / f"{rid}.withdrawn.json"
+        if mark_path.exists():
+            reason = (_read_json(mark_path) or {}).get("reason")
+            if not isinstance(reason, str) or not reason:
+                reason = f"review {rid} was withdrawn in this clone"
+            return _withdrawal_description(reason)
+    return None
+
+
+def _coverage_without_marks(
+    sandbox: _Sandbox, common_dir: Path, machine: str, commit: str, base: str
+) -> _Coverage:
+    """`covers` with this clone's marks left out: what a withdrawn commit's coverage rested on."""
+    unmarked = _load_receipts(common_dir, machine=machine, include_withdrawn=True)
+    return _evaluate_covers(sandbox, unmarked, commit, base)
+
+
 def _restore_overwritten_withdrawal(
     head: str,
-    statuses: list[dict],
+    description: str,
     server,
     *,
     how: str | None,
     receipts: tuple[str, ...],
     branch: str,
     open_head_prs: tuple[dict, ...],
+    posted_before: bool,
 ) -> _PublishResult:
-    """Restore an overwritten verify/verdict withdrawal (landing-v2.md §5 steps 4 & 6).
+    """Put a withdrawal back over a `success` (landing-v2.md §5 steps 3, 4 and 6).
 
-    Called when `statuses` holds a `failure` under a non-`failure` newest status: posts
-    `failure` with the newest failure's own description and reads back once more.
+    A `failure` that a newer `success` overwrote (step 4, step 6), or a review this commit's
+    coverage needs that was marked in this clone (step 3, step 6): posts `failure` with the
+    withdrawal's own description and reads back once more. `posted_before`: this call's
+    own `success` was recorded already (step 6), so `posted` holds whatever happens here.
     """
-    prior_fail = _newest_verdict_failure(statuses)
-    prior_desc = prior_fail.get("description") if prior_fail is not None else ""
-    restore_desc = (
-        prior_desc[:DESCRIPTION_LIMIT]
-        if isinstance(prior_desc, str) and prior_desc
-        else "withdrawn (restored after publish race)"
-    )
+    restore_desc = description[:DESCRIPTION_LIMIT]
     try:
         server.post_status(head, "failure", restore_desc)
     except Exception as exc:
-        if _is_error(exc, "NotFound") or _is_error(exc, "Unread"):
+        if _is_error(exc, "Refused") or _is_error(exc, "NotFound"):
+            # Nothing was written: the `success` is still the newest.
+            return _PublishResult(
+                outcome="unconfirmed",
+                posted=posted_before,
+                how=how,
+                receipts=receipts,
+                head=head,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                reason=f"a withdrawal stands, but its failure was not recorded: {exc}",
+            )
+        if _is_error(exc, "Unread"):
             return _PublishResult(
                 outcome="unconfirmed",
                 posted=True,
@@ -1672,6 +1934,67 @@ def _restore_overwritten_withdrawal(
         open_head_prs=open_head_prs,
         reason="overwritten withdrawal found, but readback after restoring failure did not show failure",
     )
+
+
+def _withdrawn_here(
+    head: str,
+    server,
+    description: str,
+    *,
+    how: str | None,
+    receipts: tuple[str, ...],
+    branch: str,
+) -> _PublishResult:
+    """§5 step 3: H's coverage needs a review withdrawn in this clone. A `success` that is the
+    newest gets a `failure` over it; nothing else is posted."""
+    try:
+        statuses = server.statuses(head)
+    except Exception as exc:
+        if _is_error(exc, "Unread"):
+            return _PublishResult(
+                outcome="unread",
+                how=how,
+                receipts=receipts,
+                head=head,
+                branch=branch,
+                reason=f"a review this commit needs was withdrawn here; statuses failed: {exc}",
+            )
+        raise
+    newest = _newest_verdict_status(statuses)
+    if newest is not None and newest.get("state") == "success":
+        return _restore_overwritten_withdrawal(
+            head,
+            description,
+            server,
+            how=how,
+            receipts=receipts,
+            branch=branch,
+            open_head_prs=(),
+            posted_before=False,
+        )
+    return _PublishResult(
+        outcome="withdrawn",
+        posted=False,
+        how=how,
+        receipts=receipts,
+        head=head,
+        branch=branch,
+        reason=f"a review this commit needs was withdrawn in this clone ({description})",
+    )
+
+
+def _withdrawn_since_judged(
+    common_dir: Path, machine: str, head: str, base: str, cov: _Coverage
+) -> str | None:
+    """§5 step 6: the marks read again once a `success` stands. When a review the judgement
+    used is marked now and H is no longer covered with the marks, the withdrawal's
+    description; else None (`withdraw` keeps a head another review still covers)."""
+    description = _mark_description(common_dir, cov.receipts)
+    if description is None:
+        return None
+    with _Sandbox(common_dir) as sandbox:
+        now = _evaluate_covers(sandbox, _load_receipts(common_dir, machine=machine), head, base)
+    return None if now.covered else description
 
 
 def _publish_core(
@@ -1727,9 +2050,29 @@ def _publish_core(
         )
         cov = _evaluate_covers(sandbox, receipts, head, base_res.base)
         if not cov.covered:
+            # Covered with this clone's marks left out: a review it needs was withdrawn here.
+            cov_unmarked = _coverage_without_marks(
+                sandbox, common_dir, resolved_machine, head, base_res.base
+            )
+            if cov_unmarked.covered:
+                return _withdrawn_here(
+                    head,
+                    server,
+                    _mark_description(common_dir, cov_unmarked.receipts)
+                    or _withdrawal_description("a review this commit needs was withdrawn in this clone"),
+                    how=cov_unmarked.how,
+                    receipts=tuple(cov_unmarked.receipts),
+                    branch=branch,
+                )
             msg = cov.reason
             if skipped_origins:
                 msg = f"{msg} (ignored receipts from other places: {', '.join(skipped_origins)})"
+            tracking_ref, tip = GitPort.tracking_tip(clone)
+            full_base = sandbox.unique_merge_base(head, tip) if tip else None
+            cure = _cure(
+                sandbox, receipts, head, base_res.base, full_base=full_base, tracking_ref=tracking_ref
+            )
+            msg = f"{msg}; the review that would be accepted: {cure}"
             nearest_id, nearest_paths = _nearest_receipt_diff(sandbox, receipts, sandbox.tree_of(head))
             return _PublishResult(
                 outcome="refused",
@@ -1820,12 +2163,13 @@ def _publish_core(
             )
         return _restore_overwritten_withdrawal(
             head,
-            statuses,
+            _overwritten_failure_description(statuses),
             server,
             how=cov.how,
             receipts=cov_receipts,
             branch=branch,
             open_head_prs=open_head_prs,
+            posted_before=False,
         )
 
     try:
@@ -1844,6 +2188,20 @@ def _publish_core(
         raise
 
     if newest is not None and newest.get("state") == "success" and newest.get("creator") == me:
+        withdrawn_desc = _withdrawn_since_judged(
+            common_dir, resolved_machine, head, base_res.base, cov
+        )
+        if withdrawn_desc is not None:
+            return _restore_overwritten_withdrawal(
+                head,
+                withdrawn_desc,
+                server,
+                how=cov.how,
+                receipts=cov_receipts,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                posted_before=False,
+            )
         return _PublishResult(
             outcome="published",
             posted=False,
@@ -1876,6 +2234,18 @@ def _publish_core(
                 open_head_prs=open_head_prs,
                 reason=f"commit {head} not found on server",
                 not_on_server=True,
+            )
+        if _is_error(exc, "Refused"):
+            # GitHub answered and recorded nothing: not a POST that may be posted.
+            return _PublishResult(
+                outcome="unread",
+                posted=False,
+                how=cov.how,
+                receipts=cov_receipts,
+                head=head,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                reason=f"nothing was written: {exc}",
             )
         if _is_error(exc, "Unread"):
             return _PublishResult(
@@ -1922,12 +2292,13 @@ def _publish_core(
     if _has_verdict_failure(after):
         return _restore_overwritten_withdrawal(
             head,
-            after,
+            _overwritten_failure_description(after),
             server,
             how=cov.how,
             receipts=cov_receipts,
             branch=branch,
             open_head_prs=open_head_prs,
+            posted_before=True,
         )
 
     if (
@@ -1935,6 +2306,22 @@ def _publish_core(
         and newest_after.get("state") == "success"
         and newest_after.get("creator") == me
     ):
+        # A `withdraw` in this clone between the judgement and the post: of two calls that
+        # overlap, one sees the other (§5 step 6; it writes its marks before it reads the heads).
+        withdrawn_desc = _withdrawn_since_judged(
+            common_dir, resolved_machine, head, base_res.base, cov
+        )
+        if withdrawn_desc is not None:
+            return _restore_overwritten_withdrawal(
+                head,
+                withdrawn_desc,
+                server,
+                how=cov.how,
+                receipts=cov_receipts,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                posted_before=True,
+            )
         return _PublishResult(
             outcome="published",
             posted=True,
@@ -1984,6 +2371,7 @@ class _ReadbackResult:
     error: str | None = None
     unconfirmed: tuple[str, ...] = ()
     commit_prior_pointer: str | None = None
+    refusals: tuple[str, ...] = ()  # GitHub refused a failure put back over a success
 
 
 def _collect_receipts_to_mark(
@@ -2052,6 +2440,7 @@ def _readback_failed(
 ) -> _ReadbackResult:
     """Read back newest verify/verdict on every failed commit, retrying up to WITHDRAW_POST_LIMIT."""
     unconfirmed: list[str] = []
+    refusals: list[str] = []
     commit_prior_pointer: str | None = None
     for head_oid in failed:
         confirmed = False
@@ -2082,6 +2471,9 @@ def _readback_failed(
                             unconfirmed=tuple(unconfirmed),
                             commit_prior_pointer=commit_prior_pointer,
                         )
+                    if _is_error(exc, "Refused"):
+                        refusals.append(f"{head_oid[:12]}: {exc}")
+                        break
                     if _is_error(exc, "NotFound"):
                         break
                     raise
@@ -2091,6 +2483,7 @@ def _readback_failed(
         error=None,
         unconfirmed=tuple(unconfirmed),
         commit_prior_pointer=commit_prior_pointer,
+        refusals=tuple(refusals),
     )
 
 
@@ -2131,7 +2524,7 @@ def withdraw(
         return reply("refused", msg=f"invalid commit id: {commit!r}")
 
     resolved_machine = _resolve_machine(machine)
-    fail_desc = f"withdrawn: {reason}"[:DESCRIPTION_LIMIT]
+    fail_desc = _withdrawal_description(reason)
     reviews_dir = common_dir / "verify-reviews"
 
     # Step 1 (What it posts first): post failure on the named commit before any mark.
@@ -2146,6 +2539,8 @@ def withdraw(
     except Exception as exc:
         if _is_error(exc, "NotFound"):
             return reply("refused", msg=f"commit {commit} not found on server")
+        if _is_error(exc, "Refused"):
+            return reply("unread", msg=f"nothing was written: {exc}")
         if _is_error(exc, "Unread"):
             return reply("unread", msg=f"post_status(failure) failed for {commit[:12]}: {exc}")
         raise
@@ -2231,12 +2626,40 @@ def withdraw(
                 green_heads: list[str] = []
                 seen_heads: set[str] = {commit}
                 for entry in open_prs:
-                    head_oid = entry.get("head")
-                    if (
-                        entry.get("verdict") == "success"
-                        and isinstance(head_oid, str)
-                        and head_oid not in seen_heads
-                    ):
+                    head_oid, listed = entry.get("head"), entry.get("commit")
+                    if not (_is_full_oid(head_oid) and _is_full_oid(listed)):
+                        return reply(
+                            "unread",
+                            marked=marked_written,
+                            failed=failed,
+                            msg=(
+                                f"open_heads answered pull request #{entry.get('number')} without its "
+                                "head or the commit its verdict was read from"
+                            ),
+                        )
+                    if head_oid in seen_heads:
+                        continue
+                    verdict = entry.get("verdict")
+                    if listed != head_oid:
+                        # The verdict was read from another commit of the pull request (S10
+                        # broken): the head's own statuses decide, never "not green".
+                        try:
+                            newest = _newest_verdict_status(server.statuses(head_oid))
+                        except Exception as exc:
+                            if _is_error(exc, "NotFound"):
+                                not_judged.append(head_oid)
+                                seen_heads.add(head_oid)
+                                continue
+                            if _is_error(exc, "Unread"):
+                                return reply(
+                                    "unread",
+                                    marked=marked_written,
+                                    failed=failed,
+                                    msg=f"statuses failed for open head {head_oid[:12]}: {exc}",
+                                )
+                            raise
+                        verdict = newest.get("state") if newest is not None else None
+                    if verdict == "success":
                         seen_heads.add(head_oid)
                         green_heads.append(head_oid)
 
@@ -2280,6 +2703,18 @@ def withdraw(
             if _is_error(exc, "NotFound"):
                 not_judged.append(head_oid)
                 continue
+            if _is_error(exc, "Refused"):
+                # A failure put over a green head and refused: its success stays the newest
+                # (INTERFACE §4, `Refused`).
+                return reply(
+                    "unconfirmed",
+                    marked=marked_written,
+                    failed=failed,
+                    kept=kept,
+                    not_judged=not_judged,
+                    pointers=pointers,
+                    msg=f"nothing was written on {head_oid[:12]}, its success stays the newest: {exc}",
+                )
             if _is_error(exc, "Unread"):
                 return reply(
                     "unread",
@@ -2327,7 +2762,8 @@ def withdraw(
             kept=kept,
             not_judged=not_judged,
             pointers=pointers,
-            msg=f"readback did not show failure on: {', '.join(h[:12] for h in rb.unconfirmed)}",
+            msg=f"readback did not show failure on: {', '.join(h[:12] for h in rb.unconfirmed)}"
+            + "".join(f"; {refusal}" for refusal in rb.refusals),
         )
 
     if not marked_written:
@@ -2377,7 +2813,7 @@ def _build_real_server(
     clone: str,
     *,
     verdict_app_path: str | None = None,
-    urlopen=urllib.request.urlopen,
+    urlopen=ApiHttp.urlopen,
 ) -> tuple[str | None, GitHubServer | None, str | None]:
     url = GitPort.origin_url(clone)
     repo = parse_github_repo(url)
@@ -2400,7 +2836,7 @@ def publish_cli(
     repo: str | None = None,
     machine: str | None = None,
     verdict_app_path: str | None = None,
-    urlopen=urllib.request.urlopen,
+    urlopen=ApiHttp.urlopen,
 ) -> tuple[int, list[str]]:
     """CLI publish: steps 1-7 with landing-v2.md §5 exit codes (0, 2, 3, 4, 5)."""
     if server is None:
@@ -2471,9 +2907,10 @@ def publish_cli(
         return 4, [f"verdict=withdrawn repo={repo} commit={res.head or commit or 'HEAD'} reason={res.reason}"]
 
     if res.outcome == "unconfirmed":
+        may_be = "the status may be posted; " if res.posted else ""
         return 5, [
             f"verdict=unconfirmed repo={repo} commit={res.head or commit or 'HEAD'} "
-            f"reason={res.reason}; the status may be posted; run `publish` again"
+            f"reason={res.reason}; {may_be}run `publish` again"
         ]
 
     return 2, [f"verdict=unread repo={repo} commit={res.head or commit or 'HEAD'} reason={res.reason}"]
@@ -2488,7 +2925,7 @@ def withdraw_cli(
     repo: str | None = None,
     machine: str | None = None,
     verdict_app_path: str | None = None,
-    urlopen=urllib.request.urlopen,
+    urlopen=ApiHttp.urlopen,
 ) -> tuple[int, list[str]]:
     """CLI withdraw: landing-v2.md §8 with exit codes (0, 2, 3, 5)."""
     if not reason or not reason.strip():
