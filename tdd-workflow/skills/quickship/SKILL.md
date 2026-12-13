@@ -15,6 +15,10 @@ allowed-tools: Bash(git *), Bash(gh *), Bash(npm *), Bash(pnpm *), Bash(node *),
 - Worktree: !`git rev-parse --show-toplevel`
 - Worktrees: !`git worktree list --porcelain`
 
+`<REPO>` is the `<owner>/<name>` in `git remote get-url origin`, the repository every
+push here goes to. Every `gh` call and script below names it (`-R <REPO>`,
+`repos/<REPO>/…`, `--repo <REPO>`), so none reads gh's default repository.
+
 **The approval.** This run's approval (the typed `/quickship`, or
 `/approve quickship`) is spent by the landing taking effect, never by invoking
 this skill, by a push that was rejected or by a PR the merge queue removed: retry
@@ -24,9 +28,7 @@ production (`/promote`, `/release`, `/hotfix`) need their own approval.
 
 1. **Only main, in the primary checkout.** Otherwise STOP and use /ship from the
    feature branch. Never switch branches in a shared tree. If nothing changed, STOP.
-   **Which landing path:** `<REPO>` is the `<owner>/<name>` in `git remote get-url
-   origin`, where step 7 pushes; every script here takes it as `--repo <REPO>`.
-   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode --repo <REPO>`.
+   **Which landing path:** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode --repo <REPO>`.
    `1` `merge_queue=none` → push to main (step 7). `0` `merge_queue=required` →
    GitHub refuses every push to main (`GH013 … Changes must be made through the
    merge queue`), so step 7 lands through a PR instead. `2` → GitHub could not be
@@ -76,16 +78,16 @@ production (`/promote`, `/release`, `/hotfix`) need their own approval.
      `git rev-parse HEAD`, `<S>` its first 12 characters. Push it to a branch of
      its own, `git push origin HEAD:refs/heads/quickship/<S>` (not a release: the
      approval is spent by the merge), then open the PR
-     `gh pr create --base main --head quickship/<S> --title "<the commit's conventional subject>" --body "Landed by /quickship through the merge queue."`
+     `gh pr create -R <REPO> --base main --head quickship/<S> --title "<the commit's conventional subject>" --body "Landed by /quickship through the merge queue."`
      and take `<PR>` from the URL it prints. Then land it exactly as /ship's "Land
      through the merge queue" (a) to (c) says (`${CLAUDE_PLUGIN_ROOT}/skills/ship/SKILL.md`),
      with `<SHA>` = `<C>`: `wait-mergeable.py <PR> --head <C> --queue --repo <REPO>`, then
-     `gh pr merge <PR> --squash --match-head-commit <C>`, then
+     `gh pr merge <PR> -R <REPO> --squash --match-head-commit <C>`, then
      `merge-queue.py await <PR> --head <C> --slice-min 9 --repo <REPO>` as a background command,
      every exit read as /ship's (c) reads it (`head_moved` dequeues first, `2` is
      read again once).
      `merged=<M>` → `<P>` is `<M>`, the squash commit the queue put on main; delete
-     the branch (`gh api -X DELETE repos/:owner/:repo/git/refs/heads/quickship/<S>`,
+     the branch (`gh api -X DELETE repos/<REPO>/git/refs/heads/quickship/<S>`,
      a 422 means it is already gone). `removed` → name the failing merge-group run (or that its runs were still
      `running` or `unread`);
      a fix is a new commit, checked and pushed to the same branch after

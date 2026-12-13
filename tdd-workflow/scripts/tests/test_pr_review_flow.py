@@ -74,8 +74,8 @@ class LandsExactlyTheReviewedHeadTest(unittest.TestCase):
         land = text[text.index("## Steps (land)"):text.index("## Integrate main")]
         covers = "python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-covers <PR>"
         self.assertIn(covers, commands(land))
-        self.assertLess(land.index(covers), land.index("gh pr merge <PR> --squash --match-head-commit <SHA>"))
-        self.assertLess(land.index("gh pr view --json number,state,headRefOid"), land.index(covers))
+        self.assertLess(land.index(covers), land.index("gh pr merge <PR> -R <REPO> --squash --match-head-commit <SHA>"))
+        self.assertLess(land.index("gh pr view <current> -R <REPO> --json number,state,headRefOid"), land.index(covers))
         self.assertIn("Never land a head no verdict covers.", words(land))
         self.assertIn("open-for-review.md", land)
         self.assertIn("STOP", land[land.index(covers):land.index("4. **Which landing path")])

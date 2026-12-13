@@ -15,6 +15,9 @@ allowed-tools: Bash(git *), Bash(gh *), Bash(npm run *), Bash(pnpm *), Bash(node
 - Diff stats: !`git diff --stat HEAD`
 
 Each command is one plain call, with literal values. Never pipe a release command.
+`<REPO>` is the `<owner>/<name>` in `git remote get-url origin`, the repository every
+push here goes to. Every `gh` call and script below names it (`-R <REPO>`,
+`repos/<REPO>/…`, `--repo <REPO>`), so none reads gh's default repository.
 Stay on this branch; use a feature branch for /ship. Main uses /quickship.
 
 ## Two phases, one approval
@@ -45,10 +48,10 @@ each need their own approval.
   any comments the owner added after approving too: when one asks for a change,
   say so and ask before landing; praise ("mooi") needs nothing.
 - Changes requested, or comments with no approval on the head → read them
-  (`gh pr view <PR> --comments`, and `gh api repos/:owner/:repo/pulls/<PR>/comments`
+  (`gh pr view <PR> -R <REPO> --comments`, and `gh api repos/<REPO>/pulls/<PR>/comments`
   for the line comments), fix in this chat, VERIFY the change as VERIFY step 4
   says, then open for review again (it updates the PR) and report.
-- A failing check → read it (`gh pr checks <PR>`), fix what is this change's, report.
+- A failing check → read it (`gh pr checks <PR> -R <REPO>`), fix what is this change's, report.
 Do not merge on a wake alone: the gate decides from the review, and so do you.
 
 ## Steps (land)
@@ -62,7 +65,8 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
    --delta`, then the reviewer, then `record`), then validation. Check it now, before committing and before
    merging main; those steps do not re-arm VERIFY. A new feature change does.
 
-3. **The PR the owner reviewed.** `gh pr view --json number,state,headRefOid,headRefName,url`.
+3. **The PR the owner reviewed.** `gh pr view <current> -R <REPO> --json number,state,headRefOid,headRefName,url`,
+   where `<current>` is `git branch --show-current` (gh takes no PR from the checkout once `-R` is given).
    From here on `<PR>`, `<SHA>` (its head) and `<BRANCH>` are written literally.
    - **No open PR**, or uncommitted reviewed work, or `git rev-parse HEAD` is not
      `<SHA>`: the owner has not seen this. Open for review now
@@ -82,11 +86,8 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
      in the bullet above (when its sole approval is a GitHub review of the older head, it STOPS).
      Never land a head no verdict covers.
 
-4. **Which landing path.** `<REPO>` is the `<owner>/<name>` in `git remote get-url
-   origin`, the repository every push here goes to; every script below takes it as
-   `--repo <REPO>`, so none reads gh's default repository.
-   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode --repo <REPO>` reads main's
-   active rules on GitHub:
+4. **Which landing path.** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode --repo <REPO>`
+   reads main's active rules on GitHub:
    - `0` `merge_queue=required` → land through the queue: "Land through the merge
      queue" below replaces steps 4 to 6, then continue at (7).
    - `1` `merge_queue=none` → land directly, steps 4 to 6 as they stand.
@@ -103,7 +104,7 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
    seven measured settles took at most 26 s). Its last line and exit:
    - `0` `CLEAN` / `HAS_HOOKS` → merge now (5), in the same minute.
    - `6` `UNSTABLE` at the bound → mergeable, but a check that is not required is
-     failing or pending: merge (5), and name those checks from `gh pr checks <PR>`.
+     failing or pending: merge (5), and name those checks from `gh pr checks <PR> -R <REPO>`.
    - `3` `DIRTY` / `BEHIND` → main must come in first: "Integrate main" below,
      then push the integration as open-for-review step 4 does and set `<SHA>` to
      it, run `review-covers <PR>` again, and wait again. A clean integration keeps
@@ -111,9 +112,9 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
      as a GitHub review no longer covers it: tell the owner the PR was brought up
      to date with main and needs their approval again (on GitHub, or `/ship`), and
      STOP. A typed approval, or the standing approval naming `ship`, covers it: go on.
-   - `4` `BLOCKED` → a required check or review is missing: `gh pr checks <PR>`,
+   - `4` `BLOCKED` → a required check or review is missing: `gh pr checks <PR> -R <REPO>`,
      report it, STOP. `--admin` only when the user explicitly asks to force:
-     `gh pr merge <PR> --squash --admin --match-head-commit <SHA>`. Never silently.
+     `gh pr merge <PR> -R <REPO> --squash --admin --match-head-commit <SHA>`. Never silently.
    - `5` `merge_state_wait_deadline` → report the state it names and STOP; the
      user decides.
    - `7` → the PR is no longer open: go to (6).
@@ -123,7 +124,7 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
    whole suite gates production. Bringing the branch up to date anyway would cost
    the owner's GitHub approval for no conflict.
 
-5. **Merge:** `gh pr merge <PR> --squash --match-head-commit <SHA>`. No pipe (the
+5. **Merge:** `gh pr merge <PR> -R <REPO> --squash --match-head-commit <SHA>`. No pipe (the
    release gate refuses a piped release: a pipe reports its last command's
    status). No `--delete-branch`: in a worktree gh merges on GitHub, then checks
    out `main` to delete the local branch, fails with `fatal: 'main' is already
@@ -133,10 +134,10 @@ Do not merge on a wake alone: the gate decides from the review, and so do you.
    it is the head a GitHub review must have approved.
 
 6. **The verdict comes from the PR, never from the merge command's exit code:**
-   `gh pr view <PR> --json state,mergeCommit -q '.state + " " + (.mergeCommit.oid // "-")'`.
+   `gh pr view <PR> -R <REPO> --json state,mergeCommit -q '.state + " " + (.mergeCommit.oid // "-")'`.
    `MERGED <sha>` is the verdict; anything else is a failed merge, and the merge
    command's output is the reason. After `MERGED`, delete the remote branch:
-   `gh api -X DELETE repos/:owner/:repo/git/refs/heads/<BRANCH>`, the PR's own
+   `gh api -X DELETE repos/<REPO>/git/refs/heads/<BRANCH>`, the PR's own
    head branch, never `main`/`master` (the release gate refuses deleting main
    through the API). A 422 "Reference does not exist" means the repository's
    "Automatically delete head branches" setting already removed it: done.
@@ -207,12 +208,12 @@ a. **Settle**, in the background (`run_in_background: true`), acting on its
      push as open-for-review step 4 does, set `<SHA>`, `review-covers <PR>` again,
      wait again; the GitHub-review rule of step 4 holds for that new head.
    - `4` `BLOCKED` at the 180 s bound → the PR's own required check or a review is
-     missing (`gh pr checks <PR>`). A check still running: wait again. Otherwise
+     missing (`gh pr checks <PR> -R <REPO>`). A check still running: wait again. Otherwise
      report it and STOP. GitHub refuses an enqueue until the PR's own requirements
      pass (a known regression, community #190610), so never enqueue before CLEAN.
    - `5`, `6`, `7` → as in step 4.
 
-b. **Enqueue:** `gh pr merge <PR> --squash --match-head-commit <SHA>`, the same
+b. **Enqueue:** `gh pr merge <PR> -R <REPO> --squash --match-head-commit <SHA>`, the same
    command as the direct merge: on a queue branch gh adds the PR to the queue
    instead (no `--auto` needed; no `--delete-branch`, which gh refuses there). Its
    output says `will be added to the merge queue for main when ready`, or
@@ -324,7 +325,7 @@ commit and run `verify-state.py check --commit` on it; adopt it only when that
 exits 0, otherwise STOP and report the unreviewed head.
 
 Main's newest `endoxia/main-health` status:
-`gh api repos/:owner/:repo/commits/main/statuses --jq '[.[] | select(.context == "endoxia/main-health")][0] // null'`.
+`gh api repos/<REPO>/commits/main/statuses --jq '[.[] | select(.context == "endoxia/main-health")][0] // null'`.
 A red main never blocks a ship: print the failing status and say whether this
 change fixes it. Missing or pending health is reported too; an API error means
 unknown health and does not block this ship. Through a merge queue a merge can no

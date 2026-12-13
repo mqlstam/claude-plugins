@@ -118,6 +118,21 @@ class PrimaryCheckoutTest(Checkouts):
         finally:
             os.unlink(link)
 
+    def test_dot_dot_after_a_symlink_is_taken_where_the_kernel_takes_it(self):
+        # `link` points into the primary checkout; `link/..` is then the primary's
+        # `packages`, not `link`'s own parent (git -C and rm resolve the link first).
+        os.makedirs(os.path.join(self.primary, "packages", "core"), exist_ok=True)
+        link = os.path.join(self.tmp, "home", "core-link")
+        os.symlink(os.path.join(self.primary, "packages", "core"), link)
+        try:
+            self.refused(f"git -C {link}/.. switch main", cwd=self.lane, word="primary checkout")
+            self.refused(f"rm -rf {link}/../..", cwd=self.lane)
+            self.refused("git -C ../.. switch main", cwd=link, word="primary checkout")
+            # The shell's own cd is logical: `cd link/..` is the link's own parent.
+            self.allowed(f"cd {link}/.. && git switch main", cwd=self.lane)
+        finally:
+            os.unlink(link)
+
     def test_moving_or_discarding_in_the_primary_checkout_is_refused(self):
         for command in ("git switch -c hotfix/x abc123", "git switch main", "git checkout -b x",
                         "git checkout --theirs docs/x.md", "git checkout origin/main -- scripts/check.mjs",

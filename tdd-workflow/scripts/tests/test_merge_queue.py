@@ -500,7 +500,7 @@ class SkillContractTest(unittest.TestCase):
             text = self.skill(name)
             queue = text[text.index("Through the merge queue" if name == "merge" else "## Land through the merge queue"):]
             self.assertIn("wait-mergeable.py <PR> --head <SHA> --queue", queue, name)
-            self.assertIn("`gh pr merge <PR> --squash --match-head-commit <SHA>`", queue, name)
+            self.assertIn("`gh pr merge <PR> -R <REPO> --squash --match-head-commit <SHA>`", queue, name)
             self.assertIn("merge-queue.py await <PR> --head <SHA> --slice-min 9", queue, name)
             self.assertIn("merge-queue.py dequeue <PR>", queue, name)
             self.assertNotIn("gh pr merge <PR> --auto", queue, name)
@@ -535,8 +535,8 @@ class SkillContractTest(unittest.TestCase):
         text = self.skill("quickship")
         self.assertIn("release-actions: push-main | merge", text)
         self.assertIn("git push origin HEAD:refs/heads/quickship/<S>", text)
-        self.assertIn("gh pr create --base main --head quickship/<S>", text)
-        self.assertIn("gh pr merge <PR> --squash --match-head-commit <C>", text)
+        self.assertIn("gh pr create -R <REPO> --base main --head quickship/<S>", text)
+        self.assertIn("gh pr merge <PR> -R <REPO> --squash --match-head-commit <C>", text)
         self.assertIn("`<P>` is `<M>`", text)
         self.assertIn("Only main, in the primary checkout.", text)
 

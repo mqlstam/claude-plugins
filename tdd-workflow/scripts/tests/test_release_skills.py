@@ -66,7 +66,7 @@ class ReleaseSkillsTest(unittest.TestCase):
                            (skill("merge"), "merge")):
             self.assertIn("scripts/wait-mergeable.py <PR> --head <SHA>", text, name)
             self.assertIn("run_in_background: true", text, name)
-            self.assertRegex(text, r"gh pr view <PR> --json state[^`]*mergeCommit", name)
+            self.assertRegex(text, r"gh pr view <PR> -R <REPO> --json state[^`]*mergeCommit", name)
             self.assertIn("git/refs/heads/<BRANCH>", text, name)
 
     def test_deploy_waits_for_the_verdict_inside_the_turn(self):

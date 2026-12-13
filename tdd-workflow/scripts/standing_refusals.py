@@ -281,13 +281,18 @@ def _strip(words: list[str]) -> tuple[list[str], str | None]:
     return words[i:], moved
 
 
-def _resolve(base: str | None, path: str) -> str | None:
+def _resolve(base: str | None, path: str, logical: bool = False) -> str | None:
+    """`path` from `base`. The kernel resolves `..` after the symlink before it (`git -C
+    link/..`, `rm -r link/../x` act on the link target's parent), so `..` is kept for the
+    resolver's realpath; only the shell's own `cd`, which is logical (`cd -L`), collapses
+    it here."""
     if not path or re.search(r"[$`*?]", path) or base == _UNKNOWN:
         return None
     path = os.path.expanduser(path)
-    if os.path.isabs(path):
-        return os.path.normpath(path)
-    return os.path.normpath(os.path.join(base, path)) if base else None
+    joined = path if os.path.isabs(path) else os.path.join(base, path) if base else None
+    if joined is None:
+        return None
+    return os.path.normpath(joined) if logical else joined
 
 
 _HEREDOC_START = re.compile(r"<<(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
@@ -424,7 +429,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0) -
         if prog in ("cd", "pushd") and not remote:
             if sep not in ("|", "|&", "&") and not (k and parsed[k - 1][5] in ("|", "|&")):
                 target = next((w for w in words[1:] if w == "-" or not w.startswith("-")), "~")
-                here, before = (before if target == "-" else _resolve(here, target) or _UNKNOWN), here
+                here, before = (before if target == "-" else _resolve(here, target, logical=True) or _UNKNOWN), here
             if sep == ")" and stack:
                 here, before = stack.pop()
             continue

@@ -189,7 +189,7 @@ class ReleaseRedesignContractTest(unittest.TestCase):
         self.assertIn("--reason", text)
         self.assertNotIn("--force-with-lease", text)
         self.assertNotIn("git rebase", text)
-        self.assertIn("gh pr merge <PR> --squash --match-head-commit <SHA>", text)
+        self.assertIn("gh pr merge <PR> -R <REPO> --squash --match-head-commit <SHA>", text)
 
     def test_a_branch_adopts_its_own_squash_merged_prs_before_merging_main(self):
         # PR #1422: 82 conflicted paths, 80 of them the branch's squash-merged #1397
