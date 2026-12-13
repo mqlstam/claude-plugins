@@ -96,11 +96,11 @@ class SeedRangeJobTest(unittest.TestCase):
 
     def test_the_plan_job_prints_shards_that_cover_its_range(self):
         # The plan job's own command; GitHub turns its one line into the shard matrix.
-        plan = subprocess.run([sys.executable, str(HARNESS / "run.py"), "--seeds", "0-573",
-                               "--plan", "6"], capture_output=True, text=True, check=True)
+        plan = subprocess.run([sys.executable, str(HARNESS / "run.py"), "--seeds", "0-672",
+                               "--plan", "8"], capture_output=True, text=True, check=True)
         shards = json.loads(plan.stdout)
-        self.assertEqual(len(shards), 6)
-        self.assertEqual([s for shard in shards for s in self.seeds(shard)], list(range(574)))
+        self.assertEqual(len(shards), 8)
+        self.assertEqual([s for shard in shards for s in self.seeds(shard)], list(range(673)))
         refused = subprocess.run([sys.executable, str(HARNESS / "run.py"), "--seeds", "0-3",
                                   "--plan", "6"], capture_output=True, text=True)
         self.assertEqual(refused.returncode, 2)

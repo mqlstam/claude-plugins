@@ -27,12 +27,13 @@ permissions:
   contents: read
 
 env:
-  # 0-490 as the generator has always built them; 491-573 every clone in several shapes:
-  # four worlds of each fifth-pass history, then every family once.
-  SEEDS: 0-573
-  # The time sits in 405-432 (21 cut-off worlds): its shard takes four and a half minutes
-  # on a laptop, the others one to two; no count under twenty splits it further.
-  SHARDS: 6
+  # 0-490 as the generator has always built them; 491-573 every clone in several shapes;
+  # 574-672 the re-read courses, a command between two requests and S10 broken, then
+  # every family once more.
+  SEEDS: 0-672
+  # Most of the time is the 21 cut-off worlds of 405-432; eight shards put a boundary at
+  # 420, inside them, so the slowest two take four minutes on a laptop, the rest one to two.
+  SHARDS: 8
   RUNNER: tdd-workflow/scripts/tests/proof/harness/run.py
 
 jobs:
@@ -61,8 +62,8 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     runs-on: ubuntu-latest
-    # The slowest shard takes four and a half minutes on a laptop; fifteen leaves three
-    # times that for a slow runner and ends a hung world instead of GitHub's six hours.
+    # The slowest shard takes four minutes on a laptop; fifteen leaves over three times
+    # that for a slow runner and ends a hung world instead of GitHub's six hours.
     timeout-minutes: 15
     steps:
       # GitHub's own checkout, pinned to the commit of v7.0.1.
