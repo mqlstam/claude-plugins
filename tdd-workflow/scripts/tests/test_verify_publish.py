@@ -1274,9 +1274,19 @@ class GitHubHttpPortAndCliTest(unittest.TestCase):
             code3, _ = vv.publish_cli(str(w.dev), b, server=w.server, repo="EndoxiaBV/Endoxia", machine=None)
             self.assertEqual(code3, 0)
             desc = w.server.newest(b)["description"]
-            self.assertIn("; reader:acme:future-9 @ ", desc)
+            self.assertLessEqual(len(desc), vv.DESCRIPTION_LIMIT, desc)
             self.assertNotIn("coord-9", desc)
-            self.assertIn(f"@ {socket.gethostname()}:", desc)
+            head, at_host, place = desc.partition(f" @ {socket.gethostname()}:")
+            self.assertTrue(at_host, desc)
+            # INTERFACE §4: the place gives way first and the reader's name second, so the
+            # name is whole unless the place is already down to `...` and its 24-character
+            # tail (a CI runner's host name can be 60 characters long).
+            reader = head.removeprefix(f"reviewed; review {rid}; ")
+            if reader != "reader:acme:future-9":
+                self.assertTrue(reader.endswith("..."), desc)
+                self.assertTrue("reader:acme:future-9".startswith(reader[:-3]), desc)
+                self.assertEqual(place[:3], "...", desc)
+                self.assertEqual(len(place), 3 + vv.MIN_PATH_TAIL, desc)
 
         _run_world(flow)
 
