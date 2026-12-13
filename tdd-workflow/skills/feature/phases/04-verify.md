@@ -6,7 +6,7 @@ Two independent checks of the finished change, run in parallel with the project'
 local validation:
 
 - **Correctness review**, always: a fresh context reads the diff against the slice,
-  read-only, preferably on another model family.
+  read-only, on another model family than the one that built it (step 2a).
 - **Runtime verification**, when the diff changes something a user or caller can
   observe: the change is used on the worktree's own stack, and the verifier reports
   what it did and what it read. Nothing is recorded for the pull request (owner,
@@ -93,20 +93,31 @@ carries on, and the summary names each flow NOT RUN with that reason.
   endoxia-worker-1, 2026-11-12..12-12, 185 of 238 verdicts recorded after a refusal
   had no reviewer run in between).
 - **The review runs on a model family other than the one that built the change.** A
-  model reviewing its own family's output over-credits it (arxiv 2504.03846). Inside
-  T3 Code (the `t3-code` MCP tools are available), call `orchestrator_capabilities`
-  and pick an enabled instance of the other family by its `driverKind`: `codex` when
-  Claude built the change, `claudeAgent` when Codex did. For a Codex reviewer, the
-  reasoning option goes INSIDE `target` (the owner's setting; the catalog's default is
-  lower), after checking that `orchestrator_capabilities` still lists that option and
-  value:
+  model reviewing its own family's output over-credits it (arxiv 2504.03846). This
+  section is the one statement of the reviewer rule; the agent's brief and the release
+  gate point here.
+  - **The family is the model's maker, not its provider.** Inside T3 Code (the `t3-code`
+    MCP tools are available), call `orchestrator_capabilities`: every enabled provider
+    and model it lists on the day is a possible reader. One provider may serve several
+    makers' models (a provider of its own models may also list Claude models), so tell
+    a model's family from the model itself, its id and label; a provider's `driverKind`
+    decides it only when every model the provider lists is one maker's. A model whose
+    maker neither tells (an automatic router, a "default") is no reader. The builder's
+    family is that of the model that wrote the change.
+  - **Which one.** The candidates are the enabled models of another family. When the
+    instructions this session has loaded (the project's and the user's CLAUDE.md, the
+    memory index) or the user's own words in this conversation name the models in use,
+    or an order among them, choose only from those, in that order, and with the
+    reasoning setting they name; the plugin holds no such list. Otherwise any
+    candidate, at the highest reasoning or thinking setting the catalog lists for it.
+    The setting goes in `target.options` under the option id the catalog gives:
 
   ```json
   {
     "target": {
-      "providerInstanceId": "<the enabled instance>",
-      "model": "<the first model it lists>",
-      "options": [{ "id": "reasoningEffort", "value": "xhigh" }]
+      "providerInstanceId": "<the candidate's provider instance>",
+      "model": "<the candidate's model id>",
+      "options": { "<its reasoning option id>": "<the chosen value>" }
     },
     "mode": "async",
     "role": "review",
@@ -119,12 +130,19 @@ carries on, and the summary names each flow NOT RUN with that reason.
   `VERIFY review <slice> r1`. The task text is the body of
   `${CLAUDE_PLUGIN_ROOT}/agents/correctness-reviewer.md` without its frontmatter,
   followed by the review request, the review context, and its identity for
-  `review-end`: `attested:<codex|claude>:<the clientRequestId>`. Keep the returned
-  `taskId`.
-- **Otherwise**, or when the delegated task fails to start: the `correctness-reviewer`
-  agent with `model: "opus"`, the review request and the review context (it ends the
-  review as `native`), and say in the summary that the review ran on
-  the builder's own family.
+  `review-end`: `attested:<providerInstanceId>:<model>:<clientRequestId>`, the
+  provider and model that really read. Ask every reader the same thing: a correctness
+  question about the change, defects with a concrete failure scenario on a path a real
+  caller reaches; never ask it to break, attack or exploit the change. Keep the
+  returned `taskId`.
+  - **A reader that cannot run** (the task fails to start, or ends at once for a
+    reason of its account or provider: a usage limit, a quota, a disabled provider)
+    is followed by the next candidate, never by the builder's own family while a
+    candidate of another family can run.
+- **Only when no candidate of another family can run**, or outside T3 Code: the
+  `correctness-reviewer` agent with `model: "opus"`, the review request and the review
+  context (it ends the review as `native`), and the summary and the PR body say that
+  the review ran on the builder's own family, and why.
 
 **b. Runtime verification**, when in scope: the `runtime-verifier` agent with
 `model: "opus"`. Give it the slice, the base, the stack URL, the profile, the
@@ -207,8 +225,8 @@ model family on a production-code change.
   `1` names the step). Minor findings are listed in the summary with what you did
   about each.
 - **BLOCKED**: validation refused (exit `2`) for a reason you cannot fix here, or no
-  review could run at all. A failed Codex task falls back to the agent; it is not
-  BLOCKED by itself.
+  review could run at all. A reader that cannot run is followed by the next one
+  (step 2a); that is not BLOCKED by itself.
 
 An interrupted command or any other nonzero exit is not a pass. NOT RUN is never a
 pass: it always appears in the summary to the user.

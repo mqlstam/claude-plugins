@@ -37,8 +37,11 @@ said "review ... then record" and the shortest reading skipped the review. Now:
 - `review-end` is the reviewer's last step and writes the receipt once. `--reviewer`
   names the run: `native` for a correctness-reviewer subagent (the release gate's
   hook allows it only from that agent type; a subagent cannot know its own id), or
-  `attested:codex|claude:<clientRequestId>` for a delegated reviewer, which no hook
-  can check and the verdict records as attested.
+  `attested:<provider>:<model>:<clientRequestId>` for a reviewer delegated through T3,
+  which no hook can check and the verdict records as attested. Its shape is checked,
+  never a list of providers or models: any model T3 offers can read (the rule for which
+  is skills/feature/phases/04-verify.md, step 2a). Receipts in the earlier form
+  `attested:<provider>:<clientRequestId>` stay valid.
 - A delta review names its predecessor receipt, READY or NEEDS_FIX, and reads only what
   changed since; its chain must reach a full or integration review. An integration
   review reads exactly the merge commit (a clean checkout is required) and the paths
@@ -556,7 +559,9 @@ def review_start(root, kind, after=None):
     return 0
 
 
-REVIEWER_PATTERN = r"(native|attested:(codex|claude):[\w.:-]+)"
+# `attested:` then the provider instance, then the model and request id; each part a
+# word T3 gives (letters, digits, `._-`, and in a model `/@+` too).
+REVIEWER_PATTERN = r"native|attested:[A-Za-z0-9][\w.-]*:[\w.@/+-]+(?::[\w.@/+:-]+)?"
 
 
 def review_end(root, review_id, verdict, reviewer):
@@ -569,8 +574,8 @@ def review_end(root, review_id, verdict, reviewer):
         return 1
     if not re.fullmatch(REVIEWER_PATTERN, reviewer or ""):
         print("refused: --reviewer names the run that read the change: `native` for a "
-              "correctness-reviewer subagent, `attested:codex:<task>` or `attested:claude:<task>` for "
-              "a delegated reviewer, with the task's clientRequestId")
+              "correctness-reviewer subagent, `attested:<provider>:<model>:<clientRequestId>` for "
+              "a reviewer delegated through T3, naming the provider and model that read")
         return 1
     receipt = {"id": review_id, "verdict": verdict, "reviewer": reviewer, "ended": now(),
                "tree": request["tree"]}
