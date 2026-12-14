@@ -368,6 +368,13 @@ keeps a success that needs a withdrawn review), what a failed head must need, wh
 open head left out of `kept` keeps, and what `kept` holds. There is no union for open
 heads: an older success a head no longer shows is no verdict it keeps.
 
+`open_heads` gives each entry the URL of the verdict it lists (`target_url`), as the real
+port's GraphQL rollup does, so a green head is judged at its named base with no further
+read; a quarter of the named worlds (drawn by `urls/<label>`) list no URL, and the rule
+reads the head's statuses (shape `open-heads-without-urls`). Every `success` the harness's
+worlds hold names a base under its commit (the rule posts the merge base of its call), so
+a named base that is not under an open head (the rule leaves it not judged) is not built.
+
 **Moved, then withdrawn.** The history `moved-withdraw`: A on L, H on A, a full review r
 of H at L; H published (or not); H2, H's tree committed again on L, published on r (or
 not); G, H's tree committed again on A, published on r (or not); main takes A by a merge

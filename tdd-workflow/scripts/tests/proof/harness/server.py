@@ -168,6 +168,10 @@ class Server:
         self.posts = defaultdict(int)
         # S10 broken: open_heads reads a pull request's verdict from another commit of it.
         self.short_lists = False
+        # Section 4, open_heads: each entry carries its verdict's URL, as the real port's
+        # GraphQL rollup does (the zero-read path); False gives entries without it, as a port
+        # that does not list it, and the rule reads the head's statuses (the one-read path).
+        self.lists_urls = True
         # Who each caller posts as; two sessions of one person share a token.
         self.identities = {}
         self.actor = "reviewer"
@@ -402,8 +406,11 @@ class Server:
                              "--skip=1", pr["head"], "^refs/heads/" + self.branch,
                              env=self.env)
                 listed = parent or listed
-            heads.append(dict(number=pr["number"], head=pr["head"], commit=listed,
-                              verdict=self.verdict(listed)))
+            entry = dict(number=pr["number"], head=pr["head"], commit=listed,
+                         verdict=self.verdict(listed))
+            if self.lists_urls:
+                entry["target_url"] = self.newest(listed).get("target_url")
+            heads.append(entry)
         return heads
 
     def open(self):

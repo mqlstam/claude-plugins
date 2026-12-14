@@ -199,6 +199,11 @@ class World:
                              random.Random(f"name/{label}").choice(NAMES) if named else "o/r")
         if branch != "main":
             self.mark("default-branch-" + branch)
+        # A named world draws whether open_heads lists each verdict's URL: a quarter of them
+        # take the rule's one-read path (the head's statuses) instead of the zero-read one.
+        if named and random.Random(f"urls/{label}").random() < 0.25:
+            self.server.lists_urls = False
+            self.mark("open-heads-without-urls")
         self.dev = self.clone()
 
     def mark(self, *names):

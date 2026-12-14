@@ -131,8 +131,8 @@ FIRST_READ = """    newest = _newest_verdict_status(statuses)
             )
 """ + FIRST_READ_RESTORE
 
-JUDGED_BY_COVERAGE = """                    cov_unmarked = _evaluate_covers(sandbox, receipts_unmarked, head_oid, h_res.base)
-                    cov_current = _evaluate_covers(sandbox, receipts_current, head_oid, h_res.base)
+JUDGED_BY_COVERAGE = """                    cov_unmarked = _evaluate_covers(sandbox, receipts_unmarked, head_oid, base)
+                    cov_current = _evaluate_covers(sandbox, receipts_current, head_oid, base)
                     if cov_unmarked.covered and not cov_current.covered:
                         to_fail.append(head_oid)
                     elif cov_current.covered:
@@ -681,6 +681,12 @@ MUTATIONS.update({
         ("    seen = set(bases)\n    for status in statuses:\n",
          "    seen = set(bases)\n    for status in ():\n"),
     ],
+    # The open-heads step as at 7bae021: every green open head judged at the base compare
+    # gives now, never at the base its newest success names.
+    "open-head-at-current-base": [
+        ("                    base = verdict_base(url, repo, head_oid)\n",
+         "                    base = None\n"),
+    ],
     # Section 5, S2: the count and the list from git's date-limited walk `B..H`. Where a
     # commit is dated after its descendants it takes ancestors of B for the head's own.
     "date-limited-walk": [
@@ -754,6 +760,7 @@ WITNESSES = {
     "date-limited-walk": (("date-skew", "what-is-refused"),),
     "shortcut-before-governance": (("probe-governance-lost", "governed"),),
     "withdraw-at-current-base-only": (("moved-withdraw", "withdrawn-b"),),
+    "open-head-at-current-base": (("open-head-moved", "withdrawn-b"),),
 }
 
 _loaded = {}
