@@ -328,6 +328,46 @@ class RunAgainTest(unittest.TestCase):
                 self.assertEqual([str(red) for red in w.problems], [])
 
 
+class WithdrawAtNamedBasesTest(unittest.TestCase):
+    def test_withdraw_judges_at_the_bases_its_successes_name(self):
+        """`withdraw` judges the commit at the base GitHub names now and at each base a
+        `success` on it names, and marks the union. A on L, H on A, a full review r of H at
+        L; H and H2 (H's tree committed again on L) published on r; main takes A by a merge
+        back, so H's merge base moves to A, where nothing covers it: `withdraw H` still
+        marks r, found at the base H's success names, and fails H2, which r alone kept
+        green (the read of 6292351, F1; landing-v2.md section 8, "What it marks"). With one
+        success naming the base GitHub names now, it marks what it marked before."""
+
+        def moved_base(w: World):
+            a = w.change(w.base, "A", {"hotfix": "a1"})
+            h = w.change(a, "H", {"feature": "h1"})
+            r = w.review(h)
+            w.publish(h)
+            h2 = hcommit(w.dev, "H2", htree(w.dev, h), w.base)
+            w.publish(h2)
+            self.assertEqual(w.server.verdict(h2), "success")
+            w.advance(w.clean(w.track(), a, "merge back"), "merge-on-main")
+            self.assertEqual(hgit(w.remote, "merge-base", w.server.tip, h), a)
+            answer = w.withdraw(h)
+            self.assertEqual((answer["outcome"], answer["marked"]), ("withdrawn", [r]), answer["reason"])
+            self.assertEqual(answer["failed"], [h, h2])
+            self.assertEqual(w.server.verdict(h2), "failure")
+
+        def usual_path(w: World):
+            a = w.change(w.base, "A", {"hotfix": "a1"})
+            h = w.change(a, "H", {"feature": "h1"})
+            r = w.review(h)
+            w.publish(h)
+            answer = w.withdraw(h)
+            self.assertEqual((answer["outcome"], answer["marked"], answer["failed"]), ("withdrawn", [r], [h]))
+            self.assertEqual({rid: m["commit"] for rid, m in _markers(w).items()}, {r: h})
+
+        for flow in (moved_base, usual_path):
+            with self.subTest(flow=flow.__name__):
+                w = _run_world(flow, rule=vs)
+                self.assertEqual([str(red) for red in w.problems], [])
+
+
 # The requests of the server port (INTERFACE.md section 4), each one a point between which
 # another session's command can run.
 PORT_METHODS = ("default_branch", "full_name", "compare", "pulls", "branch_heads", "statuses",

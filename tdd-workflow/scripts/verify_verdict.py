@@ -2788,6 +2788,36 @@ def _collect_receipts_to_mark(
         excluded.update(new_ids)
 
 
+def _bases_judged_at(
+    sandbox: _Sandbox, commit: str, current: _BaseResolution, statuses: list[dict], repo: str
+) -> tuple[list[str], list[str]]:
+    """The bases `withdraw` judges `commit` at (§8, "What it marks"), and why any is left out:
+    the one GitHub names now, then each one a `success` on it names, whoever posted it (an
+    unpinned gate takes anyone's). After a merge back moved its merge base, the review a
+    success rested on covers it only at the base that success names."""
+    bases: list[str] = []
+    notes: list[str] = []
+    if current.status == "ok" and current.base is not None:
+        bases.append(current.base)
+    else:
+        notes.append(f"cannot judge commit {commit[:12]} in this clone ({current.reason})")
+    seen = set(bases)
+    for status in statuses:
+        if status.get("context") != CONTEXT or status.get("state") != "success":
+            continue
+        named = verdict_base(status.get("target_url"), repo, commit)
+        if named is None or named in seen:
+            continue
+        seen.add(named)
+        if not sandbox.is_commit(named):
+            notes.append(f"a success names base {named[:12]}, which is not a commit of this clone")
+        elif sandbox.is_ancestor(named, commit) != (True, True):
+            notes.append(f"a success names base {named[:12]}, which is not an ancestor of {commit[:12]}")
+        else:
+            bases.append(named)
+    return bases, notes
+
+
 def _fetch_pointers(server, heads: list[str], pointers: dict[str, str]) -> str | None:
     """Populate `pointers[head]` with the newest verify/verdict description, verbatim."""
     for head_oid in heads:
@@ -2933,6 +2963,7 @@ def withdraw(
     # Step 2 (What it marks): find every receipt `commit`'s coverage rests on in this clone.
     no_mark_kind = "uncovered"
     no_mark_detail = ""
+    base_notes: list[str] = []  # bases a success names that name nothing here, and why
     to_fail: list[str] = []
 
     if resolved_machine is None:
@@ -2955,29 +2986,39 @@ def withdraw(
                 base_res = _resolve_base_with_server(sandbox, branch, commit, server)
                 if base_res.status == "unread":
                     return reply("unread", failed=failed, msg=base_res.reason)
-                if base_res.status != "ok" or base_res.base is None:
-                    no_mark_kind = "uncovered"
-                    no_mark_detail = (
-                        f"cannot judge commit {commit[:12]} in this clone ({base_res.reason}); "
-                        "review is unmarked"
+                try:
+                    repo = server.full_name()
+                    statuses = server.statuses(commit)
+                except Exception as exc:
+                    if _is_error(exc, "Unread"):
+                        return reply(
+                            "unread", failed=failed, msg=f"reading the bases its successes name failed: {exc}"
+                        )
+                    raise
+                bases, base_notes = _bases_judged_at(sandbox, commit, base_res, statuses, repo)
+                # The union over those bases of what its coverage rests on, each computed as if
+                # no review were marked; uncovered only where no base covers it.
+                to_mark: list[str] = []
+                details: list[str] = []
+                for base in bases:
+                    mc = _collect_receipts_to_mark(sandbox, common_dir, commit, base, machine=resolved_machine)
+                    if mc.kind == "marked":
+                        to_mark.extend(rid for rid in mc.receipt_ids if rid not in to_mark)
+                        continue
+                    if mc.kind == "no_changes":
+                        no_mark_kind = "no_changes"
+                    details.append(mc.detail if len(bases) == 1 else f"at base {base[:12]}: {mc.detail}")
+                if not to_mark:
+                    no_mark_detail = "; ".join([*details, *base_notes]) + ("" if bases else "; review is unmarked")
+                # Every receipt this withdrawal marks, its markers written by an earlier run of
+                # it included; only a missing marker is written.
+                timestamp = _now_utc()
+                for rid in to_mark:
+                    _write_marker(
+                        reviews_dir / f"{rid}.withdrawn.json",
+                        {"id": rid, "reason": reason, "at": timestamp, "commit": commit},
                     )
-                else:
-                    mc = _collect_receipts_to_mark(
-                        sandbox, common_dir, commit, base_res.base, machine=resolved_machine
-                    )
-                    if mc.kind != "marked" or not mc.receipt_ids:
-                        no_mark_kind = mc.kind
-                        no_mark_detail = mc.detail
-                    else:
-                        # Every receipt this withdrawal marks, its markers written by an
-                        # earlier run of it included; only a missing marker is written.
-                        timestamp = _now_utc()
-                        for rid in mc.receipt_ids:
-                            _write_marker(
-                                reviews_dir / f"{rid}.withdrawn.json",
-                                {"id": rid, "reason": reason, "at": timestamp, "commit": commit},
-                            )
-                            marked_written.append(rid)
+                    marked_written.append(rid)
 
             # Step 3 (What it reaches, §8): runs whenever this clone holds ANY mark (not only
             # marks written in this call), comparing every green open head against receipts as if
@@ -3167,7 +3208,7 @@ def withdraw(
         kept=kept,
         not_judged=not_judged,
         pointers=pointers,
-        msg=f"marked {len(marked_written)} receipt(s), failed {len(failed)} commit(s)",
+        msg="; ".join([f"marked {len(marked_written)} receipt(s), failed {len(failed)} commit(s)", *base_notes]),
     )
 
 
