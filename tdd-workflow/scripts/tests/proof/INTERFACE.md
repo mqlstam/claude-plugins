@@ -80,16 +80,18 @@ Terms the sentence rests on (the product's, not the rule's):
   server refused a `failure` the call posted over a `success` after its first post (on
   an open head, or posting again at its readback; section 4, `Refused`), so that
   `success` is still the newest. A single `success` posted between the call's post and
-  its readback is not an exception: the call posts again. On an open head it failed (not
-  the named commit), it judges such a `success` first, as *Afterwards* judges an open
-  head: where the head rests on what this withdrawal takes at the base that judgement
-  gives, it posts again; where not, or where the head cannot be judged, the `success`
-  is another verdict and stays, and the head moves from `failed` to `kept` or to the
-  heads not judged here. So a `success` that lands just after the call's
-  `failure` is answered as one that landed just before the call, and a run after a cut,
-  which reads it before it judges, ends as the uncut call does (the read of `bfca75d`,
-  R1: a `success` naming the head's merge base now was fought by the uncut call and kept
-  by the rerun). When the server refuses the
+  its readback is not an exception: the call posts again, on every commit it failed,
+  whatever that `success` names. A `failure` among a commit's statuses is final for it
+  (*Final*), so a `success` over the call's own `failure` is no verdict the head can
+  keep: an honest `publish` that posted it puts the `failure` back itself, and the next
+  `publish` of the head would. (For one round after the read of `bfca75d`, R1, the
+  readback judged such a `success` on an open head and let it stand where the head did
+  not rest on what the call took. The read of `dd87f70` showed both ways that was
+  wrong. F3: the `failure` under it made the next `publish` of the head put the
+  `failure` back, so the head could never be published again. F4, run: it judged with
+  the marks read at the call's start, and kept a `success` resting on a review another
+  `withdraw` in the same clone had marked meanwhile, answering `withdrawn`. The race R1
+  was about is named under *Cut off, then run again*.) When the server refuses the
   call's first post, on the named commit, nothing was written and nothing is marked: the
   answer is `unread`, with the server's reason. (b) Said in the clone where the reviews that commit's verdict rests
   on were made, those reviews are withdrawn, every one its success needs (and with each
@@ -188,7 +190,23 @@ Terms the sentence rests on (the product's, not the rule's):
   the world as the same call leaves it when no request fails: the same newest
   `verify/verdict` on every commit, the same marks in the clone, the same class of answer.
   This holds also when another caller's post lands between two requests of the call that
-  was cut off.
+  was cut off, with one exception: a race the statuses cannot settle. Another caller
+  may post a `success` on an open head (not the named commit) after the call has read
+  the list of open heads and before its readback of that head ends. In a call that
+  runs through, the call's `failure` ends over that `success`: posted after it, or put
+  back over it at the readback. In a run after a cut that reads the list after that
+  `success` landed, the head is judged afresh as *Afterwards* says, and it keeps that
+  `success` where it does not rest on what the withdrawal takes. GitHub offers no write that holds only while the status read is still the newest, so
+  no rule can make the two ends one. Both are safe: what stays the newest in either
+  rests on nothing withdrawn. The harness accepts exactly this difference and no
+  other: on such a head, one end is the call's `failure` and the other is that
+  caller's `success`, the newest, a `success` that *Afterwards* lets stand. Where the cut
+  call's `failure` reached GitHub, that `success` lies over it, and the next `publish`
+  of the head puts the `failure` back (*Final*). So the two ends differ in what can
+  follow only where the cut call's `failure` never reached GitHub, and then the world
+  is one in which that `success` came before the call. (The read
+  of `bfca75d`, R1, for a `success` landing after the call's `failure`; the read of
+  `dd87f70`, F1, for one landing before it, after the list was read.)
 - *What is refused, and nothing else*: a head in R whose change was shown in full by an
   ordinary course of reviews (full, deltas, re-reads, integration reviews on merges of the
   default branch) that ended READY, made in the clone and on the machine that publishes,
@@ -506,7 +524,9 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `withdraw-at-named-bases-only` | `withdraw` judges the commit only at the bases its `success`es name, never at the base GitHub names now. (The read of `2ad6d9e`, F2: with H sent and not published, after a merge back, the delta from the new base stayed unmarked and a second head landed on it.) |
 | `withdraw-newest-success-only` | `withdraw` reads only the commit's newest `success` for the bases to judge at. (The read of `2ad6d9e`, F4: a newer `success` without a URL hid the one that named the old base.) |
 | `open-head-newest-success-only` | `withdraw` judges a green open head at the base its newest `success` names, and at the base GitHub names now when that one names none, passing over no `success`. (The read of `2ad6d9e`, F5: the rule at `817e070`.) |
-| `readback-fights-every-success` | `withdraw`'s readback posts `failure` again over any `success` that lands on an open head it failed, also one judged at a base where nothing withdrawn counts. (The read of `bfca75d`, R1: the rule at `bfca75d`; a run after a cut kept that `success`.) |
+| `readback-keeps-a-landed-success` | `withdraw`'s readback judges a `success` that lands over its `failure` on an open head and lets it stand where the head does not rest on what the call took. (The rule at `99b3f0c`; the read of `dd87f70`, F3 and F4.) |
+| `withdraw-until-uncovered` | `withdraw` marks what `covers` used until the commit is not covered, and no other course that ends on its tree. (The read of `dd87f70`, F2: a twin delta continuing the same review stayed unmarked and later covered the same tree again.) |
+| `no-chain-from-merge` | `covers`' rule 1b does not start a chain at an ancestor that is a merge commit, so a head whose only way on is the cure's delta from a merge of the default branch is refused. (The read of `dd87f70`, S2: refused as `delta-across-merge` where a stray course across the merge was also present.) |
 | `open-head-oldest-named-base` | `withdraw` judges a green open head at the oldest `success` on it that names a base. (The read of `bfca75d`, S5: no world gave an open head two `success`es naming two bases.) |
 | `shortcut-before-governance` | `publish` answers `published` from an earlier `success` that names this base before it reads the rules, so a head published while the repository was governed stays `published` after the queue is taken off. (The read of `6292351`, F5: no world changed governance between two publishes.) |
 | `date-limited-walk` | The rule counts and lists the commits between the base and the head with git's limited walk `B..H`, which stops by commit date. (The builder, 2026-12-14: on a history with a commit dated after its descendants it counted 14 for 12 and refused a head with one merge base.) |
