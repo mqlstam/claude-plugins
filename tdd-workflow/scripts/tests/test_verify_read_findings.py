@@ -883,6 +883,85 @@ class TokenThroughPipeTest(unittest.TestCase):
 
 
 class CureTest(unittest.TestCase):
+    SCRIPT = str(HERE.parent / "verify-state.py")
+
+    def _state(self, w: World, *args: str):
+        return subprocess.run([sys.executable, self.SCRIPT, *args], cwd=w.dev, capture_output=True, text=True)
+
+    @staticmethod
+    def _publish(w: World, head: str | None):
+        return vv.publish_cli(str(w.dev), head, server=w.server, repo="o/r")
+
+    def _refused(self, w: World, head: str | None) -> str:
+        code, lines = self._publish(w, head)
+        self.assertEqual(code, 3, lines)
+        return lines[0].split("the review that would be accepted: ", 1)[1]
+
+    def _follow(self, w: World, head: str | None, cure: str) -> None:
+        """Make the named review through the real `review-start` and `review-end`, ended
+        READY, then the same `publish` must publish."""
+        for command in re.findall(r"`((?:review-start|git) [^`]*)`", cure):
+            argv = command.split()
+            if argv[0] == "git":
+                hgit(w.dev, *argv[1:])
+                continue
+            started = self._state(w, *argv)
+            self.assertEqual(started.returncode, 0, started.stdout)
+            rid = re.search(r"^review ([0-9a-f]{16}) ", started.stdout, re.M).group(1)
+            ended = self._state(w, "review-end", rid, "READY", "--reviewer", "native")
+            self.assertEqual(ended.returncode, 0, ended.stdout)
+        code, lines = self._publish(w, head)
+        self.assertEqual(code, 0, lines)
+
+    @staticmethod
+    def _here(w: World) -> None:
+        # Receipts the real `review-end` writes state this machine's real identifier.
+        w.machines[w.dev] = vv.read_machine_id()
+
+    def test_a_continued_needs_fix_is_answered(self):
+        """A NEEDS_FIX that a delta or a re-read continues is answered, whatever that review
+        ended: after the course F (NEEDS_FIX), D1 (delta, NEEDS_FIX), D2 (delta, READY), a
+        later commit's cure is the delta from the nearest covered commit, not a delta that
+        continues F and shows B's and C's changes again; the re-read shape alike (the read
+        of f98686f, R1; landing-v2.md section 4, the cure bullet)."""
+
+        def settled_by_deltas(w: World):
+            self._here(w)
+            a = w.change(w.base, "A", {"f": "v1"})
+            first = w.review(a, "NEEDS_FIX")
+            b = w.change(a, "B", {"f": "v2"})
+            second = w.review(b, "NEEDS_FIX", after=first)
+            c = w.change(b, "C", {"f": "v3"})
+            w.review(c, after=second)
+            w.send(c, branch="feat")
+            self.assertEqual(self._publish(w, c)[0], 0)
+            e = w.change(c, "E", {"g": "later"})
+            w.send(e, branch="feat")
+            cure = self._refused(w, e)
+            self.assertEqual(cure, f"`review-start --delta --from {c} --commit {e}` "
+                                   "(the nearest covered commit under it)")
+            self._follow(w, e, cure)
+
+        def settled_after_a_reread(w: World):
+            self._here(w)
+            a = w.change(w.base, "A", {"f": "v1"})
+            first = w.review(a, "NEEDS_FIX")
+            reread = w.review(a, "NEEDS_FIX", after=first, reread=True)
+            b = w.change(a, "B", {"f": "v2"})
+            w.review(b, after=reread)
+            w.send(b, branch="feat")
+            self.assertEqual(self._publish(w, b)[0], 0)
+            e = w.change(b, "E", {"g": "later"})
+            w.send(e, branch="feat")
+            cure = self._refused(w, e)
+            self.assertEqual(cure, f"`review-start --delta --from {b} --commit {e}` "
+                                   "(the nearest covered commit under it)")
+            self._follow(w, e, cure)
+
+        for flow in (settled_by_deltas, settled_after_a_reread):
+            with self.subTest(flow.__name__):
+                _run_world(flow)
+
     def test_refusal_names_the_cure(self):
         """F7: publish's refusal names the review that would be accepted, from what the rule
         found: a delta from the nearest covered commit under the head; else a full review,
@@ -936,36 +1015,8 @@ class CureTest(unittest.TestCase):
         given a commit, and following it through the real `review-start` and `review-end`
         makes the same `publish` publish (§4 "A refusal names the cure", INTERFACE "The cure
         holds")."""
-        script = str(HERE.parent / "verify-state.py")
-
-        def state(w, *args):
-            return subprocess.run([sys.executable, script, *args], cwd=w.dev, capture_output=True, text=True)
-
-        def publish(w, head):
-            return vv.publish_cli(str(w.dev), head, server=w.server, repo="o/r")
-
-        def refused(w, head):
-            code, lines = publish(w, head)
-            self.assertEqual(code, 3, lines)
-            return lines[0].split("the review that would be accepted: ", 1)[1]
-
-        def follow(w, head, cure):
-            for command in re.findall(r"`((?:review-start|git) [^`]*)`", cure):
-                argv = command.split()
-                if argv[0] == "git":
-                    hgit(w.dev, *argv[1:])
-                    continue
-                started = state(w, *argv)
-                self.assertEqual(started.returncode, 0, started.stdout)
-                rid = re.search(r"^review ([0-9a-f]{16}) ", started.stdout, re.M).group(1)
-                ended = state(w, "review-end", rid, "READY", "--reviewer", "native")
-                self.assertEqual(ended.returncode, 0, ended.stdout)
-            code, lines = publish(w, head)
-            self.assertEqual(code, 0, lines)
-
-        def here(w: World):
-            # Receipts the real `review-end` writes state this machine's real identifier.
-            w.machines[w.dev] = vv.read_machine_id()
+        state, publish, refused, follow, here = (
+            self._state, self._publish, self._refused, self._follow, self._here)
 
         def a_fetched_head_not_checked_out(w: World):
             here(w)

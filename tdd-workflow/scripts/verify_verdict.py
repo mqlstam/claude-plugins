@@ -1645,27 +1645,29 @@ def _cure_candidates(
     ok, line = sandbox.ancestors_between(base, head)
     line = line if ok else []
 
-    # A delta continuing the newest NEEDS_FIX on head's line that no review settled: one a
-    # READY review continues as the read chain reads it (a delta, or a re-read) is settled.
+    # A delta continuing the newest NEEDS_FIX on head's line, when no review continues it. A
+    # NEEDS_FIX that a review continues as the read chain reads it (a delta from its tree, or
+    # a re-read of it) is answered, whatever that review ended: the course goes on from there.
     on_line = {anc_tree for _anc, anc_tree in line}
-    settled: set[str] = set()
+    answered: set[str] = set()
     for r in receipts.values():
-        if r.verdict == "READY" and not r.withdrawn:
-            link = receipts.get(r.predecessor or "")
-            if link is not None and _can_follow(link, r):
-                settled.add(link.id)
-            settled.update(_reread_lineage(receipts, r)[:-1])
-    open_links = [
-        r
-        for r in receipts.values()
-        if r.verdict == "NEEDS_FIX"
-        and r.kind in ("full", "delta")
-        and not r.withdrawn
-        and r.tree in on_line
-        and r.id not in settled
-    ]
-    if open_links:
-        link = max(open_links, key=lambda r: (r.ended, r.id))
+        if r.withdrawn:
+            continue
+        link = receipts.get(r.predecessor or "")
+        if link is not None and _can_follow(link, r):
+            answered.add(link.id)
+        answered.update(_reread_lineage(receipts, r)[:-1])
+    newest_needs_fix = max(
+        (
+            r
+            for r in receipts.values()
+            if r.verdict == "NEEDS_FIX" and r.kind in ("full", "delta") and not r.withdrawn and r.tree in on_line
+        ),
+        key=lambda r: (r.ended, r.id),
+        default=None,
+    )
+    if newest_needs_fix is not None and newest_needs_fix.id not in answered:
+        link = newest_needs_fix
         # review-start makes it a re-read when nothing changed since the link.
         start = link.base if link.tree == tree else link.tree
         yield (
