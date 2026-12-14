@@ -24,6 +24,7 @@ Ports boundary (§11):
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import re
@@ -37,7 +38,7 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from collections.abc import Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -2746,6 +2747,10 @@ class _ReadbackResult:
     unconfirmed: tuple[str, ...] = ()
     commit_prior_pointer: str | None = None
     refusals: tuple[str, ...] = ()  # GitHub refused a failure put back over a success
+    # Open heads whose `success` found at readback is another verdict: out of `failed`.
+    kept: tuple[str, ...] = ()
+    not_judged: tuple[str, ...] = ()
+    pointers: dict[str, str] = field(default_factory=dict)
 
 
 def _collect_receipts_to_mark(
@@ -2844,23 +2849,68 @@ def _bases_judged_at(
     return bases, notes
 
 
+@dataclass(frozen=True)
+class _OpenHeadJudge:
+    """How a withdrawal stands to an open head green on a `success` (§8, "What it
+    reaches"): one judgement for the open-heads step and for a `success` the readback
+    finds on an open head it failed (§8, "What it reads back")."""
+
+    sandbox: _Sandbox
+    server: object
+    branch: str
+    repo: str
+    receipts_unmarked: dict[str, _Receipt]
+    receipts_current: dict[str, _Receipt]
+
+    def named_base(self, head: str, statuses: list[dict]) -> str | None:
+        """The base named by the newest `success` on `head` that names one; a `success`
+        that names none is passed over, being no verdict a gate can take."""
+        return next(
+            (named for _s, named, _w in _successes_naming(self.sandbox, statuses, self.repo, head) if named), None
+        )
+
+    def at(self, head: str, named: str | None) -> str:
+        """Judged at `named`, or at the base GitHub names now where no `success` names one:
+        "fail" where the head rests on what the marks take, "keep" where it is covered with
+        them, "not_judged" where it is covered neither way or cannot be judged, "unread"
+        where the compare could not be read."""
+        if named is None:
+            h_res = _resolve_base_with_server(self.sandbox, self.branch, head, self.server)
+            if h_res.status == "unread":
+                return "unread"
+            if h_res.status != "ok" or h_res.base is None:
+                return "not_judged"
+            named = h_res.base
+        cov_unmarked = _evaluate_covers(self.sandbox, self.receipts_unmarked, head, named)
+        cov_current = _evaluate_covers(self.sandbox, self.receipts_current, head, named)
+        if cov_unmarked.covered and not cov_current.covered:
+            return "fail"
+        if cov_current.covered:
+            return "keep"
+        return "not_judged"
+
+
 def _judged_at_line(bases: dict[str, list[str]]) -> str:
     """Each base judged at and who named it, for the printed answer."""
     return "judged at " + ", ".join(f"{base[:12]} ({'; '.join(who)})" for base, who in bases.items())
 
 
+def _pointer(statuses: list[dict]) -> str:
+    """The pointer a head not judged here carries: its newest verify/verdict description."""
+    newest = _newest_verdict_status(statuses)
+    desc = newest.get("description") if newest is not None else ""
+    return desc if isinstance(desc, str) else ""
+
+
 def _fetch_pointers(server, heads: list[str], pointers: dict[str, str]) -> str | None:
-    """Populate `pointers[head]` with the newest verify/verdict description, verbatim."""
+    """Populate `pointers[head]` for each head whose statuses this call has not read."""
     for head_oid in heads:
         try:
-            st_list = server.statuses(head_oid)
+            pointers[head_oid] = _pointer(server.statuses(head_oid))
         except Exception as exc:
             if _is_error(exc, "Unread"):
                 return f"statuses({head_oid[:12]}) failed while reading pointer: {exc}"
             raise
-        newest = _newest_verdict_status(st_list)
-        desc = newest.get("description") if newest is not None else ""
-        pointers[head_oid] = desc if isinstance(desc, str) else ""
     return None
 
 
@@ -2875,61 +2925,78 @@ def _readback_failed(
     named_commit: str,
     fail_desc: str,
     need_prior_pointer: bool,
+    judge: _OpenHeadJudge | None,
 ) -> _ReadbackResult:
     """Read back newest verify/verdict on every failed commit, retrying up to WITHDRAW_POST_LIMIT.
 
-    A re-post GitHub refuses is named in `refusals` and the readback goes on to the next
-    commit; `unconfirmed` holds the commits whose failures another poster's success
-    followed every time."""
+    On an open head it failed (not the named commit), a `success` found there is judged
+    first, from the statuses just read, as the open-heads step judges (`judge`, None
+    where no open head was judged): where the head rests on what the marks take, `failure`
+    again; elsewhere the `success` is another verdict and stays, and the head moves to
+    `kept` or `not_judged`, as it would have had that `success` landed before the call
+    (§8, "What it reads back"). A re-post GitHub refuses is named in `refusals` and the
+    readback goes on to the next commit; `unconfirmed` holds the commits whose failures
+    another poster's success followed every time."""
     unconfirmed: list[str] = []
     refusals: list[str] = []
+    kept: list[str] = []
+    not_judged: list[str] = []
+    pointers: dict[str, str] = {}
     commit_prior_pointer: str | None = None
+
+    def result(error: str | None = None) -> _ReadbackResult:
+        return _ReadbackResult(
+            error=error,
+            unconfirmed=tuple(unconfirmed),
+            commit_prior_pointer=commit_prior_pointer,
+            refusals=tuple(refusals),
+            kept=tuple(kept),
+            not_judged=tuple(not_judged),
+            pointers=pointers,
+        )
+
     for head_oid in failed:
-        confirmed = refused = False
+        settled = False  # its failure stands, GitHub refused it, or its success is another verdict
         for attempt in range(1, WITHDRAW_POST_LIMIT + 1):
             try:
                 st_list = server.statuses(head_oid)
             except Exception as exc:
                 if _is_error(exc, "Unread"):
-                    return _ReadbackResult(
-                        error=f"readback statuses({head_oid[:12]}) failed: {exc}",
-                        unconfirmed=tuple(unconfirmed),
-                        commit_prior_pointer=commit_prior_pointer,
-                        refusals=tuple(refusals),
-                    )
+                    return result(f"readback statuses({head_oid[:12]}) failed: {exc}")
                 raise
             if head_oid == named_commit and need_prior_pointer and commit_prior_pointer is None:
                 commit_prior_pointer = _prior_publish_description(st_list)
             newest = _newest_verdict_status(st_list)
             if newest is not None and newest.get("state") == "failure":
-                confirmed = True
+                settled = True
                 break
+            if judge is not None and head_oid != named_commit and newest is not None \
+                    and newest.get("state") == "success":
+                judged = judge.at(head_oid, judge.named_base(head_oid, st_list))
+                if judged == "unread":
+                    return result(f"readback compare failed for open head {head_oid[:12]}")
+                if judged != "fail":
+                    (kept if judged == "keep" else not_judged).append(head_oid)
+                    if judged == "not_judged":
+                        pointers[head_oid] = _pointer(st_list)
+                    settled = True
+                    break
             if attempt < WITHDRAW_POST_LIMIT:
                 try:
                     server.post_status(head_oid, "failure", fail_desc)
                 except Exception as exc:
                     if _is_error(exc, "Unread"):
-                        return _ReadbackResult(
-                            error=f"retry post_status(failure) failed for {head_oid[:12]}: {exc}",
-                            unconfirmed=tuple(unconfirmed),
-                            commit_prior_pointer=commit_prior_pointer,
-                            refusals=tuple(refusals),
-                        )
+                        return result(f"retry post_status(failure) failed for {head_oid[:12]}: {exc}")
                     if _is_error(exc, "Refused"):
                         refusals.append(_refusal_note(head_oid, exc))
-                        refused = True
+                        settled = True
                         break
                     if _is_error(exc, "NotFound"):
                         break
                     raise
-        if not confirmed and not refused:
+        if not settled:
             unconfirmed.append(head_oid)
-    return _ReadbackResult(
-        error=None,
-        unconfirmed=tuple(unconfirmed),
-        commit_prior_pointer=commit_prior_pointer,
-        refusals=tuple(refusals),
-    )
+    return result()
 
 
 def withdraw(
@@ -2998,10 +3065,11 @@ def withdraw(
     base_notes: list[str] = []  # bases a success names that name nothing here, and why
     to_fail: list[str] = []
 
-    if resolved_machine is None:
-        no_mark_detail = "missing machine identifier (/etc/machine-id or IOPlatformUUID); no receipts read"
-    else:
-        with _Sandbox(common_dir) as sandbox:
+    judge: _OpenHeadJudge | None = None  # set where open heads are judged; the readback judges with it
+    with (_Sandbox(common_dir) if resolved_machine is not None else contextlib.nullcontext()) as sandbox:
+        if sandbox is None:
+            no_mark_detail = "missing machine identifier (/etc/machine-id or IOPlatformUUID); no receipts read"
+        else:
             branch: str | None = None
             repo: str | None = None
             if not sandbox.is_commit(commit):
@@ -3139,9 +3207,13 @@ def withdraw(
                         raise
                 receipts_current = _load_receipts(common_dir, machine=resolved_machine)
                 receipts_unmarked = _as_if_unmarked(receipts_current)
+                if green_heads:
+                    judge = _OpenHeadJudge(sandbox, server, branch, repo, receipts_unmarked, receipts_current)
                 for head_oid, url, read in green_heads:
                     if not sandbox.is_commit(head_oid):
                         not_judged.append(head_oid)
+                        if read is not None:
+                            pointers[head_oid] = _pointer(read)
                         continue
                     # A success is true or false at the base it names: the head is judged at the
                     # base named by the newest success on it that names one. A success that
@@ -3170,130 +3242,126 @@ def withdraw(
                                         msg=f"statuses failed for open head {head_oid[:12]}: {exc}",
                                     )
                                 raise
-                        base = next(
-                            (named for _s, named, _w in _successes_naming(sandbox, read, repo, head_oid) if named),
-                            None,
+                        base = judge.named_base(head_oid, read)
+                    judged = judge.at(head_oid, base)
+                    if judged == "unread":
+                        return reply(
+                            "unread",
+                            marked=marked_written,
+                            failed=failed,
+                            kept=kept,
+                            not_judged=not_judged,
+                            pointers=pointers,
+                            msg=f"compare failed for open head {head_oid[:12]}",
                         )
-                    if base is None:
-                        # No success on it names a base: judged at the base GitHub names now.
-                        h_res = _resolve_base_with_server(sandbox, branch, head_oid, server)
-                        if h_res.status == "unread":
-                            return reply(
-                                "unread",
-                                marked=marked_written,
-                                failed=failed,
-                                kept=kept,
-                                not_judged=not_judged,
-                                pointers=pointers,
-                                msg=f"compare failed for open head {head_oid[:12]}",
-                            )
-                        if h_res.status != "ok" or h_res.base is None:
-                            not_judged.append(head_oid)
-                            continue
-                        base = h_res.base
-                    cov_unmarked = _evaluate_covers(sandbox, receipts_unmarked, head_oid, base)
-                    cov_current = _evaluate_covers(sandbox, receipts_current, head_oid, base)
-                    if cov_unmarked.covered and not cov_current.covered:
+                    if judged == "fail":
                         to_fail.append(head_oid)
-                    elif cov_current.covered:
+                    elif judged == "keep":
                         kept.append(head_oid)
                     else:
                         not_judged.append(head_oid)
+                        if read is not None:
+                            pointers[head_oid] = _pointer(read)
 
-    # A failure GitHub refuses on an open head ends nothing (INTERFACE §4, `Refused`): that
-    # head is named, keeps its success and stays out of `failed`; the other heads, the
-    # pointers and the readback still run, and the answer is `unconfirmed`.
-    refusals: list[str] = []
-    for head_oid in to_fail:
-        try:
-            server.post_status(head_oid, "failure", fail_desc)
-        except Exception as exc:
-            if _is_error(exc, "NotFound"):
-                not_judged.append(head_oid)
-                continue
-            if _is_error(exc, "Refused"):
-                refusals.append(_refusal_note(head_oid, exc))
-                continue
-            if _is_error(exc, "Unread"):
-                return reply(
-                    "unread",
-                    marked=marked_written,
-                    failed=failed,
-                    kept=kept,
-                    not_judged=not_judged,
-                    pointers=pointers,
-                    msg="; ".join([f"post_status(failure) failed for {head_oid[:12]}: {exc}", *refusals]),
-                )
-            raise
-        failed.append(head_oid)
+        # A failure GitHub refuses on an open head ends nothing (INTERFACE §4, `Refused`): that
+        # head is named, keeps its success and stays out of `failed`; the other heads, the
+        # pointers and the readback still run, and the answer is `unconfirmed`.
+        refusals: list[str] = []
+        for head_oid in to_fail:
+            try:
+                server.post_status(head_oid, "failure", fail_desc)
+            except Exception as exc:
+                if _is_error(exc, "NotFound"):
+                    not_judged.append(head_oid)
+                    continue
+                if _is_error(exc, "Refused"):
+                    refusals.append(_refusal_note(head_oid, exc))
+                    continue
+                if _is_error(exc, "Unread"):
+                    return reply(
+                        "unread",
+                        marked=marked_written,
+                        failed=failed,
+                        kept=kept,
+                        not_judged=not_judged,
+                        pointers=pointers,
+                        msg="; ".join([f"post_status(failure) failed for {head_oid[:12]}: {exc}", *refusals]),
+                    )
+                raise
+            failed.append(head_oid)
 
-    ptr_err = _fetch_pointers(server, not_judged, pointers)
-    if ptr_err is not None:
-        return reply(
-            "unread",
-            marked=marked_written,
-            failed=failed,
-            kept=kept,
-            not_judged=not_judged,
-            pointers=pointers,
-            msg="; ".join([ptr_err, *refusals]),
-        )
+        ptr_err = _fetch_pointers(server, [h for h in not_judged if h not in pointers], pointers)
+        if ptr_err is not None:
+            return reply(
+                "unread",
+                marked=marked_written,
+                failed=failed,
+                kept=kept,
+                not_judged=not_judged,
+                pointers=pointers,
+                msg="; ".join([ptr_err, *refusals]),
+            )
 
-    # Step 4 (What it reads back): verify failure is newest verify/verdict on every commit in `failed`.
-    rb = _readback_failed(
-        server, failed, commit, fail_desc, need_prior_pointer=(not marked_written)
-    )
-    if rb.error is not None:
-        return reply(
-            "unread",
-            marked=marked_written,
-            failed=failed,
-            kept=kept,
-            not_judged=not_judged,
-            pointers=pointers,
-            msg="; ".join([rb.error, *refusals, *rb.refusals]),
+        # Step 4 (What it reads back): verify failure is newest verify/verdict on every commit in `failed`.
+        rb = _readback_failed(
+            server, failed, commit, fail_desc, need_prior_pointer=(not marked_written), judge=judge
         )
-    if rb.unconfirmed or refusals or rb.refusals:
-        superseded = (
-            [f"readback did not show failure on: {', '.join(h[:12] for h in rb.unconfirmed)}"]
-            if rb.unconfirmed
-            else []
-        )
-        return reply(
-            "unconfirmed",
-            marked=marked_written,
-            failed=failed,
-            kept=kept,
-            not_judged=not_judged,
-            pointers=pointers,
-            msg="; ".join([*superseded, *refusals, *rb.refusals]),
-        )
+        # An open head whose `success` found at readback is another verdict leaves `failed`.
+        failed = [h for h in failed if h not in rb.kept and h not in rb.not_judged]
+        kept.extend(rb.kept)
+        not_judged.extend(rb.not_judged)
+        pointers.update(rb.pointers)
+        if rb.error is not None:
+            return reply(
+                "unread",
+                marked=marked_written,
+                failed=failed,
+                kept=kept,
+                not_judged=not_judged,
+                pointers=pointers,
+                msg="; ".join([rb.error, *refusals, *rb.refusals]),
+            )
+        if rb.unconfirmed or refusals or rb.refusals:
+            superseded = (
+                [f"readback did not show failure on: {', '.join(h[:12] for h in rb.unconfirmed)}"]
+                if rb.unconfirmed
+                else []
+            )
+            return reply(
+                "unconfirmed",
+                marked=marked_written,
+                failed=failed,
+                kept=kept,
+                not_judged=not_judged,
+                pointers=pointers,
+                msg="; ".join([*superseded, *refusals, *rb.refusals]),
+            )
 
-    if not marked_written:
-        msg = no_mark_detail
-        if pointer_owed and rb.commit_prior_pointer:
-            msg = f"{msg}; review pointer: {rb.commit_prior_pointer}"
-        if len(failed) > 1:
-            msg = f"{msg}; completed earlier withdrawal on {len(failed) - 1} open head(s)"
+        if not marked_written:
+            msg = no_mark_detail
+            if pointer_owed and rb.commit_prior_pointer:
+                msg = f"{msg}; review pointer: {rb.commit_prior_pointer}"
+            if len(failed) > 1:
+                msg = f"{msg}; completed earlier withdrawal on {len(failed) - 1} open head(s)"
+            return reply(
+                "withdrawn",
+                marked=[],
+                failed=failed,
+                kept=kept,
+                not_judged=not_judged,
+                pointers=pointers,
+                msg=msg,
+            )
+
         return reply(
             "withdrawn",
-            marked=[],
+            marked=marked_written,
             failed=failed,
             kept=kept,
             not_judged=not_judged,
             pointers=pointers,
-            msg=msg,
+            msg="; ".join([f"marked {len(marked_written)} receipt(s), failed {len(failed)} commit(s)", *base_notes]),
         )
-
-    return reply(
-        "withdrawn",
-        marked=marked_written,
-        failed=failed,
-        kept=kept,
-        not_judged=not_judged,
-        pointers=pointers,
-        msg="; ".join([f"marked {len(marked_written)} receipt(s), failed {len(failed)} commit(s)", *base_notes]),
-    )
 
 
 # --- CLI wrappers (step 7 reporting and exit codes) -------------------------------

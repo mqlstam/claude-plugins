@@ -584,6 +584,130 @@ class OpenHeadAtItsNamedBaseTest(unittest.TestCase):
                 w = _run_world(flow, rule=vs)
                 self.assertEqual([str(red) for red in w.problems], [])
 
+    def test_a_head_not_judged_takes_its_pointer_from_the_statuses_read(self):
+        """A head not judged here carries the pointer of the statuses the call read to judge
+        it, not of a second read. K, a change on L no review here covers, is green only on a
+        colleague's `success` without a URL: `withdraw H` reads K's statuses once, finds no
+        `success` naming a base, judges K at the base GitHub names now, covered neither way,
+        and points to the colleague's verdict (the read of bfca75d, its second doubt)."""
+
+        def flow(w: World):
+            h = w.change(w.base, "H", {"feature": "h1"})
+            w.review(h)
+            w.publish(h)
+            k = w.change(w.base, "K", {"other": "k1"})
+            w.open_pull(k)
+            with w.server.as_actor("colleague"):
+                w.server.put(k, "success", "colleague's verdict", None)
+            read, statuses = [], w.server.statuses
+            w.server.statuses = lambda commit: (read.append(commit), statuses(commit))[1]
+            answer = vs.withdraw(str(w.dev), h, "review retracted", w.server, machine="desktop")
+            self.assertEqual((answer["outcome"], answer["failed"], answer["not_judged"]), ("withdrawn", [h], [k]),
+                             answer["reason"])
+            self.assertEqual(answer["pointers"], {k: "colleague's verdict"})
+            self.assertEqual(read.count(k), 1)
+
+        _run_world(flow, rule=vs)
+
+
+class ReadbackJudgesASuccessTest(unittest.TestCase):
+    def test_a_success_found_at_readback_is_judged_as_an_open_head(self):
+        """On an open head `withdraw` failed, a `success` found at readback is judged first,
+        from the statuses just read, as the open-heads step judges an open head. G, H's tree
+        committed on the hotfix commit A, is green on H's review r at L; a merge back moves
+        G's merge base to A, and `withdraw H` fails G, judged at L. Just after that
+        `failure`, a colleague's `success` lands on G:
+        - naming A, G's merge base now, where r counts for nothing: it is another verdict and
+          stays, and G moves from failed to not judged, with that verdict as its pointer,
+          as it would have had the `success` landed before the call. A call cut off before
+          its readback and run again ends the same (the read of bfca75d, R1).
+        - G one change above H, green at L on r and a delta continuing it, and covered at A
+          by a delta from A's tree: a `success` naming A stays, and G moves to kept.
+        - naming L, where G rests on r: `failure` again, as before.
+        The named commit is always fought (landing-v2.md section 8, "What it reads back";
+        INTERFACE section 1, Withdrawn (a))."""
+
+        def moved(w: World, named: str):
+            a = w.change(w.base, "A", {"hotfix": "a1"})
+            h = w.change(a, "H", {"feature": "h1"})
+            r = w.review(h)
+            w.publish(h)
+            g = hcommit(w.dev, "G", htree(w.dev, h), a)  # H's tree on A: covered by r at L
+            w.publish(g)
+            w.advance(w.clean(w.track(), a, "merge back"), "merge-on-main")
+            url = vv.target_url(w.server.name, a if named == "A" else w.base, g)
+            return h, g, r, url
+
+        def colleague(w: World, g: str, url: str):
+            with w.server.as_actor("colleague"):
+                w.server.put(g, "success", "published concurrently", url)
+
+        def just_after_the_failure(w: World, g: str, url: str):
+            def intervene(commit_id, state):
+                if commit_id != g or state != "failure":
+                    w.server.after_post = intervene
+                    return
+                colleague(w, g, url)
+            w.server.after_post = intervene
+
+        ends = {}
+
+        def uncut(w: World):
+            h, g, r, url = moved(w, "A")
+            just_after_the_failure(w, g, url)
+            answer = w.withdraw(h)
+            ends["uncut"] = (w.server.verdict(g), answer["not_judged"] == [g])
+            self.assertEqual((answer["outcome"], answer["marked"]), ("withdrawn", [r]), answer["reason"])
+            self.assertEqual((answer["failed"], answer["kept"], answer["not_judged"]), ([h], [], [g]))
+            self.assertEqual(answer["pointers"], {g: "published concurrently"})
+
+        def cut_before_its_readback_then_run_again(w: World):
+            h, g, r, url = moved(w, "A")
+            # What a call cut off after its failure on G leaves: that failure, and the
+            # colleague's success over it.
+            self.assertEqual(w.withdraw(h)["failed"], [h, g])
+            colleague(w, g, url)
+            answer = w.withdraw(h)
+            ends["rerun"] = (w.server.verdict(g), answer["not_judged"] == [g])
+            self.assertEqual((answer["outcome"], answer["failed"]), ("withdrawn", [h]), answer["reason"])
+
+        def covered_by_a_delta_at_its_merge_base(w: World):
+            a = w.change(w.base, "A", {"hotfix": "a1"})
+            h = w.change(a, "H", {"feature": "h1"})
+            r = w.review(h)
+            w.publish(h)
+            g = w.change(h, "G", {"more": "g1"})
+            w.review(g, after=r)
+            w.publish(g)
+            w.advance(w.clean(w.track(), a, "merge back"), "merge-on-main")
+            w.review(g, start=a)  # covers G at A; H's coverage never uses it
+            just_after_the_failure(w, g, vv.target_url(w.server.name, a, g))
+            answer = w.withdraw(h)
+            self.assertEqual((answer["outcome"], answer["marked"]), ("withdrawn", [r]), answer["reason"])
+            self.assertEqual((answer["failed"], answer["kept"], answer["not_judged"]), ([h], [g], []))
+            self.assertEqual(w.server.verdict(g), "success")
+
+        def naming_the_old_base(w: World):
+            h, g, r, url = moved(w, "L")
+            just_after_the_failure(w, g, url)
+            answer = w.withdraw(h)
+            self.assertEqual((answer["outcome"], answer["failed"]), ("withdrawn", [h, g]), answer["reason"])
+            self.assertEqual(w.server.verdict(g), "failure")
+
+        def the_named_commit_is_fought(w: World):
+            h, g, r, url = moved(w, "A")
+            just_after_the_failure(w, h, vv.target_url(w.server.name, w.server.tip, h))
+            answer = w.withdraw(h)
+            self.assertEqual((answer["outcome"], answer["failed"][0]), ("withdrawn", h), answer["reason"])
+            self.assertEqual(w.server.verdict(h), "failure")
+
+        for flow in (uncut, cut_before_its_readback_then_run_again, covered_by_a_delta_at_its_merge_base,
+                     naming_the_old_base, the_named_commit_is_fought):
+            with self.subTest(flow=flow.__name__):
+                _run_world(flow, rule=vs)
+        self.assertEqual(ends["uncut"], ends["rerun"], "a run after a cut ended unlike the uncut call")
+        self.assertEqual(ends["uncut"], ("success", True))
+
 
 # The requests of the server port (INTERFACE.md section 4), each one a point between which
 # another session's command can run.
