@@ -2341,17 +2341,39 @@ def _publish_core(
             msg = cov.reason
             if skipped_origins:
                 msg = f"{msg} (ignored receipts from other places: {', '.join(skipped_origins)})"
-            tracking_ref, tip = GitPort.tracking_tip(clone)
-            full_base = sandbox.unique_merge_base(head, tip) if tip else None
-            cure = _cure(
-                sandbox,
-                receipts,
-                head,
-                base_res.base,
-                full_base=full_base,
-                tracking_ref=tracking_ref,
-                named_commit=head,
-            )
+            # No review makes a commit publishable that is no branch's head (a fork's head
+            # among them, step 4): asked before a cure is named, on the refusal path only.
+            try:
+                is_branch_head = bool(server.branch_heads(head))
+            except Exception as exc:
+                if _is_error(exc, "NotFound"):
+                    is_branch_head = False
+                elif _is_error(exc, "Unread"):
+                    return _PublishResult(
+                        outcome="unread",
+                        head=head,
+                        branch=branch,
+                        reason=f"{msg}; whether it is the head of a branch of R could not be read: {exc}",
+                    )
+                else:
+                    raise
+            if is_branch_head:
+                tracking_ref, tip = GitPort.tracking_tip(clone)
+                full_base = sandbox.unique_merge_base(head, tip) if tip else None
+                cure = _cure(
+                    sandbox,
+                    receipts,
+                    head,
+                    base_res.base,
+                    full_base=full_base,
+                    tracking_ref=tracking_ref,
+                    named_commit=head,
+                )
+            else:
+                cure = (
+                    "no review would be accepted here (not the head of a branch of R: push the "
+                    "branch to R, then `publish` again)"
+                )
             msg = f"{msg}; {cure}"
             nearest_id, nearest_paths = _nearest_receipt_diff(sandbox, receipts, sandbox.tree_of(head))
             return _PublishResult(

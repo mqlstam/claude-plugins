@@ -979,6 +979,49 @@ class CureTest(unittest.TestCase):
 
         _run_world(flow)
 
+    def test_no_review_is_named_for_a_commit_no_branch_heads(self):
+        """A refused commit that is no branch's head (under a branch's head, or a fork's
+        head) gets no review named, since no review makes it publishable, and the refusal
+        says why; when that read fails, nothing is named and the answer is unread (the read
+        of f98686f, R3; INTERFACE "The cure holds"; landing-v2.md section 4)."""
+        no_review = ("no review would be accepted here (not the head of a branch of R: push the "
+                     "branch to R, then `publish` again)")
+
+        def under_a_branch_head(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            b = w.change(a, "B", {"g": "v2"})
+            w.send(b, branch="feat")
+            code, lines = self._publish(w, a)
+            self.assertEqual(code, 3, lines)
+            self.assertTrue(lines[0].endswith(no_review), lines[0])
+            self.assertNotIn("review-start", lines[0])
+
+        def a_forks_head(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.send(a)
+            w.server.add_pull(a, fork=True)
+            code, lines = self._publish(w, a)
+            self.assertEqual(code, 3, lines)
+            self.assertTrue(lines[0].endswith(no_review), lines[0])
+
+        def the_read_fails(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.send(a, branch="feat")
+
+            def unread(_commit):
+                raise HarnessUnread("branches-where-head 502")
+
+            w.server.branch_heads = unread
+            code, lines = self._publish(w, a)
+            self.assertEqual(code, 2, lines)
+            self.assertIn("whether it is the head of a branch of R could not be read", lines[0])
+            self.assertNotIn("review-start", lines[0])
+            self.assertEqual(w.server.newest(a), {})
+
+        for flow in (under_a_branch_head, a_forks_head, the_read_fails):
+            with self.subTest(flow.__name__):
+                _run_world(flow)
+
     def test_refusal_names_the_cure(self):
         """F7: publish's refusal names the review that would be accepted, from what the rule
         found: a delta from the nearest covered commit under the head; else a full review,
@@ -986,7 +1029,7 @@ class CureTest(unittest.TestCase):
         the server's (§4, "A refusal names the cure")."""
 
         def refused(w, head):
-            w.send(head)
+            w.send(head, branch="topic")
             answer = vs.publish(str(w.dev), head, w.server, machine="desktop")
             self.assertEqual(answer["outcome"], "refused", answer)
             return answer["reason"]
