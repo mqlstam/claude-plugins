@@ -1372,7 +1372,8 @@ class GitHubHttpPortAndCliTest(unittest.TestCase):
                                 {
                                     "number": 7,
                                     "headRefOid": "a" * 40,
-                                    "commits": {"nodes": [{"commit": {"oid": "a" * 40, "status": {"context": {"state": "SUCCESS"}}}}]},
+                                    "commits": {"nodes": [{"commit": {"oid": "a" * 40, "status": {"context": {
+                                        "state": "SUCCESS", "targetUrl": f"https://github.com/o/r/compare/{'c' * 40}...{'a' * 40}"}}}}]},
                                 },
                                 {
                                     "number": 8,
@@ -1394,9 +1395,10 @@ class GitHubHttpPortAndCliTest(unittest.TestCase):
         self.assertEqual(
             srv.open_heads(),
             [
-                {"number": 7, "head": "a" * 40, "commit": "a" * 40, "verdict": "success"},
-                {"number": 8, "head": "b" * 40, "commit": "b" * 40, "verdict": "failure"},
-                {"number": 9, "head": "c" * 40, "commit": "c" * 40, "verdict": None},
+                {"number": 7, "head": "a" * 40, "commit": "a" * 40, "verdict": "success",
+                 "target_url": f"https://github.com/o/r/compare/{'c' * 40}...{'a' * 40}"},
+                {"number": 8, "head": "b" * 40, "commit": "b" * 40, "verdict": "failure", "target_url": None},
+                {"number": 9, "head": "c" * 40, "commit": "c" * 40, "verdict": None, "target_url": None},
             ],
         )
 
