@@ -14,8 +14,11 @@ literal values, never piped. Stay on your feature branch.
 GitHub lands a head only when it carries the VERIFY verdict as a status.
 `$S/verify-state.py publish` posts that status on `HEAD`'s commit, from the reviewer's
 receipt, and prints `repo=`, `queue=`, `base=` and, for the open PR into the default
-branch whose head is that commit, the merge line. It refuses a commit no review covers and names why:
-a delta review (VERIFY step 4), then `publish` again. Every commit you push for this PR
+branch whose head is that commit, the merge line. It refuses a commit no review covers, says
+why, and names the review to make as a command, with any steps before it (a delta continuing
+an open NEEDS_FIX, an integration review, a delta from the nearest covered commit, or a full
+review): make it exactly as printed, then `publish` again. When no review would be accepted,
+it says why instead. Every commit you push for this PR
 is followed by `publish`. `<repo>`, `<base>` and `<SHA>` below are the ones it printed.
 Exit 5: run `publish` once more, then report. Exit 2 whose reason says `GitHub refused
 POST` is GitHub refusing the status: report it with that reason. Any other exit 2 is a
