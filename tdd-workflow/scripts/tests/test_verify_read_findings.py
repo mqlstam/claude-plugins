@@ -643,7 +643,9 @@ class UnderInTurnTest(unittest.TestCase):
             self.assertTrue(cov["covered"], cov["reason"])
             self.assertNotIn(cov["receipts"][0], answer["marked"])
 
-        _run_world(flow, rule=vs)
+        w = _run_world(flow, rule=vs)
+        self.assertEqual([str(red) for red in w.problems], [])
+
 
 class OpenHeadAtItsNamedBaseTest(unittest.TestCase):
     def test_an_open_head_is_judged_where_its_success_was_judged(self):
