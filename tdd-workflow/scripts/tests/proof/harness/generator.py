@@ -239,10 +239,12 @@ FAMILIES = [
 # without a success before the move, a second head on its tree on the old base, and one
 # on the commit the merge back brought; the rules changing under a success, to each
 # ungoverned kind; another poster's success naming a base not under its open head, a
-# commit off its history or an id no clone holds). Every world from 0 also draws, apart
-# from its history, its default branch's name, the repository's name, other contexts'
-# statuses and wrong labels; from 491 also the default branch's rules (RULES) and a
-# skewed clock (SKEWED).
+# commit off its history or an id no clone holds; the read of 2ad6d9e: a delta from the
+# moved base, an older success under a newer one that names none, an open head whose
+# newest success names none, cut off with that success landing over its failure).
+# Every world from 0 also draws, apart from its history, its default branch's name, the
+# repository's name, other contexts' statuses and wrong labels; from 491 also the default
+# branch's rules (RULES) and a skewed clock (SKEWED).
 SEVENTH = 673
 EIGHTH = SEVENTH + 2 * len(SEVENTH_PASS)
 NINTH = EIGHTH + 2 * len(EIGHTH_PASS)

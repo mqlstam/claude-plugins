@@ -90,11 +90,17 @@ Terms the sentence rests on (the product's, not the rule's):
   base a `success` on it names (read by `verdict_base`, the one parser, whoever posted
   it, since an unpinned gate takes anyone's; a named base that is not under the commit
   names nothing), and what it needs is the union over those bases. At the base R names
-  now, a review made against a main the commit is no longer built on (a merge back moved
-  its merge base: *What is refused*) is not among them, as `publish` claims nothing for
-  it there; at a base a `success` names, it is what that `success` rested on. At each
-  base its success needs every course of reviews of that place
-  that ends on the commit's own tree (each one, where there are several), counted as if
+  now, when this clone can tell that the commit has several merge bases, nothing is
+  judged, as `publish` judges nothing there (*No success the gate can never take*). At
+  each base its success needs every course of reviews of that place
+  that ends on the commit's own tree (each one, where there are several) and starts
+  where coverage at that base can start: at the base's own tree, or at the tree of a
+  commit between the base and the commit. A course from anywhere else showed another
+  change: a full review made at L showed L..H, not what H shows over A after a merge
+  back moved its base to A, while a delta from A's tree, made before that merge back or
+  after it, is among them at A. (The read of `2ad6d9e`, F2: an oracle that left out
+  every review made before the merge back, by time, passed a rule that left such a
+  delta unmarked.) All of it counted as if
   no review were marked (what a withdrawal takes does not depend on the withdrawals made
   before it), the integration review of the commit, and, for a commit whose evidence starts from a commit
   under it, that commit's set in turn. A review that showed the same change in a course
@@ -104,14 +110,21 @@ Terms the sentence rests on (the product's, not the rule's):
   reviews the history meant, and judges it both ways: a mark the call writes is a review
   of that set, a commit the call fails is the named one or needs a review withdrawn in
   this clone (by this call or an earlier one: the "Afterwards" sentence below),
-  and an open head that keeps its cover without that set is in `kept`. The harness
+  and an open head that keeps its cover without that set is in `kept`, when the open
+  heads are asked for: they are asked for only when this clone holds a mark (design §8;
+  in a clone with none no head can lose its cover, and `kept` is empty). The harness
   counts as withdrawn that set, never the marks the rule wrote. Afterwards, when the answer is `withdrawn`, no open pull
   request's head may keep a `success` that needs a withdrawn review to be true. A
   `success` is true or not at the base it names: an open head (other than the named
-  commit) is judged at the base its newest `success` names, or at the base R names now
-  when that `success` names none (a base that is not under the head is named by no
-  `success`, as in (b) above), both for what failing it needs and for what keeping
-  it needs. Said in
+  commit) is judged at the base named by the newest `success` on it that names one (a
+  base not under the head is named by none, as in (b) above; a `success` that names none
+  is passed over, being no verdict a gate can take), or at the base R names now when no
+  `success` on it names one; with the courses that count at that base as in (b), both
+  for what failing it needs and for what keeping it needs, and read from its statuses
+  as they stood before the call. (The read of `2ad6d9e`, F5: with only the newest
+  `success` counted, another poster's `success` without a URL, landing once over the
+  call's first `failure`, moved the base a run after a cut judged at, and the end state
+  differed from the uncut call's.) Said in
   another clone, no review is withdrawn and (b) claims nothing; the answer says so.
   (c) In the clone that holds the marks, `publish` never ends with `success` the newest
   on a commit whose verdict needs a withdrawn review: called on such a commit it answers
@@ -473,6 +486,9 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `withdraw-at-current-base-only` | `withdraw` judges the commit only at the base GitHub names now, never at a base a `success` on it names. (The read of `6292351`, F1: after a merge back moved the commit's merge base it marked nothing, and a second head on the same review landed.) |
 | `open-head-at-current-base` | `withdraw` judges a green open head at the base GitHub names now, not at the base its newest `success` names, so a head whose merge base a merge back moved keeps a green status on a withdrawn review. (The builder's world at `7bae021`.) |
 | `open-head-foreign-base-unjudged` | `withdraw` leaves unjudged a green open head whose newest `success` names a base that is not under it, instead of judging it at the base R names now as a `success` that names none. (The suite writer at `efc8ff3`: the page and the rule read such a URL two ways.) |
+| `withdraw-at-named-bases-only` | `withdraw` judges the commit only at the bases its `success`es name, never at the base GitHub names now. (The read of `2ad6d9e`, F2: with H sent and not published, after a merge back, the delta from the new base stayed unmarked and a second head landed on it.) |
+| `withdraw-newest-success-only` | `withdraw` reads only the commit's newest `success` for the bases to judge at. (The read of `2ad6d9e`, F4: a newer `success` without a URL hid the one that named the old base.) |
+| `open-head-newest-success-only` | `withdraw` judges a green open head at the base its newest `success` names, and at the base GitHub names now when that one names none, passing over no `success`. (The read of `2ad6d9e`, F5: the rule at `817e070`.) |
 | `shortcut-before-governance` | `publish` answers `published` from an earlier `success` that names this base before it reads the rules, so a head published while the repository was governed stays `published` after the queue is taken off. (The read of `6292351`, F5: no world changed governance between two publishes.) |
 | `date-limited-walk` | The rule counts and lists the commits between the base and the head with git's limited walk `B..H`, which stops by commit date. (The builder, 2026-12-14: on a history with a commit dated after its descendants it counted 14 for 12 and refused a head with one merge base.) |
 

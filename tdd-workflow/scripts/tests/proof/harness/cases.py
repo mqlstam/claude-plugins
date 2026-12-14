@@ -1110,6 +1110,7 @@ def several_bases(w):
     w.mark("criss-cross")
     w.review(h)
     w.publish(h)
+    return h
 
 
 def other_context_newest(w):
@@ -1380,34 +1381,142 @@ EIGHTH_PASS = {
 }
 
 
-def moved_withdraw(w, published, second, hotfix=False):
+def moved_withdraw(w, published, second, hotfix=False, *, nourl=False, cut=False):
     """Section 1, Withdrawn (b), at every base a success is judged at (the read of 6292351,
-    F1): A on L, H on A, a full review r of H at L. With `published`, H's success names L;
-    with `second`, H2, H's tree committed again on L, is published on r and names L; with
-    `hotfix`, G, H's tree committed again on A (the builder's world at 7bae021), is
+    F1): A on L, H on A, a full review r of H at L, H on R. With `published`, H's success
+    names L; with `second`, H2, H's tree committed again on L, is published on r and names
+    L; with `hotfix`, G, H's tree committed again on A (the builder's world at 7bae021), is
     published on r and names L too. Main then takes A by a merge back, which moves the
-    merge base of H and G to A, and H is withdrawn. At A, what was made against L is not
-    taken; at L, named by H's success, r is: H2 is failed and lands on nothing withdrawn,
-    and G, judged at the base its success names (Afterwards), is failed. Without H's
-    success nothing is taken at L, and H2 and G keep r."""
+    merge base of H and G to A, and H is withdrawn. At A, a course from L's tree counts for
+    nothing; at L, named by H's success, r is taken: H2 is failed and lands on nothing
+    withdrawn, and G, judged at the base its success names (Afterwards), is failed.
+    Without H's success nothing is taken at L, and H2 and G keep r. With `nourl` (the read
+    of 2ad6d9e, F6), another poster's success without a URL is G's newest: passed over, G
+    is judged at L still. With `cut` (F5), that success lands once over the first failure
+    the withdrawal posts on G, and the withdrawal is cut off and run again."""
     a = w.change(w.base, "A", {"hotfix": "moved-hotfix"})
     h = w.change(a, "H", {"work": "moved-work"})
     w.review(h)
     if published:
         w.publish(h)
+    else:
+        # On R, so that `withdraw` judges it (the read of 2ad6d9e, F1).
+        w.send(h)
     h2 = None
     if second:
         h2 = commit(w.dev, "H2", tree(w.dev, h), w.base)
         w.publish(h2)
         w.mark("moved-withdraw-second")
     if hotfix:
-        w.publish(commit(w.dev, "G", tree(w.dev, h), a))
+        g = commit(w.dev, "G", tree(w.dev, h), a)
+        w.publish(g)
         w.mark("moved-withdraw-on-hotfix")
+        if nourl:
+            with w.server.as_actor("colleague"):
+                w.server.put(g, "success", "looks good to me")
+            w.mark("moved-withdraw-no-url")
     w.advance(w.clean(w.track(), a, "J"), "merge-on-main")
     w.mark("moved-withdraw" + ("" if published else "-unpublished"))
-    w.withdraw(h)
+    if cut:
+        contest(w, g)
+        w.attempt("withdraw", lambda: w.withdraw(h))
+    else:
+        w.withdraw(h)
     if h2:
         w.advance(h2)
+
+
+def delta_moved(w, publish_g):
+    """Section 1, Withdrawn (b), at the base R names now (the read of 2ad6d9e, F2): A on
+    L reviewed in full (ra); H on A, its delta from A's tree reviewed after ra (rh); H on
+    R, not published. Main takes A by a merge back, so H's merge base is A, where the
+    course [rh] starts at A's tree: `withdraw H` takes rh, though it was made before the
+    merge back. With `publish_g`, G, H's tree committed again on A, is then published:
+    `withdrawn`, never a success on rh."""
+    a = w.change(w.base, "A", {"hotfix": "delta-moved-a"})
+    ra = w.review(a)
+    h = w.change(a, "H", {"work": "delta-moved-h"})
+    w.review(h, after=ra)
+    w.send(h)
+    w.advance(w.clean(w.track(), a, "J"), "merge-on-main")
+    w.track()
+    w.mark("delta-moved")
+    w.withdraw(h)
+    if publish_g:
+        w.publish(commit(w.dev, "G", tree(w.dev, h), a))
+
+
+def older_success(w, off_history):
+    """Section 1, Withdrawn (b), at each base a success names (the read of 2ad6d9e, F4): the
+    moved world with H and H2 published on r at L, then another poster's success on H, its
+    newest, which names no base (no URL) or, with `off_history`, a base off H's history
+    (X, a sibling of A on L, sent to R). The older success still names L: the withdrawal
+    takes r there, and H2 is failed and lands on nothing withdrawn."""
+    a = w.change(w.base, "A", {"hotfix": "older-a"})
+    h = w.change(a, "H", {"work": "older-h"})
+    w.review(h)
+    w.publish(h)
+    h2 = commit(w.dev, "H2", tree(w.dev, h), w.base)
+    w.publish(h2)
+    url = None
+    if off_history:
+        x = w.change(w.base, "X", {"side": "older-x"})
+        w.send(x)
+        url = f"https://github.com/{w.server.name}/compare/{x}...{h}"
+    with w.server.as_actor("colleague"):
+        w.server.put(h, "success", "looks good to me", url)
+    w.mark("older-success" + ("-off-history" if off_history else ""))
+    w.advance(w.clean(w.track(), a, "J"), "merge-on-main")
+    w.withdraw(h)
+    w.advance(h2)
+
+
+def landed_duplicate(w):
+    """Section 1, Withdrawn (b), Afterwards, from the statuses before the call (the read of
+    2ad6d9e, F7): H on L reviewed (r) and published; H2, H's tree committed again on L,
+    published on r; H lands, and is withdrawn. H2's success names L, where it needs r: it
+    is failed, though once its own failure is its newest it lands on nothing over main."""
+    h = w.change(w.base, "H", {"work": "duplicate-h"})
+    w.review(h)
+    w.publish(h)
+    h2 = commit(w.dev, "H2", tree(w.dev, h), w.base)
+    w.publish(h2)
+    w.advance(h)
+    w.mark("landed-duplicate")
+    w.withdraw(h)
+
+
+def several_withdraw(w):
+    """Section 1, Withdrawn (b) (the read of 2ad6d9e, F9): the head of `several_bases`, which
+    this clone can tell has two merge bases with the tip, is withdrawn: nothing is judged at
+    the base R names now, and its success names none it holds."""
+    h = several_bases(w)
+    w.send(h)
+    w.mark("several-bases-withdraw")
+    w.withdraw(h)
+
+
+def old_base_named(w):
+    """Section 1, Withdrawn (b), the accepted width (the read of 2ad6d9e, F8; the design's
+    section 14): A on L reviewed (rA), published and landed (S); K, A's tree committed again
+    on L, published on rA; H on S reviewed (rH), published. Another poster's success on H
+    names L, which is under H: H is judged at S and at L, where its course runs through
+    rA, so the withdrawal marks rA as well as rH and fails K."""
+    a = w.change(w.base, "A", {"topic": "old-base-a"})
+    w.review(a)
+    w.publish(a)
+    landed = w.advance(a)
+    w.track()
+    k = commit(w.dev, "K", tree(w.dev, a), w.base)
+    w.publish(k)
+    h = w.change(landed, "H", {"later": "old-base-h"})
+    w.review(h)
+    w.publish(h)
+    with w.server.as_actor("colleague"):
+        w.server.put(h, "success", "looks good to me",
+                     f"https://github.com/{w.server.name}/compare/{w.base}...{h}")
+    w.mark("old-base-named")
+    w.withdraw(h)
 
 
 def governance_lost(w, kind):
@@ -1463,6 +1572,18 @@ NINTH_PASS = {
     "governance-lost-always": lambda w: governance_lost(w, "always"),
     "open-head-foreign-base": lambda w: foreign_base(w, False),
     "open-head-foreign-base-absent": lambda w: foreign_base(w, True),
+    "delta-moved": lambda w: delta_moved(w, False),
+    "delta-moved-then-g": lambda w: delta_moved(w, True),
+    "older-success": lambda w: older_success(w, False),
+    "older-success-off-history": lambda w: older_success(w, True),
+    "open-head-moved-no-url": lambda w: moved_withdraw(w, True, False, True, nourl=True),
+    "cut-moved-contest": lambda w: moved_withdraw(w, True, False, True, cut=True),
+}
+# The read of 2ad6d9e: fixed cases that pin a judgment the range need not draw.
+FIX2_PASS = {
+    "landed-duplicate": landed_duplicate,
+    "several-bases-withdraw": several_withdraw,
+    "old-base-named": old_base_named,
 }
 NINTH_DRAWN = (
     lambda w: moved_withdraw(w, True, True), lambda w: moved_withdraw(w, True, False),
@@ -1470,6 +1591,10 @@ NINTH_DRAWN = (
     lambda w: moved_withdraw(w, True, False, True), lambda w: moved_withdraw(w, False, False, True),
     *(lambda w, kind=kind: governance_lost(w, kind) for kind in ("no-queue", "always", "exempt")),
     lambda w: foreign_base(w, False), lambda w: foreign_base(w, True),
+    lambda w: delta_moved(w, False), lambda w: delta_moved(w, True),
+    lambda w: older_success(w, False), lambda w: older_success(w, True),
+    lambda w: moved_withdraw(w, True, False, True, nourl=True),
+    lambda w: moved_withdraw(w, True, False, True, cut=True),
 )
 
 
@@ -1481,7 +1606,7 @@ CASES = {
     "copy-review": lambda w: retract(w, "other-clone"),
     "clone-driver": lambda w: conflict(w, driver=True),
     **ADDITIONS, **THIRD_PASS, **FOURTH_PASS, **FIFTH_PASS, **SIXTH_PASS, **SEVENTH_PASS,
-    **EIGHTH_PASS, **NINTH_PASS,
+    **EIGHTH_PASS, **NINTH_PASS, **FIX2_PASS,
     "shallow-side": lambda w: shallow_side(w, False),
     "shallow-side-whole": lambda w: shallow_side(w, True),
 }

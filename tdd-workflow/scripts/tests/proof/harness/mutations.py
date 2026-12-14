@@ -593,6 +593,28 @@ _POST_SUCCESS = ('            head, "success", description, '
                  'target_url=target_url(full_name, base_res.base, head)\n')
 
 # `_publish_core`'s answer where R is not governed, and its already-published answer.
+# `_bases_judged_at` reads the bases each success on the withdrawn commit names.
+_JUDGED_AT_NAMED = "    for status, named, why in _successes_naming(sandbox, statuses, repo, commit):\n"
+# The open-heads step: the base the newest success names (as the list gives it), then,
+# when that names none, the newest success on the head that names one (its statuses read
+# when the list gave no URL).
+_OPEN_HEAD_NAMED = "                    base, _why = _named_base(sandbox, url, repo, head_oid)\n"
+_OPEN_HEAD_SCAN = ("                        base = next(\n"
+                   "                            (named for _s, named, _w in _successes_naming("
+                   "sandbox, read, repo, head_oid) if named),\n"
+                   "                            None,\n"
+                   "                        )\n")
+# A step that judges an open head by its newest success alone.
+_OPEN_HEAD_NEWEST = ("                        base = next(\n"
+                     "                            (named for _s, named, _w in _successes_naming("
+                     "sandbox, read, repo, head_oid)),\n"
+                     "                            None,\n"
+                     "                        )\n")
+# A base the newest success names that is not under the head leaves the head not judged.
+_FOREIGN_UNJUDGED = ("                    if base is not None and (not sandbox.is_commit(base) or "
+                     "sandbox.is_ancestor(base, head_oid) != (True, True)):\n"
+                     "                        not_judged.append(head_oid)\n"
+                     "                        continue\n")
 _UNGOVERNED = (
     "    if not governance.governed:\n"
     "        return _PublishResult(\n"
@@ -678,28 +700,48 @@ MUTATIONS.update({
     # The read of 6292351, F1: `withdraw` judges the commit only at the base compare gives
     # now, never at a base a success on it names.
     "withdraw-at-current-base-only": [
-        ("    for status in statuses:\n", "    for status in ():\n"),
+        (_JUDGED_AT_NAMED, "    for status, named, why in ():\n"),
+    ],
+    # The read of 2ad6d9e, F2: `withdraw` judges the commit only at the bases its successes
+    # name, never at the base GitHub names now (a delta from the new base stays unmarked).
+    "withdraw-at-named-bases-only": [
+        ('        bases[current.base] = ["the base GitHub names now"]\n', "        pass\n"),
+    ],
+    # The read of 2ad6d9e, F4: only the commit's newest success is read for the bases to
+    # judge at; a newer one without a URL hides the one that names the old base.
+    "withdraw-newest-success-only": [
+        (_JUDGED_AT_NAMED,
+         "    for status, named, why in _successes_naming(\n"
+         "        sandbox, [s for s in statuses if s.get(\"context\") == CONTEXT\n"
+         "                  and s.get(\"state\") == \"success\"][:1], repo, commit\n"
+         "    ):\n"),
     ],
     # The open-heads step as at 7bae021: every green open head judged at the base compare
-    # gives now, never at the base its newest success names.
+    # gives now, never at a base a success on it names.
     "open-head-at-current-base": [
-        ("                    base, _why = _named_base(sandbox, url, repo, head_oid)\n",
-         "                    base, _why = None, None\n"),
+        (_OPEN_HEAD_NAMED, "                    base, _why = None, None\n"),
+        (_OPEN_HEAD_SCAN, "                        base = None\n"),
     ],
     # The open-heads step as at efc8ff3: a success whose URL names a base that is not under
     # the head (another poster's, or one the clone lacks) leaves the head not judged, where
     # a base not under the head is named by no success and the head is judged at the base
     # GitHub names now (the ruling on efc8ff3's open point).
     "open-head-foreign-base-unjudged": [
-        ("                    base, _why = _named_base(sandbox, url, repo, head_oid)\n",
-         "                    base = verdict_base(url, repo, head_oid)\n"),
-        ("                        base = h_res.base\n"
-         "                    cov_unmarked = _evaluate_covers(sandbox, receipts_unmarked, head_oid, base)\n",
-         "                        base = h_res.base\n"
-         "                    elif not sandbox.is_commit(base) or sandbox.is_ancestor(base, head_oid) != (True, True):\n"
-         "                        not_judged.append(head_oid)\n"
-         "                        continue\n"
-         "                    cov_unmarked = _evaluate_covers(sandbox, receipts_unmarked, head_oid, base)\n"),
+        (_OPEN_HEAD_NAMED, "                    base = verdict_base(url, repo, head_oid)\n"
+         + _FOREIGN_UNJUDGED),
+        (_OPEN_HEAD_SCAN,
+         "                        base = verdict_base(next((s.get(\"target_url\") for s, _n, _w in "
+         "_successes_naming(sandbox, read, repo, head_oid)), None), repo, head_oid)\n"
+         + _FOREIGN_UNJUDGED.replace("                    if", "                        if", 1)
+         .replace("                        not_judged", "                            not_judged")
+         .replace("                        continue", "                            continue")),
+    ],
+    # The open-heads step as at 0b66593 (the read of 2ad6d9e, F5): an open head judged at
+    # the base its newest success names, and at the base GitHub names now when that one
+    # names none, passing over no success: another poster's without a URL, landing over the
+    # failure a cut-off withdrawal posted, moves the base its rerun judges at.
+    "open-head-newest-success-only": [
+        (_OPEN_HEAD_SCAN, _OPEN_HEAD_NEWEST),
     ],
     # Section 5, S2: the count and the list from git's date-limited walk `B..H`. Where a
     # commit is dated after its descendants it takes ancestors of B for the head's own.
@@ -777,6 +819,12 @@ WITNESSES = {
     "open-head-at-current-base": (("open-head-moved", "withdrawn-b"),),
     "open-head-foreign-base-unjudged": (("open-head-foreign-base", "withdrawn-b"),
                                         ("open-head-foreign-base-absent", "withdrawn-b")),
+    "open-head-newest-success-only": (("open-head-moved-no-url", "withdrawn-b"),
+                                      ("cut-moved-contest", "withdrawn-b")),
+    "withdraw-at-named-bases-only": (("delta-moved", "withdrawn-b"),
+                                     ("delta-moved-then-g", "withdrawn-b")),
+    "withdraw-newest-success-only": (("older-success", "withdrawn-b"),
+                                     ("older-success-off-history", "withdrawn-b")),
 }
 
 _loaded = {}

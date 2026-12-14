@@ -352,21 +352,31 @@ whole it holds every object, and `publish` posts.
 ## Added for the read of 6292351 (F1, F5)
 
 **(b) at every base its success is judged at.** A commit's success is judged at the base
-R names now and at each base a `success` on it names (any poster's, read by the rule's
-own `verdict_base`; a named base that is not under the commit names nothing).
-`needed` is the union over those bases (`World.judged_at`), each with the machinery
-above: at the base R names now the reviews made against a main the commit is no longer
-built on (`off_base`) are left out, as `publish` claims nothing for them there; at a
-named base nothing is, since they are what that success rested on. The bases come from
-the server's statuses on the commit, never from the rule's marks.
+R names now (unless this clone can tell that the commit has several merge bases, where
+`publish` judges nothing either) and at each base a `success` on it names (any poster's,
+read by the rule's own `verdict_base`; a named base that is not under the commit names
+nothing). `needed` is the union over those bases (`World.judged_at`). At each base B,
+what counts is structural (`World.rests_on`): a course that ends on the commit's tree
+counts from its earliest link that starts at B's tree or at the tree of a commit between
+B and the commit, as `covers` can use it there; a course from anywhere else showed
+another change (a full review made at L showed L..H, not what H shows over A after a
+merge back moved its base to A), while a delta from A's tree counts at A, made before
+the merge back or after it. An integration review counts as it starts. The bases come
+from the server's statuses on the commit, never from the rule's marks. (`off_base`, the
+reviews made before a merge back, by time, is left only where it was before: the
+refusal's shape, *What is refused*.)
 
 **Afterwards, at the base a success names.** An open head other than the named commit
-is judged at the base its newest `success` names (when that base is under it, with
-nothing left out), else at the base R names now as it lands (`off_base` left out):
-`World.judged_open`. The same base serves the claim after a withdrawal (no open head
-keeps a success that needs a withdrawn review), what a failed head must need, what an
-open head left out of `kept` keeps, and what `kept` holds. There is no union for open
-heads: an older success a head no longer shows is no verdict it keeps.
+is judged at the base named by the newest `success` on it that names one under it (a
+`success` that names none, or a base not under the head, is passed over), else at the
+base R names now as it lands: `World.judged_open`, read from the statuses as they stood
+before the call (`World.before_call`, taken before `ask`), so the call's own `failure`
+or another poster's `success` landing during it moves no base. One judgment,
+`World.missing_at` (this place's reviews in the courses counted at that base), serves
+the claim after a withdrawal (no open head keeps a success that needs a withdrawn
+review), what a failed head must need, what an open head left out of `kept` keeps, and
+what `kept` holds. `kept` is owed only when the open heads are asked for: when the clone
+holds a mark after the call (the design's section 8); in a clone with none it is empty.
 
 `open_heads` gives each entry the URL of the verdict it lists (`target_url`), as the real
 port's GraphQL rollup does, so a green head is judged at its named base with no further
@@ -396,8 +406,27 @@ L, is failed too; without it nothing is taken at L, and H2 and G keep r. Fixed c
 is governed, then the queue taken off (`no-queue`) or an actor allowed to bypass it
 (`always`, `exempt`), and A published again: *Governed* asks `ungoverned` and no success.
 Fixed cases `probe-governance-lost` (no-queue) and `governance-lost-always`; the
-generator builds each kind. Seeds 741-762 are two worlds of each of the eleven variants
-(six moved, three rules changing, two foreign bases).
+generator builds each kind.
+
+## Added for the read of 2ad6d9e (F1-F9)
+
+**What each case pins.** `delta-moved` and `delta-moved-then-g` (F2): A on L reviewed in
+full, H on A as a delta from A's tree, H on R unpublished; a merge back of A; `withdraw H`
+takes the delta, and G (H's tree on A) published afterwards answers `withdrawn`.
+`older-success` and `older-success-off-history` (F4): the moved world with H and H2
+published at L, then another poster's newer `success` on H without a URL, or naming a
+base off H's history; the older one still names L, so H2 is failed.
+`open-head-moved-no-url` (F6): G's newest `success` names none and is passed over; G is
+judged at L. `cut-moved-contest` (F5, the cut-off class): that `success` lands once over
+the first `failure` the withdrawal posts on G, and the withdrawal is cut and run again;
+the rerun judges G at L as the uncut call does. `landed-duplicate` (F7): H lands and is
+withdrawn; H2, its tree on L, is judged at L from its statuses before the call.
+`several-bases-withdraw` (F9): nothing is judged at the base R names now.
+`old-base-named` (F8, accepted in the design's section 14): another poster's `success`
+naming an older ancestor widens the withdrawal to the review of landed work and fails K.
+The moved worlds without H's success now send H to R (F1), so `withdraw` judges it;
+there `kept` is empty, as the clone holds no mark (F3). Seeds 741-774 are two worlds of
+each of seventeen variants; the last three fixed cases are not drawn.
 
 **Scope.** Mode 1 only: one-token files. Within-file clean merges, rename
 detection, submodules and multi-slot conflict regions are not modelled. Mode 2 is
