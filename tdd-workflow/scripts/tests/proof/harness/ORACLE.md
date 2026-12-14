@@ -458,6 +458,20 @@ full review, then, after a merge back moved its base to A, reviewed as a delta f
 tree and published again; H, G's tree on A, published on that delta, is withdrawn. G is
 judged at A, the base its newest success names, and failed.
 
+**The readback judges a success that lands over its failure (R1).** `contest` draws
+what the success it lands names: no base, the target's merge base now, or the world's
+starting base (by the world's name, apart from its history's draws). On an open head
+the call failed, such a success is judged as one that landed just before the call
+(`World.landed_before`: the statuses before the call with it the newest), by `judged_open`,
+`missing_at` and `kept` as any open head; the call posts again only where the head rests
+there on what is withdrawn (`World.read_back`; red `withdrawn-a` where it posted over a
+success the head does not rest on), and a head whose readback left that success standing
+is listed in `kept` or `not_judged` instead of `failed`. `rd3-contest-names-A` and
+`rd3-contest-names-L`: the world of `cut-moved-contest` with the colleague's success
+naming A, G's merge base now, where r counts for nothing (it stays, also after a cut), or
+L, where G rests on r (the call posts again). `cut-moved-contest` keeps a success that
+names no base.
+
 **The ninth family's repositories (S4).** Its histories about what a success names draw
 a governed repository (`governed` or `hidden`), where `publish` posts a success; the
 rules changing under a success draw their own rules. Seeds 741-776 are two worlds of

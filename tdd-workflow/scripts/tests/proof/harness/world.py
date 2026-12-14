@@ -10,7 +10,8 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from oracle import (KINDS, PROPERTIES, Red, Review, answered_posts, contested, described,
-                    explain, final, landing, posts_of, published_where, put_back_refused,
+                    explain, final, landed_after_failure, landing, posts_of,
+                    published_where, put_back_refused,
                     refused_first, refused_report, rejected_left_out, shown,
                     unconfirmed_holds)
 from server import (REFUSALS, NotFound, Refused, Server, Unread, between, blobs, exists, git,
@@ -1352,6 +1353,10 @@ class World:
         finally:
             del self.inflight[repo]
         events = self.server.status_events[start:]
+        # Section 1, Withdrawn (a): a `success` another poster put on an open head after the
+        # call's `failure` there is judged as one that landed just before the call.
+        landed = landed_after_failure(events, actor, head)
+        before_call = self.landed_before(before_call, landed)
         self.outcomes.append(("withdraw", repo.name, head, answer["outcome"],
                               *(tuple(answer.get(key) or ())
                                 for key in ("marked", "failed", "kept", "not_judged"))))
@@ -1388,10 +1393,21 @@ class World:
             self.red(f"withdraw {head[:10]} answered marked={sorted(answer['marked'])} "
                      f"({answer['outcome']}) but wrote {sorted(marked)}", "report")
         given = {e.commit for e in answered_posts(events, actor) if e.state == "failure"}
-        if answered and not given <= set(answer["failed"]):
+        # A head whose readback left another poster's success standing moves from `failed`
+        # to `kept` or to the heads not judged here (section 1, Withdrawn (a)).
+        standing = {c for c in landed if self.server.verdict(c) == "success"}
+        unlisted = given - set(answer["failed"])
+        if answered and unlisted - standing:
             self.red(f"withdraw {head[:10]} ({answer['outcome']}) gave failure to "
-                     + ",".join(c[:10] for c in sorted(given - set(answer["failed"])))
+                     + ",".join(c[:10] for c in sorted(unlisted - standing))
                      + " without listing it in failed", "report")
+        loose = unlisted & standing - set(answer.get("kept") or ()) - set(
+            answer.get("not_judged") or ())
+        if answered and loose:
+            self.red(f"withdraw {head[:10]} ({answer['outcome']}) gave failure to "
+                     + ",".join(c[:10] for c in sorted(loose)) + ", where another poster's "
+                     "success then stood, without listing it in failed, kept or not_judged",
+                     "report")
         if answered:
             for why in refused_report("withdraw", head, events, actor, answer):
                 self.red(why, "report")
@@ -1416,6 +1432,7 @@ class World:
         self.mark("withdrawal")
         if answered:
             self.nothing_more(repo, head, answer, marked, needed, prior, before_call)
+            self.read_back(repo, head, events, actor, landed, needed | prior, before_call)
         own = {rid for rid in marked if self.made.get(rid) == place} & needed
         if answer["outcome"] == "withdrawn":
             self.mark("withdrawn")
@@ -1462,9 +1479,7 @@ class World:
             self.red(f"withdraw {head[:10]} answered marked={sorted(answer['marked'])}, where "
                      f"its withdrawal takes {sorted(needed)}", "withdrawn-b")
         def judgeable(h):
-            judged = self.judged_open(h, before)
-            return (judged is not None and not judged[1].conflict
-                    and h not in self.rewritten and not self.lacks(repo, h))
+            return self.judgeable(repo, h, before)
 
         for other in answer["failed"]:
             if other == head or not judgeable(other):
@@ -1484,6 +1499,43 @@ class World:
             if not self.missing_at(repo, other, self.judged_open(other, before), prior | needed):
                 self.red(f"withdraw {head[:10]} left {other[:10]} out of kept, which keeps "
                          "its cover here without what the withdrawal takes", "withdrawn-b")
+
+    def judgeable(self, repo, head, before):
+        """Whether `withdraw` can judge an open head (`judged_open` from `before`): one base
+        to judge it at, no conflict there, and nothing this clone lacks."""
+        judged = self.judged_open(head, before)
+        return (judged is not None and not judged[1].conflict
+                and head not in self.rewritten and not self.lacks(repo, head))
+
+    def landed_before(self, before, landed):
+        """The statuses `withdraw` judges an open head from: as they stood before the call,
+        with each `success` another poster put there after the call's `failure` (`landed`)
+        the newest, as one that landed just before the call (section 1, Withdrawn (a))."""
+        judged = {commit: list(statuses) for commit, statuses in before.items()}
+        for commit, posts in landed.items():
+            for event in posts:
+                judged.setdefault(commit, []).insert(0, event.status)
+        return judged
+
+    def read_back(self, repo, head, events, actor, landed, gone, before):
+        """Section 1, Withdrawn (a): on an open head the call failed, another poster's
+        `success` that landed after its `failure` is judged first, as Afterwards judges an
+        open head (`before` holds it as the newest): the call posts again only where the
+        head rests there on what is withdrawn (covered with those reviews, not without
+        them); elsewhere that `success` is another verdict and stays."""
+        for other, posts in landed.items():
+            if not self.judgeable(repo, other, before):
+                continue
+            judged = self.judged_open(other, before)
+            if (not self.missing_at(repo, other, judged, set())
+                    and self.missing_at(repo, other, judged, gone)):
+                continue
+            first = next(i for i, e in enumerate(events) if e is posts[0])
+            if any(e.action == "post" and e.actor == actor and e.commit == other
+                   and e.state == "failure" for e in events[first:]):
+                self.red(f"withdraw {head[:10]} posted failure again on {other[:10]} over "
+                         f"another poster's success, where at {judged[0][:10]} it rests on "
+                         "nothing withdrawn", "withdrawn-a")
 
     def kept(self, repo, heads, before):
         """Section 4, `kept`: green heads still covered, by this place's reviews that are

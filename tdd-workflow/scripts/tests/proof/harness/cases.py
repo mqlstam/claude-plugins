@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import random
 import shutil
 from pathlib import Path
 
@@ -497,16 +498,35 @@ def dependants(w):
     return a
 
 
-def contest(w, target):
-    """Another poster's success lands once on the first failure posted on the target."""
+# `contest` draws what the success it lands names, unless told.
+DRAW = "draw"
+
+
+def contest(w, target, names=DRAW):
+    """Another poster's success lands once on the first failure posted on the target. Its
+    URL names no base (None), the target's merge base with the default branch now ("now")
+    or the world's starting base ("start"): drawn by the world's name apart from its
+    history's draws, unless `names` says which (the read of bfca75d, R1)."""
+    if names == DRAW:
+        names = random.Random(f"contest/{w.label}").choice([None, "now", "start"])
+    base = w.base
+    if names == "now":
+        bases = git(w.remote, "merge-base", "--all", w.server.tip, target).split()
+        base = bases[0] if len(bases) == 1 else None
+    url = (f"https://github.com/{w.server.name}/compare/{base}...{target}"
+           if names and base else None)
+
     def intervene(commit_id, state):
         if commit_id != target or state != "failure":
             w.server.after_post = intervene
             return
         with w.server.as_actor("colleague"):
-            w.server.put(target, "success", "published concurrently")
-        w.events.append(f"colleague superseded failure on {target[:10]}")
+            w.server.put(target, "success", "published concurrently", url)
+        w.events.append(f"colleague superseded failure on {target[:10]}"
+                        + (f" naming {base[:10]} ({names})" if url else ""))
         w.mark("contest-during-withdrawal")
+        if url:
+            w.mark("contest-names-" + names)
 
     w.server.after_post = intervene
 
@@ -1381,7 +1401,8 @@ EIGHTH_PASS = {
 }
 
 
-def moved_withdraw(w, published, second, hotfix=False, *, nourl=False, cut=False):
+def moved_withdraw(w, published, second, hotfix=False, *, nourl=False, cut=False,
+                   names=DRAW):
     """Section 1, Withdrawn (b), at every base a success is judged at (the read of 6292351,
     F1): A on L, H on A, a full review r of H at L, H on R. With `published`, H's success
     names L; with `second`, H2, H's tree committed again on L, is published on r and names
@@ -1393,7 +1414,9 @@ def moved_withdraw(w, published, second, hotfix=False, *, nourl=False, cut=False
     Without H's success nothing is taken at L, and H2 and G keep r. With `nourl` (the read
     of 2ad6d9e, F6), another poster's success without a URL is G's newest: passed over, G
     is judged at L still. With `cut` (F5), that success lands once over the first failure
-    the withdrawal posts on G, and the withdrawal is cut off and run again."""
+    the withdrawal posts on G, and the withdrawal is cut off and run again; its URL names
+    what `names` says (`contest`; the read of bfca75d, R1): A, G's merge base now, where r
+    counts for nothing, so the readback leaves it standing, or L, where it posts again."""
     a = w.change(w.base, "A", {"hotfix": "moved-hotfix"})
     h = w.change(a, "H", {"work": "moved-work"})
     w.review(h)
@@ -1418,7 +1441,7 @@ def moved_withdraw(w, published, second, hotfix=False, *, nourl=False, cut=False
     w.advance(w.clean(w.track(), a, "J"), "merge-on-main")
     w.mark("moved-withdraw" + ("" if published else "-unpublished"))
     if cut:
-        contest(w, g)
+        contest(w, g, names)
         w.attempt("withdraw", lambda: w.withdraw(h))
     else:
         w.withdraw(h)
@@ -1653,7 +1676,7 @@ NINTH_PASS = {
     "older-success": lambda w: older_success(w, False),
     "older-success-off-history": lambda w: older_success(w, True),
     "open-head-moved-no-url": lambda w: moved_withdraw(w, True, False, True, nourl=True),
-    "cut-moved-contest": lambda w: moved_withdraw(w, True, False, True, cut=True),
+    "cut-moved-contest": lambda w: moved_withdraw(w, True, False, True, cut=True, names=None),
 }
 # The read of 2ad6d9e: fixed cases that pin a judgment the range need not draw.
 FIX2_PASS = {
@@ -1664,6 +1687,10 @@ FIX2_PASS = {
 # The read of bfca75d: where a course can start, a course taken whole, and an open head
 # with two successes that name two bases (drawn too).
 FIX3_PASS = {
+    "rd3-contest-names-A": lambda w: moved_withdraw(w, True, False, True, cut=True,
+                                                    names="now"),
+    "rd3-contest-names-L": lambda w: moved_withdraw(w, True, False, True, cut=True,
+                                                    names="start"),
     "rd3-stray-delta": lambda w: stray_delta(w, False),
     "rd3-stray-delta-first": lambda w: stray_delta(w, True),
     "rd3-delta-across-merge": delta_across_merge,

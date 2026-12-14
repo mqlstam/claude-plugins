@@ -323,6 +323,21 @@ def published_where(events, actor):
     return found
 
 
+def landed_after_failure(events, actor, head):
+    """Section 1, Withdrawn (a): on each open head other than the named commit, the
+    `success`es another poster put there after a `failure` the call posted on it, oldest
+    first. The readback judges such a `success` as one that landed just before the call."""
+    failed, landed = set(), {}
+    for event in events:
+        if event.action != "post" or event.commit == head:
+            continue
+        if event.actor == actor and event.state == "failure":
+            failed.add(event.commit)
+        elif event.actor != actor and event.state == "success" and event.commit in failed:
+            landed.setdefault(event.commit, []).append(event)
+    return landed
+
+
 def contested(events, actor, head):
     """Section 1(a). Each failure must have its own reply on the same commit."""
     failures = 0

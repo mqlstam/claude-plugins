@@ -131,15 +131,10 @@ FIRST_READ = """    newest = _newest_verdict_status(statuses)
             )
 """ + FIRST_READ_RESTORE
 
-JUDGED_BY_COVERAGE = """                    cov_unmarked = _evaluate_covers(sandbox, receipts_unmarked, head_oid, base)
-                    cov_current = _evaluate_covers(sandbox, receipts_current, head_oid, base)
-                    if cov_unmarked.covered and not cov_current.covered:
-                        to_fail.append(head_oid)
-                    elif cov_current.covered:
-                        kept.append(head_oid)
-                    else:
-                        not_judged.append(head_oid)
-"""
+# The open-heads step judges each green open head by coverage (`_OpenHeadJudge.at`, since
+# 99b3f0c also the readback's judgement): the earlier forms below judge it otherwise in
+# that step alone, the readback keeping the rule's.
+JUDGED_BY_COVERAGE = "                    judged = judge.at(head_oid, base)\n"
 
 NEEDS_FIX_LINK = ('        return nxt.kind == "delta" and nxt.predecessor == prev.id '
                   'and nxt.base == prev.tree\n')
@@ -234,12 +229,7 @@ MUTATIONS = {
     "withdraw-by-ancestry": [
         (JUDGED_BY_COVERAGE,
          "                    ok_anc, contains = sandbox.is_ancestor(commit, head_oid)\n"
-         "                    if not ok_anc:\n"
-         "                        not_judged.append(head_oid)\n"
-         "                    elif contains:\n"
-         "                        to_fail.append(head_oid)\n"
-         "                    else:\n"
-         "                        kept.append(head_oid)\n"),
+         "                    judged = \"not_judged\" if not ok_anc else \"fail\" if contains else \"keep\"\n"),
     ],
     "withdraw-by-description": [
         (JUDGED_BY_COVERAGE,
@@ -257,10 +247,8 @@ MUTATIONS = {
          '                                msg=f"statuses({head_oid[:12]}) failed: {exc}",\n'
          "                            )\n"
          "                        raise\n"
-         '                    if any(rid in (named.get("description") or "") for rid in marked_written):\n'
-         "                        to_fail.append(head_oid)\n"
-         "                    else:\n"
-         "                        kept.append(head_oid)\n"),
+         '                    judged = "fail" if any(rid in (named.get("description") or "")\n'
+         "                                           for rid in marked_written) else \"keep\"\n"),
     ],
     "chain-by-pointer": [
         (NEEDS_FIX_LINK,
@@ -599,17 +587,10 @@ _JUDGED_AT_NAMED = "    for status, named, why in _successes_naming(sandbox, sta
 # when that names none, the newest success on the head that names one (its statuses read
 # when the list gave no URL).
 _OPEN_HEAD_NAMED = "                    base, _why = _named_base(sandbox, url, repo, head_oid)\n"
-_OPEN_HEAD_SCAN = ("                        base = next(\n"
-                   "                            (named for _s, named, _w in _successes_naming("
-                   "sandbox, read, repo, head_oid) if named),\n"
-                   "                            None,\n"
-                   "                        )\n")
+_OPEN_HEAD_SCAN = "                        base = judge.named_base(head_oid, read)\n"
 # A step that judges an open head by its newest success alone.
-_OPEN_HEAD_NEWEST = ("                        base = next(\n"
-                     "                            (named for _s, named, _w in _successes_naming("
-                     "sandbox, read, repo, head_oid)),\n"
-                     "                            None,\n"
-                     "                        )\n")
+_OPEN_HEAD_NEWEST = ("                        base = next((named for _s, named, _w in _successes_naming("
+                     "sandbox, read, repo, head_oid)), None)\n")
 # A base the newest success names that is not under the head leaves the head not judged.
 _FOREIGN_UNJUDGED = ("                    if base is not None and (not sandbox.is_commit(base) or "
                      "sandbox.is_ancestor(base, head_oid) != (True, True)):\n"
@@ -687,8 +668,8 @@ MUTATIONS.update({
          "                   and not receipts[rid].withdrawn]\n"),
     ],
     "withdraw-overfails": [
-        ("                    if cov_unmarked.covered and not cov_current.covered:\n",
-         "                    if cov_unmarked.covered:\n"),
+        ("        if cov_unmarked.covered and not cov_current.covered:\n",
+         "        if cov_unmarked.covered:\n"),
     ],
     # The read of 6292351, F5: the already-published answer comes before the rules decide.
     # The rules are still read (the answer says whether the bypass list was), but a head
@@ -747,12 +728,16 @@ MUTATIONS.update({
     # base, where the newest the gate takes rests on what the withdrawal took.
     "open-head-oldest-named-base": [
         (_OPEN_HEAD_NAMED, "                    base, _why = None, None\n"),
-        (_OPEN_HEAD_SCAN,
-         "                        base = next(\n"
-         "                            (named for _s, named, _w in _successes_naming("
-         "sandbox, list(reversed(read)), repo, head_oid) if named),\n"
-         "                            None,\n"
-         "                        )\n"),
+        (_OPEN_HEAD_SCAN, "                        base = judge.named_base(head_oid, list(reversed(read)))\n"),
+    ],
+    # The read of bfca75d, R1: `withdraw`'s readback as at bfca75d, posting `failure` again
+    # over any `success` it finds on an open head it failed, never judging it: a success
+    # naming the head's merge base now, where nothing withdrawn counts, is fought by the
+    # uncut call and kept by a run after a cut.
+    "readback-fights-every-success": [
+        ("            if judge is not None and head_oid != named_commit and newest is not None \\\n"
+         "                    and newest.get(\"state\") == \"success\":\n",
+         "            if False:\n"),
     ],
     # Section 5, S2: the count and the list from git's date-limited walk `B..H`. Where a
     # commit is dated after its descendants it takes ancestors of B for the head's own.
@@ -833,6 +818,7 @@ WITNESSES = {
     "open-head-newest-success-only": (("open-head-moved-no-url", "withdrawn-b"),
                                       ("cut-moved-contest", "withdrawn-b")),
     "open-head-oldest-named-base": (("rd3-two-named-bases", "withdrawn-b"),),
+    "readback-fights-every-success": (("rd3-contest-names-A", "cut-off"),),
     "withdraw-at-named-bases-only": (("delta-moved", "withdrawn-b"),
                                      ("delta-moved-then-g", "withdrawn-b")),
     "withdraw-newest-success-only": (("older-success", "withdrawn-b"),
