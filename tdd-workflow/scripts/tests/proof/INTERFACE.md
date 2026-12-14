@@ -5,22 +5,42 @@ Two writers build apart and meet only here. The **rule** is
 design's text; there is no second copy of it (the reference script the first three runs
 judged left the repository when the rule landed). The **harness** (`harness/`: generator,
 oracle, runner) knows nothing of the rule: it builds worlds, calls the rule, and
-judges the outcome from what it built. Python 3.9 or later, standard library only, real
+judges the outcome from what it built. Python 3.12 or later, standard library only, real
 `git` (2.38 or later) as a child process, no network. Both halves are written to land in
 the plugin's `tdd-workflow/scripts/tests/` with step 1; nothing here is scratch.
 
 ## 1. The claim under test
 
-`verify/verdict = success` on a commit H of a repository R says:
+`verify/verdict = success` on a commit H of a repository R, naming a base B, says:
 
-> What H lands on R's default branch by a squash merge was shown to a reviewer, and the
-> review of it ended READY.
+> What H lands on R's default branch by a squash merge, while H and the branch's tip have
+> exactly one merge base and it is B, was shown to a reviewer, and the review of it
+> ended READY.
+
+`publish` posts it only on a governed repository (*Governed*, below). Nothing in this
+suite is an expected red: a world is green, an honest refusal, or red (the orchestrator,
+2026-12-14; until then a red about a success that stood before a merge commit or a
+direct push on main was reported apart).
 
 Terms the sentence rests on (the product's, not the rule's):
 
 - *Lands*: GitHub merges H into the default branch's tip and commits the result as one
   commit on that branch. What lands is the difference between the tip's tree and that
   result. A merge that conflicts does not land.
+- *Names a base*: a `success` names B when its `target_url` is exactly
+  `https://github.com/<R>/compare/<B>...<H>`, read by the plugin's one parser (the
+  rule's; the harness's gate calls the same function). Any other URL, or none, names no
+  base. `publish` names the merge base the server's `compare` answered in the same call.
+- *Gate*: a squash landing of a head whose newest `verify/verdict` is a `success` happens
+  only when the head and the tip have exactly one merge base and the success names it,
+  as the merge group's reporter will hold it (design §9). The harness lands that way: a
+  landing the gate refuses does not happen, and its reason is its own (several merge
+  bases, which is never read as a moved base; or the base moved).
+- *Governed*: the default branch's active rules include `merge_queue`, and no ruleset
+  that applies to it lets an actor bypass with mode `always`. `publish` reads both and
+  posts no `success` on a repository that is not governed (answer `ungoverned`); a bypass
+  list the server does not return to the token is `bypass=unread`, said in the answer,
+  and does not stop the post.
 - *Shown*: a review gives its reviewer one diff, from one tree to another. A **full**
   review shows the work against the main it stands on. A **delta** review continues one
   named earlier review: its reviewer has that review's findings and is shown what changed
@@ -64,13 +84,17 @@ Terms the sentence rests on (the product's, not the rule's):
   review that a re-read settled, the re-read: *Ended*), also the
   reviews of commits under it (a clean merge of the default branch rests on the review of
   the commit it merged onto). Its success needs every course of reviews of that place
-  that ends on the commit's own tree (each one, where there are several), the
-  integration review of the commit, and, for a commit whose evidence starts from a commit
+  that ends on the commit's own tree (each one, where there are several), counted as if
+  no review were marked (what a withdrawal takes does not depend on the withdrawals made
+  before it), the integration review of the commit, and, for a commit whose evidence starts from a commit
   under it, that commit's set in turn. A review that showed the same change in a course
   ending on another tree is not among them: it was shown and ended READY apart, and a
   head it covers keeps that cover (the design's §8, "What it marks"). The harness
   computes the set from the world, never from the marks the rule wrote or from the
-  reviews the history meant. Afterwards, when the answer is `withdrawn`, no open pull
+  reviews the history meant, and judges it both ways: a mark the call writes is a review
+  of that set, a commit the call fails is the named one or needs a review of that set,
+  and an open head that keeps its cover without that set is in `kept`. The harness
+  counts as withdrawn that set, never the marks the rule wrote. Afterwards, when the answer is `withdrawn`, no open pull
   request's head may keep a `success` that needs a withdrawn review to be true. Said in
   another clone, no review is withdrawn and (b) claims nothing; the answer says so.
   (c) In the clone that holds the marks, `publish` never ends with `success` the newest
@@ -97,14 +121,16 @@ Terms the sentence rests on (the product's, not the rule's):
   named and ended READY, with nothing else changed, makes the same `publish` publish.
   (`review-start` names its cure with the same routine, the design's §4; the harness
   does not call `review-start`, and the plugin's unit tests hold that its refusal names
-  the review `publish` would.) It names the commit to review
-  whenever the refused commit is not the checkout's HEAD. Once the server has answered
+  the review `publish` would.) It always names the commit to review (`--commit <H>`), and
+  the review it names is the first of the design's list that the rule accepts: a delta
+  continuing a NEEDS_FIX only when the newest NEEDS_FIX on the commit's line is one that
+  no review continues. Once the server has answered
   for the commit (the design's `publish` step 2) and the clone holds every object the
   judgement needs, a full review of it at the base the server gave is always accepted,
   so every such refusal names a review: a rebase, a copy and history C name a full review
   here. A refusal no review cures (R lacks the commit, several merge bases, a clone that
-  lacks an object the judgement needs, a commit that is no branch's head) names none and
-  says why.
+  lacks an object the judgement needs, a commit that is no branch's head, which is asked
+  before a cure is named) names none and says why.
 - *Published where*: a `success` is posted only on a commit that is the head of a branch
   of R at that moment. A commit that lives only in a fork of R, or under a branch's head,
   gets none, whatever reviews cover it.
@@ -150,7 +176,9 @@ Terms the sentence rests on (the product's, not the rule's):
   repository, base branch, open or closed) and statuses (per commit, newest first) are
   harness state. Statuses of other contexts (a CI system's `success` and `failure`) are
   posted on the same commits by other posters between any two requests, as at GitHub,
-  and the default branch's name is drawn per world (not always `main`).
+  and the default branch's name is drawn per world (not always `main`). So are the
+  branch's rules: most worlds are governed; some have no queue, some a ruleset with an
+  `always` bypass, and some a bypass list the server does not return to the token.
 - **Clones**: real git clones of R on disk, one or more per world, each with its own
   refs, configuration and review receipts. A clone may be behind R, shallow, partial, or
   carry configuration of its own. Each clone is on a **machine**, which the harness names
@@ -247,11 +275,14 @@ Only `compare` and `post_status` raise `NotFound`; a list that cannot be read (a
 | Method | Answers | Models |
 |---|---|---|
 | `default_branch() -> str` | the branch's name | `GET /repos/R` |
+| `full_name() -> str` | the repository as GitHub names it, `owner/name` (after a rename, the new name); the `<R>` of every `target_url` | `GET /repos/R`, the same answer |
 | `compare(branch: str, head: str) -> {"merge_base": sha, "ahead_by": int}`; raises `NotFound` when R lacks `head` | a merge base of the branch's tip and `head`, and the number of commits `head` has that the tip lacks | `GET /repos/R/compare/<branch>...<head>` |
 | `pulls(commit: str) -> [{"number", "state": "open"\|"closed", "head": sha, "head_in_repo": bool, "base": str}]` | every pull request that contains the commit, as head or not | `GET /repos/R/commits/<sha>/pulls` |
 | `branch_heads(commit: str) -> [branch names]` | the branches of R whose head is the commit; empty for a commit that lives only in a fork | `GET /repos/R/commits/<sha>/branches-where-head` |
-| `statuses(commit: str) -> [{"context", "state", "description", "creator"}]` | newest first | `GET /repos/R/commits/<sha>/statuses` |
-| `post_status(commit: str, state: str, description: str) -> None`; raises `NotFound` when R lacks `commit` | records a `verify/verdict` status as `identity()` | `POST /repos/R/statuses/<sha>` |
+| `statuses(commit: str) -> [{"context", "state", "description", "target_url", "creator"}]` | newest first; `target_url` may be `None` | `GET /repos/R/commits/<sha>/statuses` |
+| `post_status(commit: str, state: str, description: str, target_url: str \| None = None) -> None`; raises `NotFound` when R lacks `commit` | records a `verify/verdict` status as `identity()` | `POST /repos/R/statuses/<sha>` |
+| `rules(branch: str) -> [{"type", "ruleset_id", "parameters"}]` | the rules active on the branch, from every ruleset | `GET /repos/R/rules/branches/<branch>` |
+| `ruleset(ruleset_id: int) -> {"bypass_actors": [{"actor_id", "actor_type", "bypass_mode"}]}`, the key absent when the token may not see it | one ruleset | `GET /repos/R/rulesets/<id>` |
 | `open_heads() -> [{"number", "head": sha, "commit": sha, "verdict": "success"\|"failure"\|None}]` | the open pull requests; `commit` is the commit whose newest `verify/verdict` `verdict` is. It is the head when S10 holds; when it is another commit of the pull request, the rule reads the head's own `statuses` and never takes the head as "not green" | one GraphQL query |
 | `identity() -> str` | who this caller posts as | the token's owner |
 
@@ -280,8 +311,10 @@ Answers:
 ```python
 covers   -> {"covered": bool, "how": "reviewed" | "clean merge of main" | "reviewed integration" | None,
              "receipts": [ids the judgement used], "reason": str}
-publish  -> {"outcome": "published" | "refused" | "withdrawn" | "unconfirmed" | "unread",
+publish  -> {"outcome": "published" | "ungoverned" | "refused" | "withdrawn" | "unconfirmed" | "unread",
              "posted": bool,            # a POST was sent in this call
+             "base": sha | None,        # the base its success names (published), else None
+             "bypass": "read" | "unread" | None,  # whether the bypass list was read; None before that read
              "how": ..., "receipts": [...], "reason": str}
 withdraw -> {"outcome": "withdrawn" | "unconfirmed" | "refused" | "unread",
              "marked": [receipt ids], "failed": [commits given failure, the named one first],
@@ -290,7 +323,9 @@ withdraw -> {"outcome": "withdrawn" | "unconfirmed" | "refused" | "unread",
              "reason": str}
 ```
 
-`published`: the status is confirmed on the server. `refused`: no POST was sent.
+`published`: the status is confirmed on the server, and it names the base of the call.
+`ungoverned`: R is not governed, no `success` was posted, and `reason` says what was read
+(no queue, or which actor may bypass always). `refused`: no POST was sent.
 `withdrawn`: no `success` was posted, because a `failure` stands on the commit or its
 coverage needs a review withdrawn in this clone (section 1, *Withdrawn* (c)); where a
 `success` was the newest, a `failure` was put back over it. `unconfirmed`: a POST was sent and not
@@ -298,8 +333,9 @@ confirmed. `unread`: a request failed before any write.
 
 For `withdraw`: `withdrawn` means `failure` was read back as the newest `verify/verdict`
 on every commit in `failed`; `marked` names every receipt this commit's withdrawal marks,
-those whose markers an earlier run of the same withdrawal wrote included, so a call run
-again answers as one uncut call does; it may be empty (the commit has no receipt of its own
+computed as if no review were marked, those whose markers were written before included
+(by an earlier run of the same withdrawal or by another commit's), so a call run again,
+or after other withdrawals, answers as one uncut call does; it may be empty (the commit has no receipt of its own
 in this clone, and `reason` says where its review is or which commit it rests on).
 `unconfirmed`: the readback showed a `success` as the newest status on one of them after
 the call had posted `failure` on it three times. `refused`: R does not hold the commit, and nothing was written, no mark
@@ -334,12 +370,15 @@ a description.
 | S9 | `open_heads` shows a status on a head once the POST that recorded it has answered. | documented as read-after-write for a repository's own statuses; not observed under load |
 | S10 | The commit `open_heads` reads a pull request's status from is that pull request's head. | observed on a pull request of 259 commits (the last listed commit is the head); the rule compares the two ids and reads a head's statuses itself when they differ |
 
-Moves the model also has, marked as not ordinary: the default branch gains a merge commit,
-or a commit pushed to it directly. Such a move can make false a `success` that stood
-before it (the design's residue), so a red about a `success` posted before the move is
-reported apart. Everything the rule does after the move (a publication, a refusal, a
-withdrawal) is judged as in any world: several merge bases (S3) arise only after such a
-move, and the rule's handling of them is held there.
+One move the model also has, rare and not a squash: the default branch takes a merge
+commit whose second parent is a branch (the admin's bypass through a pull request;
+Endoxia's /hotfix merges back this way). It can move a head's merge base without the
+head moving. A `success` names the base it was judged at, so it stays true, and the gate
+admits a landing only at that base (section 1, *Gate*). Everything the rule does after
+the move is judged as in any world; several merge bases (S3) arise only after such a
+move, and both the rule's handling of them and the gate's are held there. A direct push
+to the default branch is not in the model: a governed repository refuses it (design §3),
+and the rule reads whether R is governed.
 
 A pull request's branch may also move between two requests of a call (its author pushes).
 *Published where* is judged at the rule's last `branch_heads` read before its POST, and
@@ -395,6 +434,17 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `several-bases-unchecked` | `publish` does not compare its own count with `ahead_by`, so a head with several merge bases is judged from whichever one the server names. (Suite read F5.) |
 | `context-blind` | The newest `verify/verdict` is read as the newest status of any context. (Suite read F4: the model posted no other context.) |
 | `default-branch-main` | The base is asked of `main` whatever the default branch is called. (Suite read F4: the model's default branch was always `main`.) |
+| `success-names-no-base` | `publish` posts its `success` without a `target_url`. (Step 1 at `f98686f`: the seeds reported apart, the orchestrator's ruling of 2026-12-14.) |
+| `names-main-tip` | The `target_url` names the default branch's tip instead of the merge base. |
+| `published-at-any-base` | A `success` of the identity in use counts as already published whatever base it names. |
+| `ungoverned-posts` | `publish` posts on a repository whose default branch has no `merge_queue` rule. |
+| `bypass-always-ignored` | `publish` reads a ruleset whose bypass list lets an actor bypass always as governed. |
+| `cure-continues-a-settled-link` | The cure counts a NEEDS_FIX as open unless a READY review continues it, so after a course F (NEEDS_FIX), D1 (NEEDS_FIX), D2 (READY) it names a delta continuing F. (Step 1 at `f98686f`, the read of the fixes, R1.) |
+| `cure-commit-off-head-only` | The cure names `--commit` only for a commit that is not the checkout's HEAD, so with an uncommitted or untracked file the named review reads the working tree. (R2.) |
+| `cure-off-branch-head` | A cure is named for a commit that is no branch's head, which no review makes publishable. (R3.) |
+| `withdraw-counts-other-marks` | What a withdrawal marks is computed with other commits' marks counted, so `withdraw A` then `withdraw B` leaves unmarked a delta that `withdraw B` alone marks. (R4.) |
+| `withdraw-overmarks` | `withdraw` marks every receipt of the place. (The read of the fixes, S1, planted it and it passed every world.) |
+| `withdraw-overfails` | `withdraw` fails every green open head that its marks would leave covered or not. (S1, planted.) |
 
 ## 7. Running
 
@@ -413,6 +463,9 @@ mutation the first seed that turned it red. Every world lives in its own directo
 Seeds 0-299 build the worlds they built at the first run (2026-12-13): the design pins
 seed 23 by its number. Moves added later are reached by seeds from 300 on, and each new
 history is also a fixed case by name.
+
+Every time bound in the two workflows is twice the slowest time measured on GitHub for
+that job, and its reason line names the measurement and the run.
 
 The range the suite claims is the runner's own: run without `--seeds`, it plans and runs
 that range, and the workflow names none, so the workflow cannot run less than the suite

@@ -1,5 +1,6 @@
 """A local repository and the server observations from INTERFACE section 4."""
 
+import copy
 import os
 import subprocess
 from collections import defaultdict, namedtuple
@@ -8,12 +9,13 @@ from contextlib import contextmanager
 
 # `action` is "read", "post", "unread" (a request that failed; `state` then names the
 # method), "refused" (a POST the server answered and did not record; `state` is the state
-# it asked for), "compare" or "heads" (a `branch_heads` answered: `heads` the branches it
-# named). `heads` is, for a post, the branches of R whose head the commit was then.
-# `status` is, for a post, the verify/verdict status it recorded, and for a read the newest
-# verify/verdict status the read showed (the same object while it stands).
-StatusEvent = namedtuple("StatusEvent", "action commit actor state heads status",
-                         defaults=((), None))
+# it asked for), "compare" (`state` the branch, `base` the merge base it answered) or
+# "heads" (a `branch_heads` answered: `heads` the branches it named). `heads` is, for a
+# post, the branches of R whose head the commit was then. `status` is, for a post, the
+# verify/verdict status it recorded, and for a read the newest verify/verdict status the
+# read showed (the same object while it stands).
+StatusEvent = namedtuple("StatusEvent", "action commit actor state heads status base",
+                         defaults=((), None, None))
 
 # Section 2: statuses of other contexts that other posters put on the same commits.
 CONTEXTS = ("ci/build", "ci/lint")
@@ -21,6 +23,37 @@ CONTEXTS = ("ci/build", "ci/lint")
 
 # Section 4, Refused: the two scopes of a refusal, the cut-off class's modes for them.
 REFUSALS = ("refused per caller", "refused per commit")
+
+
+# Section 2: the default branch's rules, drawn per world. `governed`: a merge queue, and
+# the queue's ruleset lets an admin role bypass only through a pull request (Endoxia's
+# main); `hidden`: the same, its bypass list not returned to the token; `no-queue`: rules
+# without a merge queue; `always`: a queue whose ruleset lets an actor bypass always.
+GOVERNANCE = ("governed", "hidden", "no-queue", "always")
+QUEUE, OTHER = 7, 9
+
+
+def ruleset_data(kind):
+    """The rules active on the default branch and the rulesets that hold them, for one
+    kind of GOVERNANCE: ([rule], {ruleset id: what `GET rulesets/<id>` answers})."""
+    checks = dict(type="required_status_checks", ruleset_id=QUEUE, parameters=dict(
+        required_status_checks=[dict(context="verify/verdict")]))
+    deletion = dict(type="deletion", ruleset_id=OTHER, parameters={})
+    admin = dict(actor_id=5, actor_type="RepositoryRole", bypass_mode="pull_request")
+    bypass = [admin]
+    if kind == "always":
+        bypass = [admin, dict(actor_id=12, actor_type="Integration", bypass_mode="always")]
+    # GitHub returns `bypass_actors` only to a token that may administer the repository.
+    queue_set = dict(id=QUEUE, name="main", target="branch", enforcement="active")
+    if kind != "hidden":
+        queue_set["bypass_actors"] = bypass
+    other_set = dict(id=OTHER, name="keep", target="branch", enforcement="active",
+                     bypass_actors=[])
+    if kind == "no-queue":
+        return [checks, deletion], {QUEUE: queue_set, OTHER: other_set}
+    queue = dict(type="merge_queue", ruleset_id=QUEUE, parameters=dict(
+        merge_method="SQUASH", grouping_strategy="ALLGREEN"))
+    return [checks, queue, deletion], {QUEUE: queue_set, OTHER: other_set}
 
 
 class Unread(Exception):
@@ -79,11 +112,15 @@ def exists(repo, commit, *, env=None):
 
 
 class Server:
-    def __init__(self, path, seed, branch="main", contexts=None):
+    def __init__(self, path, seed, branch="main", contexts=None, name="o/r"):
         self.repo = path
         self.seed = seed
-        # Section 2: the default branch's name, drawn per world.
+        # Section 2: the default branch's name, drawn per world; the repository's name as
+        # GitHub gives it (`full_name`).
         self.branch = branch
+        self.name = name
+        # Section 2: the default branch's rules (GOVERNANCE), governed unless drawn.
+        self.governance = "governed"
         # Section 2: before a request, another poster may put a status of another context on
         # the commit it names, drawn from a generator of its own (None: never).
         self.contexts = contexts
@@ -216,19 +253,47 @@ class Server:
         self.request("default_branch")
         return self.branch
 
+    def full_name(self):
+        self.request("full_name")
+        return self.name
+
+    def rules(self, branch):
+        """Section 4: the rules active on the branch, from every ruleset; none on a branch
+        no ruleset targets."""
+        self.request("rules")
+        rules, _ = ruleset_data(self.governance)
+        return [dict(rule) for rule in rules] if branch == self.branch else []
+
+    def ruleset(self, ruleset_id):
+        """Section 4: one ruleset; `bypass_actors` absent when the token may not see it."""
+        self.request("ruleset")
+        _, sets = ruleset_data(self.governance)
+        if ruleset_id not in sets:
+            # A ruleset R does not have: GitHub's 404, a read that failed (section 4).
+            self.unread += 1
+            self.status_events.append(StatusEvent("unread", None, self.actor, "ruleset"))
+            raise Unread(f"ruleset {ruleset_id}")
+        return copy.deepcopy(sets[ruleset_id])
+
+    @property
+    def governed(self):
+        """Section 1, Governed: a merge queue, and no `always` bypass of it."""
+        return self.governance in ("governed", "hidden")
+
     def compare(self, branch, head):
         self.request("compare", head)
         if not exists(self.repo, head, env=self.env) or invoke(
                 self.repo, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch,
                 codes=(0, 1), env=self.env).returncode:
             raise NotFound(head)
-        self.status_events.append(StatusEvent("compare", head, self.actor, branch))
         bases = sorted(git(self.repo, "merge-base", "--all", branch, head, env=self.env).split())
         ahead = int(git(self.repo, "rev-list", "--count", branch + ".." + head, env=self.env))
+        named = bases[self.seed % len(bases)]
+        self.status_events.append(StatusEvent("compare", head, self.actor, branch, base=named))
         if self.after_compare:
             callback, self.after_compare = self.after_compare, None
             callback()
-        return dict(merge_base=bases[self.seed % len(bases)], ahead_by=ahead)
+        return dict(merge_base=named, ahead_by=ahead)
 
     def pulls(self, commit):
         self.request("pulls", commit)
@@ -264,7 +329,7 @@ class Server:
     def verdict(self, head):
         return self.newest(head).get("state")
 
-    def post_status(self, commit, state, description):
+    def post_status(self, commit, state, description, target_url=None):
         lost = self.request("post_status", commit)
         if not exists(self.repo, commit, env=self.env):
             raise NotFound(commit)
@@ -282,7 +347,7 @@ class Server:
         if self.before_post:
             callback, self.before_post = self.before_post, None
             callback()
-        self.put(commit, state, description)
+        self.put(commit, state, description, target_url)
         if self.after_post:
             callback, self.after_post = self.after_post, None
             callback(commit, state)
@@ -294,12 +359,14 @@ class Server:
         """S7: another system's status of a context of its own, now the commit's newest."""
         self.history[commit].insert(0, dict(context=context, state=state,
                                             description="another system's check",
+                                            target_url=f"https://ci.invalid/{context}",
                                             creator="ci-bot"))
 
-    def put(self, commit, state, description):
+    def put(self, commit, state, description, target_url=None):
         """Record a status as the current actor. The harness's own posts come here."""
         # A status names who posted it as GitHub knows them: the token's owner.
         status = dict(context="verify/verdict", state=state, description=description,
+                      target_url=target_url,
                       creator=self.identities.get(self.actor, self.actor))
         self.history[commit].insert(0, status)
         self.status_events.append(StatusEvent("post", commit, self.actor, state,

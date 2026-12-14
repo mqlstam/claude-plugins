@@ -124,7 +124,7 @@ class RereadTest(unittest.TestCase):
         ):
             with self.subTest(flow=flow.__name__):
                 w = _run_world(flow, rule=vs)
-                self.assertEqual([why for exc, why in w.problems if not exc], [])
+                self.assertEqual([str(red) for red in w.problems], [])
 
     def test_a_reread_has_no_place_without_its_link(self):
         """D1 of the delta read: A rests on a full NEEDS_FIX and its re-read; a fix B rests on
@@ -190,7 +190,7 @@ class RereadTest(unittest.TestCase):
         ):
             with self.subTest(flow=flow.__name__):
                 w = _run_world(flow, rule=vs)
-                self.assertEqual([why for exc, why in w.problems if not exc], [])
+                self.assertEqual([str(red) for red in w.problems], [])
 
 
 def _markers(w: World) -> dict[str, dict]:
@@ -285,7 +285,7 @@ class RunAgainTest(unittest.TestCase):
         for flow in (one_full_review, two_full_reviews, run_twice, another_commits_mark):
             with self.subTest(flow=flow.__name__):
                 w = _run_world(flow, rule=vs)
-                self.assertEqual([why for exc, why in w.problems if not exc], [])
+                self.assertEqual([str(red) for red in w.problems], [])
 
 
 # The requests of the server port (INTERFACE.md section 4), each one a point between which
@@ -394,7 +394,7 @@ class PublishSeesWithdrawalTest(unittest.TestCase):
             self.assertEqual(len(w.server.history[h2]), posted)
 
         w = _run_world(marked_after_it_went_green)
-        self.assertEqual([why for exc, why in w.problems if not exc], [])
+        self.assertEqual([str(red) for red in w.problems], [])
 
 
 class _ForgeOverHttp:

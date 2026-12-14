@@ -2,11 +2,11 @@
 
 import random
 
-from cases import (ADDITIONS, FIFTH_PASS, FOURTH_PASS, SEVENTH_PASS, SIXTH_PASS, THIRD_PASS,
-                   compact,
+from cases import (ADDITIONS, EIGHTH_PASS, FIFTH_PASS, FOURTH_PASS, SEVENTH_PASS, SIXTH_PASS,
+                   THIRD_PASS, compact,
                    conflict, legacy, linear, movement, multi, ours, own_squash, partial,
                    retract, shallow, shallow_integration, withdraw)
-from server import blobs, git, merge, tree
+from server import GOVERNANCE, blobs, git, merge, tree
 from world import commit
 
 
@@ -222,7 +222,7 @@ FAMILIES = [
     conflict, lambda w: conflict(w, review=True), lambda w: conflict(w, review=True, extra=True),
     own_squash, shallow, multi, partial, shallow_integration,
     lambda w: shallow_integration(w, deepen=False, adjustment=False),
-    movement, lambda w: movement(w, direct=True), journal, conflict_later_clears, after_clean,
+    movement, lambda w: movement(w, back=True), journal, conflict_later_clears, after_clean,
 ]
 
 
@@ -231,10 +231,20 @@ FAMILIES = [
 # 491-573 every clone in several shapes; 574-672 the re-read courses, a command between two
 # requests and S10 broken, then every family once more; from 673 two worlds of each
 # seventh-pass history (the suite read at 12926df: unreached branches, a branch that moves
-# during a call, the request's label both ways). Every world from 0 also draws, apart from
-# its history, its default branch's name, other contexts' statuses and wrong labels.
+# during a call, the request's label both ways); from 715 two worlds of each eighth-pass
+# history (a base that moves under a head, the gate, the default branch's rules, the
+# read of f98686f). Every world from 0 also draws, apart from its history, its default
+# branch's name, the repository's name, other contexts' statuses and wrong labels; from
+# 491 also the default branch's rules (RULES).
 SEVENTH = 673
-RANGE = range(0, SEVENTH + 2 * len(SEVENTH_PASS))
+EIGHTH = SEVENTH + 2 * len(SEVENTH_PASS)
+RANGE = range(0, EIGHTH + 2 * len(EIGHTH_PASS))
+
+# Section 2: how often a world draws each kind of rules. Most are governed. Seeds before
+# 491 keep the governed repository the earlier runs built: the page and the mutations pin
+# worlds among them by number.
+RULES = 491
+WEIGHTS = {"governed": 7, "hidden": 1, "no-queue": 1, "always": 1}
 
 
 def generate(w):
@@ -289,10 +299,20 @@ def generate(w):
             cycle = (FAMILIES + list(ADDITIONS.values()) + list(THIRD_PASS.values())
                      + list(FOURTH_PASS.values()) + list(FIFTH_PASS.values()) + sixth)
             family = cycle[(offset - 3 * len(sixth)) % len(cycle)]
-    else:
+    elif w.seed < EIGHTH:
         w.open_doors()
         seventh = list(SEVENTH_PASS.values())
         family = seventh[(w.seed - SEVENTH) % len(seventh)]
+    else:
+        w.open_doors()
+        eighth = list(EIGHTH_PASS.values())
+        family = eighth[(w.seed - EIGHTH) % len(eighth)]
+    if w.seed >= RULES:
+        kind = random.Random(f"rules/{w.seed}").choices(
+            GOVERNANCE, [WEIGHTS[k] for k in GOVERNANCE])[0]
+        w.server.governance = kind
+        if kind != "governed":
+            w.mark("rules-" + kind)
     if w.rand.choice([True, False]):
         w.base = w.on_main({"initial": f"initial-{w.seed}"}, "starting-point")
         w.mark("main-before-work")

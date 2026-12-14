@@ -159,19 +159,24 @@ def legacy(w):
     w.publish(h)
 
 
-def movement(w, direct=False):
+def movement(w, back=False):
+    """A branch's A under H, which takes A's report out again; H published. Main takes A's
+    content as a squash: H's base stays and git's merge keeps main's file. Or, `back`, main
+    takes A by a merge back (section 5, /hotfix's): H's merge base moves to A without H
+    moving, and what H now lands (the report taken out) was never in a diff. The success
+    names the old base, so the gate refuses H's landing (the base moved), and `publish`
+    judges at the new base: refused."""
     a = w.change(w.base, "A", {"report": "report"})
     h = w.change(a, "H", {"report": None, "overview": "overview"})
     w.review(h)
     w.publish(h)
-    if not direct:
+    if not back:
         w.advance(a)
         w.on_main({"notes": "notes"}, "S2")
         return
-    # The saved A and J are two alternative successors of L. J also descends from A.
-    w.advance(a, "direct-main")
-    n = w.change(w.base, "N", {"notes": "notes"})
-    w.advance(w.clean(n, a, "J"), "merge-on-main")
+    w.advance(w.clean(w.track(), a, "J"), "merge-on-main")
+    w.advance(h)
+    w.publish(h, pull=False)
 
 
 def multi(w):
@@ -1093,7 +1098,7 @@ def several_bases(w):
     and the refusal is the named kind `several-bases`."""
     m = w.change(w.base, "M", {"mside": "several-m"})
     s = w.change(w.base, "W", {"wside": "several-w"})
-    d = w.clean(m, s, "D")
+    d = w.clean(w.track(), w.clean(m, s, "D"), "back")
     w.advance(d, "merge-on-main")
     w.track()
     h = w.change(w.clean(s, m, "J"), "H", {"mside": None, "wside": None, "own": "several-h"})
@@ -1183,6 +1188,146 @@ SEVENTH_PASS = {
 }
 
 
+def published_again(w, covered):
+    """Section 5 and the design's section 4, a base that moves under a head: H, on a
+    branch's A, published at the base L; main takes A by a merge back, so H's merge base
+    moves to A without H moving. The success names L: the gate refuses H's landing (the
+    base moved), and it never counts as already published at A. `publish` judges at A:
+    with a full review made at A (`covered`) it posts again, naming A, and H then lands;
+    without one it refuses, naming that review."""
+    a = w.change(w.base, "A", {"hotfix": "again-hotfix"})
+    h = w.change(a, "H", {"work": "again-work"})
+    w.review(h)
+    w.publish(h)
+    w.advance(w.clean(w.track(), a, "J"), "merge-on-main")
+    w.advance(h)
+    assert w.gate_refusals.get(h) == "base moved", w.gate_refusals
+    if covered:
+        w.track()
+        w.review(h)
+    w.mark("published-again-" + ("covered" if covered else "uncovered"))
+    w.publish(h, pull=False)
+    w.advance(h)
+
+
+def gate_several_bases(w):
+    """Section 1, Gate: H, a merge of two branches M and W with a change of its own, is
+    published at L. Main takes a merge back of another merge of M and W, so H and the tip
+    have two merge bases (criss-cross). The gate refuses H's landing for its own reason,
+    several merge bases, never as a moved base."""
+    m = w.change(w.base, "M", {"mside": "gate-m"})
+    s = w.change(w.base, "W", {"wside": "gate-w"})
+    h = w.change(w.clean(s, m, "J"), "H", {"own": "gate-h"})
+    w.review(h)
+    w.publish(h)
+    w.advance(w.clean(w.track(), w.clean(m, s, "D"), "back"), "merge-on-main")
+    assert len(git(w.remote, "merge-base", "--all", w.server.tip, h).split()) == 2
+    w.mark("criss-cross")
+    w.advance(h)
+    assert w.gate_refusals.get(h) == "several merge bases", w.gate_refusals
+
+
+def governance(w, kind):
+    """Section 1, Governed: the default branch's rules are of the given kind
+    (server.GOVERNANCE). With no queue, or a ruleset that lets an actor bypass always,
+    `publish` posts no success and answers `ungoverned`; with a bypass list the server does
+    not return to the token it posts and answers `bypass=unread`. `withdraw` works the
+    same in all of them."""
+    w.server.governance = kind
+    w.mark("rules-" + kind)
+    a = w.change(w.base, "ruled", {"ruled": "ruled-" + kind})
+    w.review(a)
+    w.publish(a)
+    b = w.change(a, "next", {"next": "next-" + kind})
+    w.review(b)
+    w.publish(b)
+    w.withdraw(a)
+
+
+def cure_settled(w, reread):
+    """The cure after a settled course (the read of f98686f, R1): every NEEDS_FIX of the
+    course on C is continued and the course ended READY; C is published, and a later
+    commit E over it is refused. The newest NEEDS_FIX on E's line is continued, so the
+    cure names no delta continuing one. The course is F NEEDS_FIX, a delta NEEDS_FIX, a
+    delta READY; with `reread`, F NEEDS_FIX, its re-read NEEDS_FIX, a delta READY."""
+    a = w.change(w.base, "A", {"settled": "settled-a"})
+    first = w.review(a, "NEEDS_FIX")
+    if reread:
+        link = w.review(a, "NEEDS_FIX", after=first, reread=True)
+        c = w.change(a, "C", {"settled": "settled-c"})
+    else:
+        b = w.change(a, "B", {"settled": "settled-b"})
+        link = w.review(b, "NEEDS_FIX", after=first)
+        c = w.change(b, "C", {"settled": "settled-c"})
+    w.review(c, after=link)
+    w.publish(c)
+    e = w.change(c, "E", {"later": "settled-e"})
+    w.mark("cure-after-a-settled-course")
+    w.publish(e)
+
+
+def cure_dirty_checkout(w):
+    """The cure always names `--commit <H>` (the read of f98686f, R2): the checkout holds
+    the refused commit with a changed and an untracked file, where `review-start` without
+    `--commit` would read the working tree instead of the commit."""
+    a = w.change(w.base, "A", {"dirty": "dirty-a"})
+    w.work_at(a)
+    (w.dev / "dirty").write_text("changed, not committed\n")
+    (w.dev / "untracked").write_text("never added\n")
+    w.mark("cure-dirty-checkout")
+    w.publish(a)
+
+
+def cure_not_branch_head(w):
+    """A refusal no review cures names none (the read of f98686f, R3): an uncovered commit
+    under a branch's head, and an uncovered fork's head. `publish` asks whether the commit
+    is a branch's head before it names a review."""
+    a = w.change(w.base, "A", {"under": "under-a"})
+    b = w.change(a, "B", {"over": "under-b"})
+    w.send(b, branch="feat")
+    w.publish(a, pull=False)
+    f = w.change(w.base, "F", {"fork": "fork-f"})
+    w.publish(f, fork=True)
+    w.mark("cure-not-branch-head")
+
+
+def withdraw_order(w):
+    """Section 1, Withdrawn (b), counted as if no review were marked (the read of f98686f,
+    R4): A by a full review F1; B by a delta D continuing F1 and by a full review of its
+    own; both published. `withdraw A` takes F1; `withdraw B` after it takes all B's success
+    needs, D included, as it does alone. A new full review of A's tree, and B's tree
+    committed again on A, published: with D left unmarked that commit would be covered."""
+    a = w.change(w.base, "A", {"order": "order-a"})
+    first = w.review(a)
+    b = w.change(a, "B", {"order": "order-b"})
+    w.review(b, after=first)
+    w.review(b)
+    w.publish(a)
+    w.publish(b)
+    w.withdraw(a)
+    w.withdraw(b)
+    w.review(a)
+    again = commit(w.dev, "B again", tree(w.dev, b), a)
+    w.send(again, branch="again")
+    w.mark("withdraw-in-order")
+    w.publish(again, pull=False)
+
+
+EIGHTH_PASS = {
+    "published-again-covered": lambda w: published_again(w, True),
+    "published-again-uncovered": lambda w: published_again(w, False),
+    "gate-several-bases": gate_several_bases,
+    "no-queue": lambda w: governance(w, "no-queue"),
+    "always-bypass": lambda w: governance(w, "always"),
+    "hidden-bypass": lambda w: governance(w, "hidden"),
+    "cure-settled-course": lambda w: cure_settled(w, False),
+    "cure-settled-reread": lambda w: cure_settled(w, True),
+    "cure-dirty-checkout": cure_dirty_checkout,
+    "cure-not-branch-head": cure_not_branch_head,
+    "withdraw-order": withdraw_order,
+}
+
+
 CASES = {
     "A": linear, "B": own_squash, "intbase": shallow_integration, "legacy": legacy,
     "move": movement, "movedirect": lambda w: movement(w, True), "multi": multi,
@@ -1191,4 +1336,5 @@ CASES = {
     "copy-review": lambda w: retract(w, "other-clone"),
     "clone-driver": lambda w: conflict(w, driver=True),
     **ADDITIONS, **THIRD_PASS, **FOURTH_PASS, **FIFTH_PASS, **SIXTH_PASS, **SEVENTH_PASS,
+    **EIGHTH_PASS,
 }

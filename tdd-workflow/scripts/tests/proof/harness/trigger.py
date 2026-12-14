@@ -1,9 +1,9 @@
 """When the proof workflow judges a change, and its one verdict (INTERFACE.md section 7).
 
-The workflow runs on every pull request and every push to main. Its first job asks this
-script whether the change touches a file a world loads or runs; the seed shards and the
-mutations run only then, and its last job gives the verdict either way, so that it can be
-a required check.
+The workflow runs on every pull request, every merge group and every push to main. Its
+first job asks this script whether the change touches a file a world loads or runs; the
+seed shards and the mutations run only then, and its last job gives the verdict either
+way, so that it can be a required check.
 
 The files a world loads or runs are computed, not listed: from the harness's own modules
 (this one aside) and the rule `mutations.load` copies, every local module each imports (a package by every
@@ -12,10 +12,14 @@ script run as a subprocess is named), then the same for each Python file reached
 An import that names no local file and no module of Python's standard library, and an
 import whose name is not written out, stop it: the set would be incomplete.
 
-    python3 trigger.py BASE HEAD   prints `run=true` or `run=false`, for GITHUB_OUTPUT, from
-                                   the files `git diff BASE...HEAD` names
+    python3 trigger.py BASE HEAD   `run=true` or `run=false`, from the files
+                                   `git diff BASE...HEAD` names: printed, and appended to
+                                   the file $GITHUB_OUTPUT names when it is set. A failure
+                                   writes nothing there and exits non-zero.
     python3 trigger.py verdict     exit 0 when the jobs in $NEEDS (the workflow's `needs`
-                                   as JSON) passed or were skipped, the first having passed
+                                   as JSON) say the decision passed with `run` exactly
+                                   `true` or `false`, and with `true` the jobs it starts
+                                   all passed
 """
 
 import ast
@@ -182,14 +186,26 @@ def changed(base, head, repo=ROOT):
     return diff.stdout.split()
 
 
+# The jobs the decision starts when it answers `run=true`.
+STARTED = ("plan", "seeds", "mutations")
+
+
 def verdict(needs):
-    """The last job: red when a job that ran failed or was cancelled, or when the first
-    job (the decision) did not pass; green when every job passed or was skipped."""
+    """The last job, as {job: why it is red}: the decision passed and answered `run`
+    exactly `true` or `false` (a decision that failed, or whose answer was lost, leaves the
+    jobs skipped and proves nothing), and with `true` the jobs it starts all passed; any
+    other job that ran passed."""
     results = {name: job.get("result") for name, job in needs.items()}
     bad = {name: result for name, result in results.items()
            if result not in ("success", "skipped")}
+    decided = needs.get("changes", {}).get("outputs", {}).get("run")
     if results.get("changes") != "success":
         bad.setdefault("changes", results.get("changes"))
+    elif decided not in ("true", "false"):
+        bad["changes"] = f"answered run={decided!r}, neither true nor false"
+    elif decided == "true":
+        bad.update({name: results.get(name) for name in STARTED
+                    if results.get(name) != "success"})
     return bad
 
 
@@ -206,8 +222,11 @@ def main(argv):
     base, head = argv[:2]
     repo = Path(argv[2]) if len(argv) == 3 else ROOT
     paths = changed(base, head, repo)
-    run = paths is None or judged(paths)
-    print(f"run={'true' if run else 'false'}")
+    line = f"run={'true' if paths is None or judged(paths) else 'false'}"
+    print(line)
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            out.write(line + "\n")
     return 0
 
 

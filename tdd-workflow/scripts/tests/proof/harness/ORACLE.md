@@ -4,7 +4,8 @@ On the bare server, run Git's merge of the default tip and H with no user
 configuration. A conflict lands nothing. Otherwise compare the tip and result
 by path and blob id. Absence is a value. An empty diff needs no evidence.
 Check each publication immediately and each standing success after every
-generated squash. Report other default moves separately.
+generated squash the gate lets land, and after every merge commit on the default
+branch (/hotfix's merge back). Nothing is an expected red.
 
 A landed change needs **both** its old and new value shown at that path.
 Use the generator's ordered review labels across clones, never a status
@@ -199,9 +200,8 @@ harness's. The unit run judges the fixed cases, on Linux and macOS.
 
 **Every red names its property** (`oracle.PROPERTIES`): claim, ended, withdrawn-a,
 withdrawn-b, withdrawn-c, final, cure, published-where, cut-off, what-is-refused,
-report, renamed, writes, escaped. A red about a `success` that stood before a move that
-is not ordinary (a merge commit or a direct push on the default branch) is reported
-apart; everything the rule does after such a move is judged as in any world.
+report, renamed, writes, escaped, and since the eighth pass names-a-base and governed.
+Nothing is reported apart: a red is a red (the eighth pass).
 
 **Answers by their meaning.** `unread` holds only when a request of the call failed or
 the server refused a POST of it; `unconfirmed` only when a POST of the call is not
@@ -216,7 +216,8 @@ their trees), and of those every review some evidence for what the commit shows 
 the merge base R names uses, round after round, with each re-read of a NEEDS_FIX among
 them. A course that ends on another tree was shown and ended READY apart: a head it
 covers keeps that cover. (b) judges open heads only; an earlier success a withdrawal
-took the evidence from is not red at a later publication.
+took the evidence from is not red at a later publication. Since the eighth pass (b) is
+judged both ways; see there.
 
 **Final, at the first read.** A `publish` whose first read shows a `failure` as the
 newest `verify/verdict` posts nothing.
@@ -248,7 +249,58 @@ rebuilt once: the steps it names run in that clone, the review is made there as 
 (`--full`, `--delta <id>`, a re-read when nothing changed since that link, `--delta
 --from <c>`, `--integration`, whose diff is Git's own merge computed in R as
 review-start's sandbox computes it, never the clone's configured merge) and ended READY, the server's own refusals and other
-callers are switched off, and the same `publish` must publish.
+callers are switched off, and the same `publish` must publish. Since the eighth pass the
+cure is also judged as named; see there.
+
+## Added for the eighth pass (the base a success names; the read of f98686f)
+
+**Names a base.** Every `success` `publish` posts carries a `target_url` naming the merge
+base B the server's compare answered in that call; the oracle reads it only through the
+rule's own parser, `verdict_base(url, repo, head)`, with the repository's full name
+drawn per named world (`o/r`, `EndoxiaBV/claude-plugins`, `acme/widgets`,
+`Org-9/repo.name`). A `success` posted that names no base or another base is red, and so
+is a `published` answer whose `base` is not B, or whose newest `success` names another.
+"Already published" holds only for a `success` naming B: a head published again after
+its base moved is posted again or refused, never answered from the older `success`.
+
+**The gate.** The world's squash landing of a head whose newest `verify/verdict` is a
+`success` goes through what the merge queue's check would read: `git merge-base --all`
+of the tip and the head on R. One base, the one the `success` names: it lands. Several:
+it is refused as "several merge bases". One other base, or a `success` naming none:
+"base moved", "names no base". A refused landing does not happen; it is counted as a
+shape (`gate-<reason>`), never red. The claim after a move is asserted only while the
+head and the tip have exactly one merge base and the head's `success` names it; a head
+the gate would refuse is not claimed for (`claim-held-by-the-gate`).
+
+**The merge back.** The generator draws no direct push to the default branch: where the
+rule governs, none can land. A merge commit on it (the merge back of /hotfix, first
+parent the old tip) is drawn as before and judged as any move; the history that showed
+a direct move (`movedirect`) is rebuilt on the merge back and keeps its point.
+
+**Governed.** Each world's server answers `rules(branch)` and `ruleset(id)` as GitHub
+does, drawn per seed from 491 (seven in ten governed; one in ten each: no merge queue, a
+queue whose ruleset lets an actor bypass `always`, a queue whose bypass list the token
+may not read); seeds below 491 and the fixed cases are governed unless a case sets the
+kind. In a world that is not governed `publish` posts no `success` and answers
+`ungoverned`; a governed world never answers `ungoverned`; a `published` answer says
+`bypass: unread` exactly when the bypass list was hidden, `read` otherwise.
+
+**(b) both ways.** What one `withdraw` call may mark is computed as if no review were
+marked: the set `needed`, from the world (a review marked earlier, here or by an
+interrupted call, counts as present). The marks a call writes, and those it answers,
+are within `needed`; a `withdrawn` answer marks exactly `needed`. Each commit it fails
+other than the named one, when the oracle can judge it (one merge base, no conflict, not
+rewritten, nothing lacking), is covered with the earlier withdrawals gone and not
+covered with `needed` gone too. An open green head covered without `needed`, and not
+named, failed or kept, is red ("left out of kept"). The oracle's withdrawn set after a
+`withdrawn` answer is `needed`, never only the reviews made in that call's place.
+
+**The cure, as named.** A refusal that names a review names it with `--commit <H>`, H the
+refused commit; it names none for a commit that is no branch's head (a commit under a
+branch head, a fork's head). A `--delta <id>` continuing a NEEDS_FIX is named only when
+the newest NEEDS_FIX on H's line (reviews of this place, not withdrawn, not integration
+reviews, whose tree is on the line from the merge base to H) is one no review of the
+place continues, and `<id>` is that one.
 
 **Scope.** Mode 1 only: one-token files. Within-file clean merges, rename
 detection, submodules and multi-slot conflict regions are not modelled. Mode 2 is

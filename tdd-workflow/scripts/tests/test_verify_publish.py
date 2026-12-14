@@ -240,16 +240,28 @@ class AstPortBoundaryTest(unittest.TestCase):
 class NamedTestsSection11Test(unittest.TestCase):
     """Every named test in landing-v2.md §11's table, shown green on the real verify-state.py
     and red on its past mistake: the corresponding mutation (proof/harness/mutations.py)
-    applied to a copy of verify_verdict.py."""
+    applied to a copy of verify_verdict.py, red for the property the mutation names."""
+
+    @staticmethod
+    def _named_property(case_name: str, mutation: str) -> str:
+        """The property a mutation breaks on this world: the one its pinned world names, or
+        the one property all its pinned worlds name."""
+        pinned = proof_mutations.WITNESSES[mutation]
+        here = {prop for world, prop in pinned if world == case_name}
+        props = here or {prop for _, prop in pinned}
+        assert len(props) == 1, (mutation, props)
+        return props.pop()
 
     def _assert_case(self, case_name: str, *, mutation: str | None = None, expect_red: bool = False):
         rule = proof_mutations.load(mutation) if mutation is not None else vs
         w = _run_world(proof_cases.CASES[case_name], rule=rule)
-        ordinary_red = [msg for exc, msg in w.problems if not exc]
+        reds = [str(red) for red in w.problems]
         if expect_red:
-            self.assertTrue(ordinary_red, f"expected {case_name} to be RED under mutation={mutation}")
+            prop = self._named_property(case_name, mutation)
+            self.assertIn(prop, {red.prop for red in w.problems},
+                          f"expected {case_name} red for [{prop}] under {mutation}: {reds}")
         else:
-            self.assertEqual(ordinary_red, [], f"{case_name} unexpectedly red: {ordinary_red}")
+            self.assertEqual(reds, [], f"{case_name} unexpectedly red: {reds}")
         return w
 
     def test_stale_clone_base(self):
@@ -305,7 +317,8 @@ class NamedTestsSection11Test(unittest.TestCase):
             a = w.change(w.base, "A", {"report": "report"})
             h = w.change(a, "H", {"report": None, "overview": "overview"})
             w.review(h)
-            w.advance(a, "direct-main")
+            # Main gains A by a merge commit, as /hotfix's merge back does.
+            w.advance(w.clean(w.track(), a, "J"), "merge-on-main")
             ans = w.publish(h)
             self.assertEqual(ans["outcome"], "refused")
 
@@ -387,7 +400,8 @@ class NamedTestsSection11Test(unittest.TestCase):
             w.withdraw(empty)
 
         w_mut = _run_world(empty_on_clean_merge, rule=proof_mutations.load("withdraw-own-receipts"))
-        self.assertTrue([m for exc, m in w_mut.problems if not exc])
+        self.assertIn(self._named_property("withdraw-clean-merge", "withdraw-own-receipts"),
+                      {red.prop for red in w_mut.problems})
         w_ok = _run_world(empty_on_clean_merge)
         self.assertEqual(w_ok.problems, [])
 

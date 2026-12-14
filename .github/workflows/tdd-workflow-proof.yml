@@ -1,21 +1,29 @@
 # The property suite (tdd-workflow/scripts/tests/proof) against the publish rule: the seed
 # range the runner owns, and every mutation of INTERFACE.md section 6 on its pinned worlds.
-# It reports on every pull request and every push to main, so that its last job can be a
-# required check: the first job decides from the changed files whether the shards and the
-# mutations run (harness/trigger.py: a file a world loads or runs, the suite, the script
-# that writes the receipts, or this file), and the last gives the verdict either way. The
-# witnesses depend on the rule's logic only, so they run here, on Linux;
-# tdd-workflow-tests.yml runs on every change, on both systems, and judges the fixed cases,
-# which carry what depends on the system. No secrets; read-only token.
+# It reports on every pull request, every merge group and every push to main, so that its
+# last job can be a required check, also of a merge queue: the first job decides from the
+# changed files whether the shards and the mutations run (harness/trigger.py: a file a
+# world loads or runs, the suite, the script that writes the receipts, or this file), and
+# the last gives the verdict either way. The witnesses depend on the rule's logic only, so
+# they run here, on Linux; tdd-workflow-tests.yml runs on every change, on both systems,
+# and judges the fixed cases, which carry what depends on the system. No secrets;
+# read-only token. Every bound is twice the slowest time GitHub took for that job.
 name: tdd-workflow proof range
 
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
 
 permissions:
   contents: read
+
+# Every run step under `bash -eo pipefail`: a command that fails fails its step, also
+# inside a pipe.
+defaults:
+  run:
+    shell: bash
 
 env:
   # Eight shards: the cut-off worlds of 405-432 are most of the time. Each shard is a range,
@@ -27,8 +35,8 @@ env:
 jobs:
   changes:
     runs-on: ubuntu-latest
-    # A diff and an AST walk take seconds; five minutes ends a hung runner.
-    timeout-minutes: 5
+    # 4 s at f98686f (run 49185960036); twice that is under the smallest bound, one minute.
+    timeout-minutes: 1
     outputs:
       run: ${{ steps.decide.outputs.run }}
     steps:
@@ -38,19 +46,21 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      # The script writes `run=` into $GITHUB_OUTPUT itself, and only when it decided:
+      # a failure fails the step, and the verdict is red without an answer.
       - name: Does the change touch a file a world loads or runs
         id: decide
         env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           HEAD: ${{ github.sha }}
-        run: python3 "$TRIGGER" "$BASE" "$HEAD" | tee -a "$GITHUB_OUTPUT"
+        run: python3 "$TRIGGER" "$BASE" "$HEAD"
 
   plan:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
-    # Splitting a range takes a second; five minutes ends a hung runner.
-    timeout-minutes: 5
+    # 5 s at f98686f (run 49185960036); twice that is under the smallest bound, one minute.
+    timeout-minutes: 1
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
     steps:
@@ -73,17 +83,15 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     runs-on: ubuntu-latest
-    # The slowest shard (357-445) took 411 s on the loaded worker at 925156d, the others 68
-    # to 197 s, and GitHub ran shards about 1.5 times the worker: ~10m20, and thirty-one
-    # leaves three times that and ends a hung world instead of GitHub's six hours.
-    timeout-minutes: 31
+    # The slowest shard took 5m51 at f98686f (run 49185960036): twice that is 12.
+    timeout-minutes: 12
     steps:
       # GitHub's own checkout, pinned to the commit of v7.0.1.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       # Red when a seed is red or a world errors, or when the seeds judged are not the
-      # shard named; exceptional reds and honest refusals are counted, not red.
+      # shard named; honest refusals are counted, not red.
       - name: Seeds ${{ matrix.shard }}
         env:
           SHARD: ${{ matrix.shard }}
@@ -96,10 +104,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
-    # The 53 pinned worlds of 35 mutations took 118-127 s on the worker at 925156d; GitHub
-    # ran the shards about 1.5 times as long as the worker: ten leaves three times that
-    # for a slow runner and ends a hung world.
-    timeout-minutes: 10
+    # 1m50 at f98686f (run 49185960036): twice that is 4.
+    timeout-minutes: 4
     steps:
       # GitHub's own checkout, pinned to the commit of v7.0.1.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -119,15 +125,16 @@ jobs:
     if: always()
     needs: [changes, plan, seeds, mutations]
     runs-on: ubuntu-latest
-    # Reading four results takes a second; five minutes ends a hung runner.
-    timeout-minutes: 5
+    # 4 s at f98686f (run 49185960036); twice that is under the smallest bound, one minute.
+    timeout-minutes: 1
     steps:
       # GitHub's own checkout, pinned to the commit of v7.0.1.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      # Red when a job that ran failed or was cancelled, or the decision did not pass.
-      - name: Every job that ran passed
+      # Red unless the decision passed and answered run=true or run=false, and with true
+      # the plan, the shards and the mutations all passed; red when any job that ran failed.
+      - name: The decision answered, and every job it started passed
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: python3 "$TRIGGER" verdict

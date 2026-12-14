@@ -24,23 +24,15 @@ class Review:
         return (self.base, self.tree) == (earlier.base, earlier.tree)
 
 
-class Red(tuple):
-    """A red the oracle found. It reads as the pair (apart, why), the form the plugin's own
-    tests read: `apart` when it is about a success that stood before a move that is not
-    ordinary (section 5). `prop` names the property it is about (PROPERTIES)."""
+@dataclass(frozen=True)
+class Red:
+    """A red the oracle found: the property it is about (PROPERTIES) and why. Two reds are
+    equal only with the same property."""
+    prop: str
+    why: str
 
-    def __new__(cls, apart, prop, why):
-        red = super().__new__(cls, (apart, why))
-        red.prop = prop
-        return red
-
-    @property
-    def apart(self):
-        return self[0]
-
-    @property
-    def why(self):
-        return self[1]
+    def __str__(self):
+        return f"[{self.prop}] {self.why}"
 
 
 # The property each red is about, named after the page's terms: every red the oracle
@@ -48,6 +40,8 @@ class Red(tuple):
 # (section 6).
 PROPERTIES = {
     "claim",            # section 1: a success on H says what H lands was shown, READY
+    "names-a-base",     # section 1, Names a base: a success names the base of its call
+    "governed",         # section 1, Governed: no success where R is not governed
     "ended",            # section 1, Ended: a re-read is named with the NEEDS_FIX it settled
     "withdrawn-a",      # section 1, Withdrawn (a): the named commit has no success after
     "withdrawn-b",      # section 1, Withdrawn (b): no open head green on a withdrawn review

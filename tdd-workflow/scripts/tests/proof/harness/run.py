@@ -26,12 +26,10 @@ HERE = Path(__file__).resolve().parent
 REPOSITORY = HERE.parents[4]
 COMMAND = "~/.endoxia-ops/heavy-slot.sh --line light python3 harness/run.py"
 # Counts of shapes and honest refusals are by distinct world, even when a world publishes
-# several heads. Exceptional reds are about a success that stood before a direct push or
-# merge on main (section 5) and cannot witness a mutation. On the rule as it is, exit 1
-# signals an ordinary red and a run whose only reds are exceptional exits 0. With
-# --mutation, exit 1 signals a mutation that does not apply or that no world in the
-# selection turned red while the rule kept it green; with --regressions, one of the faults
-# `regressions` names. Exit 2 is a harness error.
+# several heads. Nothing is an expected red (section 1): on the rule as it is, exit 1
+# signals a red. With --mutation, exit 1 signals a mutation that does not apply or that no
+# world in the selection turned red while the rule kept it green; with --regressions, one
+# of the faults `regressions` names. Exit 2 is a harness error.
 
 
 def isolate():
@@ -163,13 +161,12 @@ class Report:
             self.errors += 1
             self.failures.append(f"- {name} ERROR `{replay}`\n\n```\n{error}\n```")
         elif world.problems:
-            status = "exceptional red" if all(red.apart for red in world.problems) else "red"
-            if status == "red":
-                self.first.setdefault(label, str(name))
-                if comparison == "green":
-                    self.witnesses[label].append(str(name))
-                    self.caught.append(str(name))
-            reasons = list(dict.fromkeys(f"[{red.prop}] {red.why}" for red in world.problems))
+            status = "red"
+            self.first.setdefault(label, str(name))
+            if comparison == "green":
+                self.witnesses[label].append(str(name))
+                self.caught.append(str(name))
+            reasons = list(dict.fromkeys(str(red) for red in world.problems))
             trace = " → ".join(world.events)
             paired = f" (rule {comparison})" if comparison else ""
             self.failures.append(f"- {name} {status}{paired} `{replay}` " + " / ".join(reasons)
@@ -212,16 +209,16 @@ class Report:
 
     def save(self, state):
         lines = [self.title, "", f"{state}. `{self.command}`", ""]
-        fields = ["run", "green", "red", "exceptional red", "honest refusal", "error"]
+        fields = ["run", "green", "red", "honest refusal", "error"]
         for label, totals in self.stats.items():
             lines.append(label + " " + ", ".join(f"{f} {totals[f]}" for f in fields) + ".")
         if self.mutation:
             first = {label: names[0] for label, names in self.witnesses.items() if names}
-            lines.append("First ordinary red with green rule " + counts(first) + ".")
+            lines.append("First red with green rule " + counts(first) + ".")
             for label, names in self.witnesses.items():
                 lines.append(f"{label} red with green rule, in run order "
                              + (", ".join(names) or "none") + ".")
-        lines.extend(["", "First ordinary red " + counts(self.first) + ".",
+        lines.extend(["", "First red " + counts(self.first) + ".",
                       "", "Fixed cases " + counts(self.cases) + ".",
                       "", "Seed shapes " + counts(self.shapes) + ".",
                       "", "Honest refusals " + (", ".join(self.refusals) or "none") + ".",
@@ -230,7 +227,7 @@ class Report:
                       "", *self.coverage(),
                       "", f"Run time {time.monotonic() - self.started:.0f} s."])
         if self.failures:
-            lines.extend(["", "Red, exceptional red and errors, in run order:", "",
+            lines.extend(["", "Reds and errors, in run order:", "",
                           *self.failures])
         print("\n".join(lines), flush=True)
 
@@ -242,12 +239,12 @@ class Report:
                  f"{state}. Seeds named `{self.named}` ({len(expected)}), judged "
                  f"{len(self.judged)}" + ("." if self.judged == expected
                                           else ": **not the seeds named**."), "",
-                 "| | run | green | red | exceptional red | error | honest refusal |",
-                 "|---|---|---|---|---|---|---|"]
+                 "| | run | green | red | error | honest refusal |",
+                 "|---|---|---|---|---|---|"]
         for label, totals in (("Seeds", seeds), ("Cases", cases)):
             if totals["run"]:
                 lines.append(f"| {label} | " + " | ".join(
-                    str(totals[f]) for f in ("run", "green", "red", "exceptional red", "error",
+                    str(totals[f]) for f in ("run", "green", "red", "error",
                                              "honest refusal")) + " |")
         lines.extend(["", "Honest refusals by kind, in worlds: "
                       + (", ".join(f"{k} {v}" for k, v in sorted(
@@ -257,9 +254,8 @@ class Report:
                       "", *(f"- {line}" for line in self.coverage()), "",
                       f"Run time {time.monotonic() - self.started:.0f} s."])
         reds = [f for f in self.failures if " red" in f.split("`")[0] or " ERROR" in f]
-        ordinary = [f for f in reds if " exceptional red" not in f.split("`")[0]]
-        if ordinary:
-            lines.extend(["", "Red and errors:", "", *ordinary])
+        if reds:
+            lines.extend(["", "Red and errors:", "", *reds])
         return "\n".join(lines) + "\n"
 
 
@@ -316,7 +312,7 @@ def judge(name, build, rule, *, rename, report=None):
                       min(len(world.events), len(other.events)))
         trail = " | then " + " → ".join(other.events[common:]) if other.events[common:] else ""
         for red in other.problems:
-            world.problems.append(Red(red.apart, red.prop, f"{label}: {red.why}{trail}"))
+            world.problems.append(Red(red.prop, f"{label}: {red.why}{trail}"))
         # After a refusal the rerun is refused again: the report is judged, not the end.
         if world.compare and mode not in REFUSALS:
             for found in differences(world.final, other.final):
@@ -330,8 +326,7 @@ def judge(name, build, rule, *, rename, report=None):
         other = exercise(name, build, rule, cure=number)
         made = sorted(shape[5:] for shape in other.shapes if shape.startswith("cure-"))
         for red in other.problems:
-            world.problems.append(Red(red.apart, red.prop,
-                                      f"cure of refusal #{number}: {red.why}"))
+            world.problems.append(Red(red.prop, f"cure of refusal #{number}: {red.why}"))
         if report:
             report.cures.update(made or ["not made"])
     if world.cures and report:
@@ -346,7 +341,7 @@ def run(args, jobs, rule, digest):
         error = comparison = world = None
         try:
             world = judge(name, build, rule, report=report, rename=not args.mutation)
-            if args.mutation and any(not red.apart for red in world.problems):
+            if args.mutation and world.problems:
                 # Only a green run of the identical history on the rule as it is can
                 # witness a mutation.
                 baseline = judge(name, build, real, rename=False)
@@ -415,8 +410,7 @@ def regressions(args, names, witnesses=WITNESSES, resolve=world_of):
                     first = on_rule[witness][0]
                     faults.append(f"the rule is red on {witness}: [{first.prop}] {first.why}")
                     continue
-                found = {red.prop for red in
-                         judge(world, build, mutant, rename=False).problems if not red.apart}
+                found = {red.prop for red in judge(world, build, mutant, rename=False).problems}
                 if not found:
                     faults.append(f"green on {witness}")
                 elif wanted not in found:

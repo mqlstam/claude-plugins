@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,22 +42,18 @@ class ProofSuiteTest(unittest.TestCase):
         self.addCleanup(restore)
         run.isolate()
 
-    @staticmethod
-    def ordinary(world):
-        return [f"[{red.prop}] {red.why}" for red in world.problems if not red.apart]
-
     def test_fixed_cases_hold_on_the_rule(self):
         rule = mutations.load(None)
         for name, build in CASES.items():
             with self.subTest(case=name):
                 world = run.judge(name, build, rule, rename=True)
-                self.assertEqual(self.ordinary(world), [])
+                self.assertEqual([str(red) for red in world.problems], [])
 
 
 class SeedRangeJobTest(unittest.TestCase):
     """The proof workflow runs the range in shards: the plan covers it exactly, and a shard
-    is red on an ordinary red or an error, or when the seeds it judged are not the seeds it
-    names, and green on exceptional reds and honest refusals, which its summary counts."""
+    is red on a red or an error, or when the seeds it judged are not the seeds it names,
+    and green on honest refusals, which its summary counts."""
 
     def setUp(self):
         saved = os.environ.copy()
@@ -122,12 +119,7 @@ class SeedRangeJobTest(unittest.TestCase):
 
     @staticmethod
     def planted_red(world):
-        world.red("planted ordinary red", "claim")
-
-    @staticmethod
-    def planted_exceptional(world):
-        world.red("planted red about a success that stood before a direct push to main",
-                  "claim", apart=True)
+        world.red("planted red", "claim")
 
     @staticmethod
     def planted_refusal(world):
@@ -138,20 +130,19 @@ class SeedRangeJobTest(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertIn("Seeds named `3-4` (2), judged 1: **not the seeds named**.", summary)
 
-    def test_exceptional_reds_and_honest_refusals_leave_a_shard_green(self):
-        status, summary = self.shard("3-5", [(3, self.quiet), (4, self.planted_exceptional),
-                                             (5, self.planted_refusal)])
+    def test_honest_refusals_leave_a_shard_green(self):
+        status, summary = self.shard("3-4", [(3, self.quiet), (4, self.planted_refusal)])
         self.assertEqual(status, 0)
-        self.assertIn("Seeds named `3-5` (3), judged 3.", summary)
-        self.assertIn("| Seeds | 3 | 2 | 0 | 1 | 0 | 1 |", summary)
+        self.assertIn("Seeds named `3-4` (2), judged 2.", summary)
+        self.assertIn("| Seeds | 2 | 2 | 0 | 0 | 1 |", summary)
         self.assertIn("copy-clone 1", summary)
 
-    def test_an_ordinary_red_turns_a_shard_red_and_names_its_command(self):
+    def test_a_red_turns_a_shard_red_and_names_its_command(self):
         status, summary = self.shard("3-4", [(3, self.quiet), (4, self.planted_red)])
         self.assertEqual(status, 1)
-        self.assertIn("| Seeds | 2 | 1 | 1 | 0 | 0 | 0 |", summary)
+        self.assertIn("| Seeds | 2 | 1 | 1 | 0 | 0 |", summary)
         self.assertIn("--seeds 4-4", summary)
-        self.assertIn("planted ordinary red", summary)
+        self.assertIn("[claim] planted red", summary)
 
     def test_an_error_turns_a_shard_red(self):
         def broken(world):
@@ -313,8 +304,9 @@ class SectionSixTest(unittest.TestCase):
 class TriggerTest(unittest.TestCase):
     """The proof workflow reports on every change; its first job runs the shards and the
     mutations when the change touches a file a world loads or runs, the suite, the script
-    that writes the receipts or the workflow (harness/trigger.py), and its last job is red
-    exactly when a job that ran failed. The decision is proven here on real diffs."""
+    that writes the receipts or the workflow (harness/trigger.py), and its last job is
+    green only when that decision answered and every job it started passed. The decision
+    is proven here on real diffs, also through the workflow's own step."""
 
     def scripts(self, files):
         """A scripts directory of these files, for the reach computation."""
@@ -347,10 +339,23 @@ class TriggerTest(unittest.TestCase):
                 with self.assertRaises(trigger.Unresolved):
                     trigger.reached([tmp / "rule.py"], scripts=tmp, by_path={})
 
+    @staticmethod
+    def environment(**extra):
+        """This process's environment without the job's own output file, which a test
+        writing to it would change, and with what the step under test is given."""
+        env = {k: v for k, v in os.environ.items() if k != "GITHUB_OUTPUT"}
+        return {**env, **extra}
+
     def decide(self, repo, base, head):
         out = subprocess.run([sys.executable, str(HARNESS / "trigger.py"), base, head, str(repo)],
-                             capture_output=True, text=True, check=True)
+                             capture_output=True, text=True, check=True,
+                             env=self.environment())
         return out.stdout.strip()
+
+    @staticmethod
+    def git(repo, *args):
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
+                              text=True, check=True).stdout.strip()
 
     def test_the_decision_on_real_diffs(self):
         repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -367,8 +372,7 @@ class TriggerTest(unittest.TestCase):
         }
 
         def git(*args):
-            return subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
-                                  text=True, check=True).stdout.strip()
+            return self.git(repo, *args)
 
         git("init", "-q", "-b", "main")
         git("config", "user.name", "t")
@@ -390,26 +394,89 @@ class TriggerTest(unittest.TestCase):
         self.assertEqual(self.decide(repo, "0" * 40, head), "run=true")
         self.assertEqual(self.decide(repo, "1" * 40, head), "run=true")
 
-    def test_the_verdict_is_red_exactly_when_a_job_that_ran_did_not_pass(self):
-        def verdict(**results):
-            needs = {name: {"result": result, "outputs": {}} for name, result in results.items()}
-            proc = subprocess.run([sys.executable, str(HARNESS / "trigger.py"), "verdict"],
-                                  env={**os.environ, "NEEDS": json.dumps(needs)},
-                                  capture_output=True, text=True)
-            return proc.returncode
+    @classmethod
+    def verdict(cls, run, **results):
+        """The verdict job's command over these job results, the decision's answer `run`."""
+        needs = {name: {"result": result, "outputs": {}} for name, result in results.items()}
+        needs["changes"]["outputs"] = {} if run is None else {"run": run}
+        proc = subprocess.run([sys.executable, str(HARNESS / "trigger.py"), "verdict"],
+                              env=cls.environment(NEEDS=json.dumps(needs)),
+                              capture_output=True, text=True)
+        return proc.returncode
 
-        self.assertEqual(verdict(changes="success", plan="skipped", seeds="skipped",
-                                 mutations="skipped"), 0)
-        self.assertEqual(verdict(changes="success", plan="success", seeds="success",
-                                 mutations="success"), 0)
-        self.assertEqual(verdict(changes="success", plan="success", seeds="failure",
-                                 mutations="success"), 1)
-        self.assertEqual(verdict(changes="success", plan="success", seeds="success",
-                                 mutations="cancelled"), 1)
-        self.assertEqual(verdict(changes="success", plan="failure", seeds="skipped",
-                                 mutations="success"), 1)
-        self.assertEqual(verdict(changes="failure", plan="skipped", seeds="skipped",
-                                 mutations="skipped"), 1)
+    def test_the_verdict_is_green_only_on_an_answer_and_every_job_it_started_passing(self):
+        skipped = dict(plan="skipped", seeds="skipped", mutations="skipped")
+        passed = dict(plan="success", seeds="success", mutations="success")
+        self.assertEqual(self.verdict("false", changes="success", **skipped), 0)
+        self.assertEqual(self.verdict("true", changes="success", **passed), 0)
+        # The decision passed, but its answer is lost or not one of the two: the jobs were
+        # skipped and prove nothing.
+        for run in (None, "", "True", "true\n", "yes"):
+            with self.subTest(run=run):
+                self.assertEqual(self.verdict(run, changes="success", **skipped), 1)
+        # The decision failed.
+        self.assertEqual(self.verdict(None, changes="failure", **skipped), 1)
+        self.assertEqual(self.verdict("true", changes="cancelled", **passed), 1)
+        # It said run, and a job it starts did not pass, or did not run.
+        for job in ("plan", "seeds", "mutations"):
+            for result in ("failure", "cancelled", "skipped"):
+                with self.subTest(job=job, result=result):
+                    self.assertEqual(self.verdict("true", changes="success",
+                                                  **{**passed, job: result}), 1)
+        # It said do not run, and a job ran and failed all the same.
+        self.assertEqual(self.verdict("false", changes="success",
+                                      **{**skipped, "mutations": "failure"}), 1)
+
+    WORKFLOW = ".github/workflows/tdd-workflow-proof.yml"
+
+    def decide_step(self, text):
+        """The decide step of the proof workflow as written: its `run:` line, the harness
+        path the workflow's `env:` gives it, and the shell GitHub runs it in: `bash -eo
+        pipefail` when the step or the workflow's defaults name `bash`, else `bash -e`."""
+        step = text[text.index("        id: decide\n"):]
+        step = step[:step.index("\n\n")]
+        run_line = re.search(r"^        run: (.+)$", step, re.M).group(1)
+        script = re.search(r"^  TRIGGER: (\S+)$", text, re.M).group(1)
+        named = re.search(r"^ {8}shell: bash$", step, re.M) or re.search(
+            r"^defaults:\n  run:\n    shell: bash$", text, re.M)
+        shell = (["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c"] if named
+                 else ["bash", "-e", "-c"])
+        return run_line, script, shell
+
+    def test_a_decision_that_fails_in_the_workflows_own_step_leaves_the_verdict_red(self):
+        # A repository of this checkout's scripts and workflow, and a change that adds to
+        # the rule an import the computation cannot follow: the step's own command, under
+        # its own shell, in that repository, must fail and write no answer, and the verdict
+        # over that is red.
+        repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        shutil.copytree(trigger.SCRIPTS, repo / "tdd-workflow/scripts",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        text = (trigger.ROOT / self.WORKFLOW).read_text(encoding="utf-8")
+        (repo / self.WORKFLOW).parent.mkdir(parents=True)
+        (repo / self.WORKFLOW).write_text(text, encoding="utf-8")
+        self.git(repo, "init", "-q", "-b", "main")
+        self.git(repo, "config", "user.name", "t")
+        self.git(repo, "config", "user.email", "t@invalid")
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-qm", "base")
+        base = self.git(repo, "rev-parse", "HEAD")
+        rule = repo / "tdd-workflow/scripts/verify_verdict.py"
+        rule.write_text("import verdict_helpers_nowhere\n" + rule.read_text(encoding="utf-8"),
+                        encoding="utf-8")
+        self.git(repo, "commit", "-qam", "an import the computation cannot follow")
+        head = self.git(repo, "rev-parse", "HEAD")
+        output = repo.parent / f"{repo.name}-output"
+        self.addCleanup(output.unlink, missing_ok=True)
+        output.write_text("")
+        run_line, script, shell = self.decide_step(text)
+        proc = subprocess.run([*shell, run_line], cwd=repo, capture_output=True, text=True,
+                              env=self.environment(TRIGGER=script, BASE=base, HEAD=head,
+                                                   GITHUB_OUTPUT=str(output)))
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("Unresolved", proc.stderr)
+        self.assertEqual(output.read_text(), "")
+        self.assertEqual(self.verdict(None, changes="failure", plan="skipped",
+                                      seeds="skipped", mutations="skipped"), 1)
 
 
 if __name__ == "__main__":

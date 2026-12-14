@@ -5,29 +5,34 @@ name: tdd-workflow tests
 
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
 
 permissions:
   contents: read
 
+# Every run step under `bash -eo pipefail`: a command that fails fails its step, also
+# inside a pipe.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   suite:
     strategy:
       fail-fast: false
       matrix:
-        # Each bound ends a hung test instead of GitHub's six hours. The property suite's
-        # seed range and mutation witnesses run in tdd-workflow-proof.yml.
+        # Each bound ends a hung test instead of GitHub's six hours, at twice the slowest
+        # time GitHub took for that job. The property suite's seed range and mutation
+        # witnesses run in tdd-workflow-proof.yml.
         include:
           - os: ubuntu-latest
-            # ~3m10 on GitHub without the witnesses when the worker took 174 s; the suite
-            # took 229 s on the worker at the merge of 925156d (the fixed cases 127 s), so
-            # ~4m10 here: thirteen is three times that.
-            timeout: 13
+            # 4m13 at f98686f (run 49185960032): twice that is 9.
+            timeout: 9
           - os: macos-latest
-            # macOS took 3.6 times ubuntu's time at a17d9c92 (249 against 69 s): 3.6 x ~4m10
-            # is ~15 minutes, and twice that is 30.
-            timeout: 30
+            # 16m05 at f98686f (run 49185960032): twice that is 33.
+            timeout: 33
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout }}
     steps:
