@@ -689,7 +689,9 @@ WITNESSES = {
     "complete-answered-unread": (("withdraw-clean-merge", "what-is-refused"),),
     "complete-answered-withdrawn": (("withdraw-clean-merge", "what-is-refused"),),
     "publish-over-newest-failure": (("cut-publish-full", "final"),),
-    "several-bases-unchecked": (("several-bases", "claim"),),
+    # The gate never takes a head with several merge bases, so the claim is not asserted
+    # there; the success it posts is the green that misleads (the DA, 2026-12-14).
+    "several-bases-unchecked": (("several-bases", "gate-never-takes"),),
     "context-blind": (("other-context-newest", "final"),),
     "default-branch-main": (("withdraw", "what-is-refused"),),
     "reread-outlives-its-link": (("reread-link-withdrawn", "withdrawn-b"),),

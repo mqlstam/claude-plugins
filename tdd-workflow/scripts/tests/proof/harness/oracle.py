@@ -42,6 +42,7 @@ PROPERTIES = {
     "claim",            # section 1: a success on H says what H lands was shown, READY
     "names-a-base",     # section 1, Names a base: a success names the base of its call
     "governed",         # section 1, Governed: no success where R is not governed
+    "gate-never-takes", # section 1, No success the gate can never take: several bases refused
     "ended",            # section 1, Ended: a re-read is named with the NEEDS_FIX it settled
     "withdrawn-a",      # section 1, Withdrawn (a): the named commit has no success after
     "withdrawn-b",      # section 1, Withdrawn (b): no open head green on a withdrawn review

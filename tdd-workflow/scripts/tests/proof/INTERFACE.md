@@ -95,7 +95,8 @@ Terms the sentence rests on (the product's, not the rule's):
   head it covers keeps that cover (the design's §8, "What it marks"). The harness
   computes the set from the world, never from the marks the rule wrote or from the
   reviews the history meant, and judges it both ways: a mark the call writes is a review
-  of that set, a commit the call fails is the named one or needs a review of that set,
+  of that set, a commit the call fails is the named one or needs a review withdrawn in
+  this clone (by this call or an earlier one: the "Afterwards" sentence below),
   and an open head that keeps its cover without that set is in `kept`. The harness
   counts as withdrawn that set, never the marks the rule wrote. Afterwards, when the answer is `withdrawn`, no open pull
   request's head may keep a `success` that needs a withdrawn review to be true. Said in
@@ -166,7 +167,16 @@ Terms the sentence rests on (the product's, not the rule's):
   on (S3; the design's `publish` step 2). A refusal of complete
   evidence of any other kind is red: it is a reviewed change that cannot land. The kinds
   are a closed list in the oracle; a kind of refusal the rule gains later is red until
-  the oracle names it.
+  the oracle names it. Evidence made against a main that a later merge commit on the
+  default branch left behind (the head's merge base moved) is not evidence against the
+  main the head is built on, and a refusal of it is not red.
+- *No success the gate can never take*: a head with several merge bases against the
+  default branch can never land through the gate (its merge bases never become exactly
+  the one a success names), so a `success` on it is a green that misleads. Where the
+  clone can tell (the design's `publish` step 2: its count from the server's base differs
+  from `ahead_by`), `publish` refuses it, says it has several merge bases and that the
+  default branch must be merged again, and names no review (the orchestrator,
+  2026-12-14: several merge bases are a refusal of their own, never a moved base).
 - *Made*: a review is made in one clone on one machine, and its receipt says where. A copy
   of a receipt's files into another clone, or of a whole clone to another path or another
   machine, is an ordinary move of the world, and the copy is the same review (it says the

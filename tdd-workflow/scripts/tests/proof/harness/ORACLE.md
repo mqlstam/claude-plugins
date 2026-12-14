@@ -200,7 +200,8 @@ harness's. The unit run judges the fixed cases, on Linux and macOS.
 
 **Every red names its property** (`oracle.PROPERTIES`): claim, ended, withdrawn-a,
 withdrawn-b, withdrawn-c, final, cure, published-where, cut-off, what-is-refused,
-report, renamed, writes, escaped, and since the eighth pass names-a-base and governed.
+report, renamed, writes, escaped, and since the eighth pass names-a-base, governed and
+gate-never-takes.
 Nothing is reported apart: a red is a red (the eighth pass).
 
 **Answers by their meaning.** `unread` holds only when a request of the call failed or
@@ -296,6 +297,11 @@ rewritten, nothing lacking), is covered with the earlier withdrawals gone and no
 covered with `needed` gone too. An open green head covered without `needed`, and not
 named, failed or kept, is red ("left out of kept"). The oracle's withdrawn set after a
 `withdrawn` answer is `needed`, never only the reviews made in that call's place.
+
+**No success the gate can never take.** A head with several merge bases never lands
+through the gate, so where the clone can tell (its count from the base the server names
+differs from `ahead_by`) `publish` must refuse it (or fail a request first), post no
+success and name no review. Counted as the shape `several-bases-told`.
 
 **The cure, as named.** A refusal that names a review names it with `--commit <H>`, H the
 refused commit; it names none for a commit that is no branch's head (a commit under a

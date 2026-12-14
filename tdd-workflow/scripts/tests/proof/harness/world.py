@@ -594,6 +594,7 @@ class World:
         start = len(self.server.status_events)
         actor = self.server.actor
         branch_head = bool(self.server.branches(head))
+        tells = not missing and self.tells_several(repo, head)
         answer = self.ask("publish", repo, head, self.server, machine=machine)
         events = self.server.status_events[start:]
         mine = [e for e in events if e.actor == actor]
@@ -611,6 +612,8 @@ class World:
                         self.red(f"covers {head[:10]}: {why}", "ended")
         outcome = answer["outcome"]
         self.events.append(f"{repo.name} {head[:10]} {outcome}")
+        if tells:
+            self.never_taken(head, answer, events, actor)
         if outcome == "refused" and not self.curing:
             named = self.cure_named(repo, head, answer, branch_head and not (fork or missing))
             if named:
@@ -912,6 +915,38 @@ class World:
             if before != after:
                 off.update(order[:count])
         return off
+
+    def tells_several(self, repo, head):
+        """Section 1, No success the gate can never take: the head has several merge bases
+        with the tip, and this clone can tell (its count from the base the server names
+        differs from the server's `ahead_by`; a count it cannot make is another refusal)."""
+        bases = sorted(git(self.remote, "merge-base", "--all", self.server.tip, head).split())
+        if len(bases) < 2:
+            return False
+        named = bases[self.server.seed % len(bases)]
+        ahead = git(self.remote, "rev-list", "--count", f"{self.server.tip}..{head}")
+        local = invoke(self.home[repo], "rev-list", "--count", f"{named}..{head}",
+                       codes=(0, 128))
+        return local.returncode == 0 and local.stdout.strip() != ahead
+
+    def never_taken(self, head, answer, events, actor):
+        """Section 1, No success the gate can never take: `publish` refuses a head with
+        several merge bases that the clone can tell (or a request of it fails first), posts
+        no success, and names no review: no review makes it land, merging the default
+        branch again does."""
+        self.mark("several-bases-told")
+        outcome = answer["outcome"]
+        if any(e.action == "post" and e.state == "success" and e.actor == actor
+               for e in events):
+            self.red(f"publish {head[:10]} posted a success on a head with several merge "
+                     "bases, which the gate never takes", "gate-never-takes")
+        if outcome not in ("refused", "unread", "raised"):
+            self.red(f"publish {head[:10]} answered {outcome} on a head with several merge "
+                     "bases the clone can tell, instead of refusing it", "gate-never-takes")
+        reason = answer.get("reason") or ""
+        if outcome == "refused" and CURE.search(reason):
+            self.red(f"publish {head[:10]} refused a head with several merge bases naming a "
+                     f"review, which makes nothing land: {reason}", "gate-never-takes")
 
     def several_bases(self, repo, head):
         """S3: the head has several merge bases against the default branch, and the count
