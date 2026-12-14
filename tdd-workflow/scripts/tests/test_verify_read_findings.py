@@ -425,6 +425,38 @@ class OpenHeadAtItsNamedBaseTest(unittest.TestCase):
                 w = _run_world(flow, rule=vs)
                 self.assertEqual([str(red) for red in w.problems], [])
 
+    def test_a_base_not_under_the_head_is_named_by_no_success(self):
+        """A success names a base when the one parser reads it and the base is under the head
+        in this clone; one whose base is not (another poster's: an unpinned gate takes
+        anyone's) names none, and the head is judged at the base GitHub names now. H2, H's
+        tree committed again on L, is green on H's review r; another poster's newer success
+        on H2 names a later commit of main, or a commit this clone lacks. `withdraw H` fails
+        H2 instead of leaving it green on a withdrawn review (landing-v2.md section 8, "What
+        it reaches"; INTERFACE section 1, Withdrawn (b))."""
+
+        def foreign(base_of):
+            def flow(w: World):
+                h = w.change(w.base, "H", {"feature": "h1"})
+                r = w.review(h)
+                w.publish(h)
+                h2 = hcommit(w.dev, "H2", htree(w.dev, h), w.base)
+                w.publish(h2)
+                later = w.on_main({"later": "d1"})
+                with w.server.as_actor("another-poster"):
+                    w.server.put(h2, "success", "another poster's verdict",
+                                 vv.target_url(w.server.name, base_of(later), h2))
+                answer = w.withdraw(h)
+                self.assertEqual((answer["outcome"], answer["marked"]), ("withdrawn", [r]), answer["reason"])
+                self.assertEqual((answer["failed"], answer["not_judged"]), ([h, h2], []))
+                self.assertEqual(w.server.verdict(h2), "failure")
+            return flow
+
+        for name, base_of in (("a_later_commit_of_main", lambda later: later),
+                              ("a_commit_the_clone_lacks", lambda later: "e" * 40)):
+            with self.subTest(base=name):
+                w = _run_world(foreign(base_of), rule=vs)
+                self.assertEqual([str(red) for red in w.problems], [])
+
 
 # The requests of the server port (INTERFACE.md section 4), each one a point between which
 # another session's command can run.

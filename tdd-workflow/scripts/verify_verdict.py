@@ -2792,6 +2792,21 @@ def _collect_receipts_to_mark(
         excluded.update(new_ids)
 
 
+def _named_base(sandbox: _Sandbox, url: object, repo: str, head: str) -> tuple[str | None, str | None]:
+    """The base a `success` on `head` names (§8): the one parser accepts its URL (§5 step 5)
+    and that base is under `head` in this clone. (None, why) when the parser reads a base
+    that is not a commit of this clone or not under `head`, which names no base; (None, None)
+    when the URL names none."""
+    named = verdict_base(url, repo, head)
+    if named is None:
+        return None, None
+    if not sandbox.is_commit(named):
+        return None, f"a success names base {named[:12]}, which is not a commit of this clone"
+    if sandbox.is_ancestor(named, head) != (True, True):
+        return None, f"a success names base {named[:12]}, which is not an ancestor of {head[:12]}"
+    return named, None
+
+
 def _bases_judged_at(
     sandbox: _Sandbox, commit: str, current: _BaseResolution, statuses: list[dict], repo: str
 ) -> tuple[list[str], list[str]]:
@@ -2805,20 +2820,14 @@ def _bases_judged_at(
         bases.append(current.base)
     else:
         notes.append(f"cannot judge commit {commit[:12]} in this clone ({current.reason})")
-    seen = set(bases)
     for status in statuses:
         if status.get("context") != CONTEXT or status.get("state") != "success":
             continue
-        named = verdict_base(status.get("target_url"), repo, commit)
-        if named is None or named in seen:
-            continue
-        seen.add(named)
-        if not sandbox.is_commit(named):
-            notes.append(f"a success names base {named[:12]}, which is not a commit of this clone")
-        elif sandbox.is_ancestor(named, commit) != (True, True):
-            notes.append(f"a success names base {named[:12]}, which is not an ancestor of {commit[:12]}")
-        else:
+        named, why = _named_base(sandbox, status.get("target_url"), repo, commit)
+        if named is not None and named not in bases:
             bases.append(named)
+        elif why is not None and why not in notes:
+            notes.append(why)
     return bases, notes
 
 
@@ -3112,9 +3121,10 @@ def withdraw(
                         continue
                     # A success is true or false at the base it names: the head is judged where
                     # the success that makes it green was judged; at the base GitHub names now
-                    # only when that success names none (from before 1.23.0, or a poster
-                    # without a URL). An older success it no longer shows is no verdict it keeps.
-                    base = verdict_base(url, repo, head_oid)
+                    # when that success names none (from before 1.23.0, a poster without a URL,
+                    # or a base not under the head, another poster's). An older success it no
+                    # longer shows is no verdict it keeps.
+                    base, _why = _named_base(sandbox, url, repo, head_oid)
                     if base is None:
                         h_res = _resolve_base_with_server(sandbox, branch, head_oid, server)
                         if h_res.status == "unread":
@@ -3131,9 +3141,6 @@ def withdraw(
                             not_judged.append(head_oid)
                             continue
                         base = h_res.base
-                    elif not sandbox.is_commit(base) or sandbox.is_ancestor(base, head_oid) != (True, True):
-                        not_judged.append(head_oid)
-                        continue
                     cov_unmarked = _evaluate_covers(sandbox, receipts_unmarked, head_oid, base)
                     cov_current = _evaluate_covers(sandbox, receipts_current, head_oid, base)
                     if cov_unmarked.covered and not cov_current.covered:
