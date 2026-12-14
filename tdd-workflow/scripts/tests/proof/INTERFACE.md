@@ -109,7 +109,8 @@ Terms the sentence rests on (the product's, not the rule's):
   request's head may keep a `success` that needs a withdrawn review to be true. A
   `success` is true or not at the base it names: an open head (other than the named
   commit) is judged at the base its newest `success` names, or at the base R names now
-  when that `success` names none, both for what failing it needs and for what keeping
+  when that `success` names none (a base that is not under the head is named by no
+  `success`, as in (b) above), both for what failing it needs and for what keeping
   it needs. Said in
   another clone, no review is withdrawn and (b) claims nothing; the answer says so.
   (c) In the clone that holds the marks, `publish` never ends with `success` the newest
@@ -471,6 +472,7 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `withdraw-overfails` | `withdraw` fails every green open head that its marks would leave covered or not. (S1, planted.) |
 | `withdraw-at-current-base-only` | `withdraw` judges the commit only at the base GitHub names now, never at a base a `success` on it names. (The read of `6292351`, F1: after a merge back moved the commit's merge base it marked nothing, and a second head on the same review landed.) |
 | `open-head-at-current-base` | `withdraw` judges a green open head at the base GitHub names now, not at the base its newest `success` names, so a head whose merge base a merge back moved keeps a green status on a withdrawn review. (The builder's world at `7bae021`.) |
+| `open-head-foreign-base-unjudged` | `withdraw` leaves unjudged a green open head whose newest `success` names a base that is not under it, instead of judging it at the base R names now as a `success` that names none. (The suite writer at `efc8ff3`: the page and the rule read such a URL two ways.) |
 | `shortcut-before-governance` | `publish` answers `published` from an earlier `success` that names this base before it reads the rules, so a head published while the repository was governed stays `published` after the queue is taken off. (The read of `6292351`, F5: no world changed governance between two publishes.) |
 | `date-limited-walk` | The rule counts and lists the commits between the base and the head with git's limited walk `B..H`, which stops by commit date. (The builder, 2026-12-14: on a history with a commit dated after its descendants it counted 14 for 12 and refused a head with one merge base.) |
 

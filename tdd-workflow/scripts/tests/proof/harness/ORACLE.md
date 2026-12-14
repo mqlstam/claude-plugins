@@ -371,9 +371,17 @@ heads: an older success a head no longer shows is no verdict it keeps.
 `open_heads` gives each entry the URL of the verdict it lists (`target_url`), as the real
 port's GraphQL rollup does, so a green head is judged at its named base with no further
 read; a quarter of the named worlds (drawn by `urls/<label>`) list no URL, and the rule
-reads the head's statuses (shape `open-heads-without-urls`). Every `success` the harness's
-worlds hold names a base under its commit (the rule posts the merge base of its call), so
-a named base that is not under an open head (the rule leaves it not judged) is not built.
+reads the head's statuses (shape `open-heads-without-urls`).
+
+**A base not under the head names none.** One definition serves the withdrawn commit and
+the open heads alike: a `success` names a base when the rule's parser accepts its URL and
+that base is under the commit. An open head whose newest `success` names a base that is
+not under it is judged at the base R names now, as one that names none. The history
+`foreign_base`: A on L, reviewed (r) and published; H on A, its delta reviewed after r,
+published; another poster's `success` on H, its newest, names X, a commit of the clone
+off H's history (a sibling of A on L, sent to R) or an id no clone holds; `withdraw A`
+fails H, which rests on r at L. Fixed cases `open-head-foreign-base` and
+`open-head-foreign-base-absent`; the generator builds both.
 
 **Moved, then withdrawn.** The history `moved-withdraw`: A on L, H on A, a full review r
 of H at L; H published (or not); H2, H's tree committed again on L, published on r (or
@@ -388,7 +396,8 @@ L, is failed too; without it nothing is taken at L, and H2 and G keep r. Fixed c
 is governed, then the queue taken off (`no-queue`) or an actor allowed to bypass it
 (`always`, `exempt`), and A published again: *Governed* asks `ungoverned` and no success.
 Fixed cases `probe-governance-lost` (no-queue) and `governance-lost-always`; the
-generator builds each kind. Seeds 741-758 are two worlds of each of the nine variants.
+generator builds each kind. Seeds 741-762 are two worlds of each of the eleven variants
+(six moved, three rules changing, two foreign bases).
 
 **Scope.** Mode 1 only: one-token files. Within-file clean merges, rename
 detection, submodules and multi-slot conflict regions are not modelled. Mode 2 is

@@ -1,5 +1,6 @@
 """Named Git histories. L is the common empty root created by World."""
 
+import hashlib
 import os
 import shutil
 from pathlib import Path
@@ -1424,20 +1425,51 @@ def governance_lost(w, kind):
     w.publish(a, pull=False)
 
 
+def foreign_base(w, absent):
+    """Section 1, Withdrawn (b), Afterwards, when a success names a base that is not under
+    its head (the ruling on efc8ff3's open point): A on L, reviewed (r) and published; H on
+    A, its delta reviewed after r, published. Another poster then puts a success on H, its
+    newest, whose URL names X: a commit of this clone off H's history (a sibling of A on L,
+    sent to R), or, with `absent`, an id no clone holds. A base not under the head is named
+    by no success, so H is judged at the base R names now, where it rests on r: A's
+    withdrawal fails it."""
+    a = w.change(w.base, "A", {"topic": "foreign-a"})
+    rid = w.review(a)
+    w.publish(a)
+    h = w.change(a, "H", {"later": "foreign-h"})
+    w.review(h, after=rid)
+    w.publish(h)
+    if absent:
+        x = hashlib.sha1(b"foreign-base: no clone holds this").hexdigest()
+    else:
+        x = w.change(w.base, "X", {"side": "foreign-x"})
+        w.send(x)
+    # The compare URL of section 5 step 5, as any poster may write it.
+    with w.server.as_actor("colleague"):
+        w.server.put(h, "success", "review completed",
+                     f"https://github.com/{w.server.name}/compare/{x}...{h}")
+    w.mark("foreign-base-" + ("absent" if absent else "off-history"))
+    w.withdraw(a)
+
+
 # The read of 6292351: a withdrawal after a merge back moved the head's base, and the
-# rules changing under a success. Fixed cases here; the generator builds every variant.
+# rules changing under a success; and the ruling on efc8ff3's open point, a success naming
+# a base not under its open head. Fixed cases here; the generator builds every variant.
 NINTH_PASS = {
     "moved-withdraw": lambda w: moved_withdraw(w, True, True),
     "moved-withdraw-unpublished": lambda w: moved_withdraw(w, False, True),
     "open-head-moved": lambda w: moved_withdraw(w, True, False, True),
     "probe-governance-lost": lambda w: governance_lost(w, "no-queue"),
     "governance-lost-always": lambda w: governance_lost(w, "always"),
+    "open-head-foreign-base": lambda w: foreign_base(w, False),
+    "open-head-foreign-base-absent": lambda w: foreign_base(w, True),
 }
 NINTH_DRAWN = (
     lambda w: moved_withdraw(w, True, True), lambda w: moved_withdraw(w, True, False),
     lambda w: moved_withdraw(w, False, True), lambda w: moved_withdraw(w, False, False),
     lambda w: moved_withdraw(w, True, False, True), lambda w: moved_withdraw(w, False, False, True),
     *(lambda w, kind=kind: governance_lost(w, kind) for kind in ("no-queue", "always", "exempt")),
+    lambda w: foreign_base(w, False), lambda w: foreign_base(w, True),
 )
 
 

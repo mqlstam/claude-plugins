@@ -238,7 +238,8 @@ FAMILIES = [
 # (the read of 6292351: a withdrawal after a merge back moved the head's base, with and
 # without a success before the move, a second head on its tree on the old base, and one
 # on the commit the merge back brought; the rules changing under a success, to each
-# ungoverned kind). Every world from 0 also draws, apart
+# ungoverned kind; another poster's success naming a base not under its open head, a
+# commit off its history or an id no clone holds). Every world from 0 also draws, apart
 # from its history, its default branch's name, the repository's name, other contexts'
 # statuses and wrong labels; from 491 also the default branch's rules (RULES) and a
 # skewed clock (SKEWED).

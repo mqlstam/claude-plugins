@@ -678,14 +678,28 @@ MUTATIONS.update({
     # The read of 6292351, F1: `withdraw` judges the commit only at the base compare gives
     # now, never at a base a success on it names.
     "withdraw-at-current-base-only": [
-        ("    seen = set(bases)\n    for status in statuses:\n",
-         "    seen = set(bases)\n    for status in ():\n"),
+        ("    for status in statuses:\n", "    for status in ():\n"),
     ],
     # The open-heads step as at 7bae021: every green open head judged at the base compare
     # gives now, never at the base its newest success names.
     "open-head-at-current-base": [
-        ("                    base = verdict_base(url, repo, head_oid)\n",
-         "                    base = None\n"),
+        ("                    base, _why = _named_base(sandbox, url, repo, head_oid)\n",
+         "                    base, _why = None, None\n"),
+    ],
+    # The open-heads step as at efc8ff3: a success whose URL names a base that is not under
+    # the head (another poster's, or one the clone lacks) leaves the head not judged, where
+    # a base not under the head is named by no success and the head is judged at the base
+    # GitHub names now (the ruling on efc8ff3's open point).
+    "open-head-foreign-base-unjudged": [
+        ("                    base, _why = _named_base(sandbox, url, repo, head_oid)\n",
+         "                    base = verdict_base(url, repo, head_oid)\n"),
+        ("                        base = h_res.base\n"
+         "                    cov_unmarked = _evaluate_covers(sandbox, receipts_unmarked, head_oid, base)\n",
+         "                        base = h_res.base\n"
+         "                    elif not sandbox.is_commit(base) or sandbox.is_ancestor(base, head_oid) != (True, True):\n"
+         "                        not_judged.append(head_oid)\n"
+         "                        continue\n"
+         "                    cov_unmarked = _evaluate_covers(sandbox, receipts_unmarked, head_oid, base)\n"),
     ],
     # Section 5, S2: the count and the list from git's date-limited walk `B..H`. Where a
     # commit is dated after its descendants it takes ancestors of B for the head's own.
@@ -761,6 +775,8 @@ WITNESSES = {
     "shortcut-before-governance": (("probe-governance-lost", "governed"),),
     "withdraw-at-current-base-only": (("moved-withdraw", "withdrawn-b"),),
     "open-head-at-current-base": (("open-head-moved", "withdrawn-b"),),
+    "open-head-foreign-base-unjudged": (("open-head-foreign-base", "withdrawn-b"),
+                                        ("open-head-foreign-base-absent", "withdrawn-b")),
 }
 
 _loaded = {}
