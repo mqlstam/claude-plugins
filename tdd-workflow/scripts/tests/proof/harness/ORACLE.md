@@ -447,7 +447,9 @@ the stray delta counts for nothing there and is not taken. `rd3-delta-across-mer
 stray delta is H's only review after P1's; `publish` refuses it, the named kind
 `delta-across-merge` (KINDS; `World.across_merge`: a link of a course ending on the
 head's tree starts at the tree of a commit between the base and the head that is below
-the base), whose cure is a delta from the merge.
+the base), whose cure is a delta from the merge. Since the read of dd87f70 (S2) the kind
+excuses a refusal only where the evidence lacks something without those links and the
+ones after them in their courses.
 
 **A course taken whole (S2).** `rd3-revert-in-course`: a full review of A, a delta to
 A2 that adds a file, a delta to H that takes it out again; H's withdrawal takes all
@@ -458,24 +460,87 @@ full review, then, after a merge back moved its base to A, reviewed as a delta f
 tree and published again; H, G's tree on A, published on that delta, is withdrawn. G is
 judged at A, the base its newest success names, and failed.
 
-**The readback judges a success that lands over its failure (R1).** `contest` draws
-what the success it lands names: no base, the target's merge base now, or the world's
-starting base (by the world's name, apart from its history's draws). On an open head
-the call failed, such a success is judged as one that landed just before the call
-(`World.landed_before`: the statuses before the call with it the newest), by `judged_open`,
-`missing_at` and `kept` as any open head; the call posts again only where the head rests
-there on what is withdrawn (`World.read_back`; red `withdrawn-a` where it posted over a
-success the head does not rest on), and a head whose readback left that success standing
-is listed in `kept` or `not_judged` instead of `failed`. `rd3-contest-names-A` and
+**A success that lands over the readback's failure (R1).** `contest` draws what the
+success it lands names: no base, the target's merge base now, or the world's starting
+base (by the world's name, apart from its history's draws). `rd3-contest-names-A` and
 `rd3-contest-names-L`: the world of `cut-moved-contest` with the colleague's success
-naming A, G's merge base now, where r counts for nothing (it stays, also after a cut), or
-L, where G rests on r (the call posts again). `cut-moved-contest` keeps a success that
-names no base.
+naming A, G's merge base now, where r counts for nothing, or L, where G rests on r.
+`cut-moved-contest` keeps a success that names no base. (For one round the readback
+judged such a success; the read of dd87f70 took that back: see below.)
 
 **The ninth family's repositories (S4).** Its histories about what a success names draw
 a governed repository (`governed` or `hidden`), where `publish` posts a success; the
-rules changing under a success draw their own rules. Seeds 741-776 are two worlds of
-each of eighteen variants, each world reaching its history's path.
+rules changing under a success draw their own rules. Seeds 741-780 are two worlds of
+each of twenty variants, each world reaching its history's path.
+
+## Added for the read of dd87f70 (F1-F4, S1-S3)
+
+**The readback posts again whatever a success names (F3, F4).** On every commit the call
+gave a `failure`, a `withdraw` that ends `withdrawn` or `unconfirmed` has its last read
+there show `failure` or leaves `failure` the newest, but for the two exceptions of (a);
+red `withdrawn-a` where it read another poster's `success` and left it standing. Every
+commit given a `failure` is in `failed`. `rd4-two-contests` (two colleagues answer two
+failures, naming L and A), `rd4-kept-then-publish` (the success lands where G is covered
+by a delta at A; then `publish G` puts the failure back) and `rd4-second-withdraw-stale`
+(a second session's `withdraw` in a linked worktree inside the first call, then a
+colleague's success over G).
+
+**A withdraw inside a withdraw.** `World.calls`: the markers and failures of a `withdraw`
+made inside another (another session's, between two of its requests) are its own; the
+outer call is judged by what it wrote, and `kept` at what was taken before it and by it.
+
+**The race (F1; INTERFACE, Cut off, then run again).** The server records each read of
+the open heads' list. `World.raced`: on an open head of a `withdraw` (not the named
+commit), each `success` another caller posted after the call's list read and before its
+readback of that head ended (its last read there that showed `failure`), with whether
+*Afterwards* lets it stand (judged from the statuses before the call with it the newest:
+the head cannot be judged, or does not rest there on what is withdrawn). `standing`
+gives each such head's end: the call's `failure`, or that `success` the newest where it
+stands. `differences` excuses a head whose two ends are those two, and nothing else.
+`contest` also draws its window: just after the call's failure on the target, or just
+after the caller's next list read (before the failure on an open head). Fixed cases
+`rd4-after-list-A` and `rd4-after-list-L`; drawn, with the success naming G's merge base
+now after a merge back, in both windows: the ninth family's nineteenth and twentieth
+variants.
+
+**Every course on the commit's tree (F2).** `rd4-two-deltas`: two READY deltas of A..H
+continuing r0 (VERIFY's read run again); H's withdrawal takes both courses.
+`rd4-two-deltas-stacked`: the same in a stack, then H's tree committed again on A
+reviewed in full again is refused, its twin delta withdrawn too. Drawn from 491 (TWINS,
+`World.twins`): a quarter of the READY deltas that continue a review are read twice.
+
+**What a withdrawal takes, one way (INTERFACE §1 (b) after the builder's probes at
+8803365).** `World.takes` gives every set a withdrawal may take. At each judged base
+(`used_at`): the loop of `covers`, one way at a time and every way it may go (a least set
+of unmarked parts of the counted courses whose evidence shows what the commit shows; a
+part runs from a link that starts where coverage can start to the course's end), until
+the commit is shown no more; the bases apart, then joined. To that (`in_turn`): every
+course that ends READY on the commit's own tree at each base where it has changes,
+integration reviews among them; then, again and again until nothing more is taken, every
+course of each commit under one taken that its evidence starts from (a commit above the
+base a part starts from or that has its tree, the first parent of a merge of the default
+branch), where what the withdrawal takes leaves it uncovered at its own merge base,
+counted with no marks but these. A commit under it that keeps a cover of its own keeps
+it, so where it is covered two ways the call may take either and never both. `chosen` is
+the set the call took, judged by what it wrote and answered and counted as withdrawn. A
+course that ended NEEDS_FIX on a tree counts nowhere (its re-read is a course of its
+own). Fixed cases: `rd4-twins-under-merge`, `rd4-twin-integrations`,
+`rd4-twins-under-course-from-above`, `rd4-reviewed-twice-under` (the builder's four
+probes) and `rd4-under-kept-cover`, `rd4-under-marked-earlier`, where what a mutant leaves
+out is on no course ending on the commit's tree (they kill `withdraw-undermarks` and
+`withdraw-counts-other-marks`, which the courses put back at the worlds they were pinned
+on before). Drawn from 491 (`World.full_twins`, its own stream): a quarter of the READY
+full reviews are made twice, so a commit under a withdrawn one can be covered two ways.
+
+**A raced success, afterwards.** Where another caller's `success` landed in a
+`withdraw`'s race window (`raced`) before the call read that head, the call judged the
+head with it the newest; *Afterwards* judges that `success` the same way, from the
+statuses before the call with it the newest (seeds 760 and 780: the success names the
+merge base now, where this clone's reviews do not cover the head, and it stands).
+
+**The refusal shape across a merge, and no wider (S2).** `rd4-stray-publish-only` and
+`rd4-nostray-publish-only`: H on M with the cure's delta from M, with and without the
+stray course; both published.
 
 **Scope.** Mode 1 only: one-token files. Within-file clean merges, rename
 detection, submodules and multi-slot conflict regions are not modelled. Mode 2 is

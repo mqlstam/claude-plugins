@@ -498,17 +498,22 @@ def dependants(w):
     return a
 
 
-# `contest` draws what the success it lands names, unless told.
+# `contest` draws what the success it lands names, and when, unless told.
 DRAW = "draw"
 
 
-def contest(w, target, names=DRAW):
-    """Another poster's success lands once on the first failure posted on the target. Its
-    URL names no base (None), the target's merge base with the default branch now ("now")
-    or the world's starting base ("start"): drawn by the world's name apart from its
-    history's draws, unless `names` says which (the read of bfca75d, R1)."""
+def contest(w, target, names=DRAW, window=DRAW):
+    """Another poster's success lands once on the target while a `withdraw` runs: just
+    after the first failure posted there (`window` "failure"), or just after the caller's
+    next read of the open heads' list ("list", before the call's failure on an open head:
+    the read of dd87f70, F1). Its URL names no base (None), the target's merge base with
+    the default branch now ("now") or the world's starting base ("start"). Each is drawn
+    by the world's name apart from its history's draws, unless told (the read of bfca75d,
+    R1)."""
     if names == DRAW:
         names = random.Random(f"contest/{w.label}").choice([None, "now", "start"])
+    if window == DRAW:
+        window = random.Random(f"contest-window/{w.label}").choice(["failure", "list"])
     base = w.base
     if names == "now":
         bases = git(w.remote, "merge-base", "--all", w.server.tip, target).split()
@@ -516,19 +521,35 @@ def contest(w, target, names=DRAW):
     url = (f"https://github.com/{w.server.name}/compare/{base}...{target}"
            if names and base else None)
 
+    def land():
+        with w.server.as_actor("colleague"):
+            w.server.put(target, "success", "published concurrently", url)
+        w.events.append(f"colleague's success on {target[:10]} after the {window}"
+                        + (f" naming {base[:10]} ({names})" if url else ""))
+        w.mark("contest-during-withdrawal", "contest-after-" + window)
+        if url:
+            w.mark("contest-names-" + names)
+
     def intervene(commit_id, state):
         if commit_id != target or state != "failure":
             w.server.after_post = intervene
             return
-        with w.server.as_actor("colleague"):
-            w.server.put(target, "success", "published concurrently", url)
-        w.events.append(f"colleague superseded failure on {target[:10]}"
-                        + (f" naming {base[:10]} ({names})" if url else ""))
-        w.mark("contest-during-withdrawal")
-        if url:
-            w.mark("contest-names-" + names)
+        land()
 
-    w.server.after_post = intervene
+    if window == "failure":
+        w.server.after_post = intervene
+        return
+    caller, read = w.server.actor, w.server.open_heads
+
+    def listed():
+        # A list read that fails lands nothing: the success comes after the next one.
+        heads = read()
+        if w.server.actor == caller:
+            w.server.open_heads = read
+            land()
+        return heads
+
+    w.server.open_heads = listed
 
 
 def cut_withdraw(w):
@@ -1014,7 +1035,8 @@ def withdraw_repost_refused(w, dependant):
     w.review(h, after=rid)
     w.publish(h)
     target = h if dependant else a
-    contest(w, target)
+    # On the first failure: the server refuses the re-post that answers it.
+    contest(w, target, window="failure")
     # The withdrawal's own failure on the target is its first POST there, the re-post the second.
     refusing(w, target, 2)
     w.mark("repost-refused-" + ("dependant" if dependant else "named"))
@@ -1402,7 +1424,7 @@ EIGHTH_PASS = {
 
 
 def moved_withdraw(w, published, second, hotfix=False, *, nourl=False, cut=False,
-                   names=DRAW):
+                   names=DRAW, window=DRAW):
     """Section 1, Withdrawn (b), at every base a success is judged at (the read of 6292351,
     F1): A on L, H on A, a full review r of H at L, H on R. With `published`, H's success
     names L; with `second`, H2, H's tree committed again on L, is published on r and names
@@ -1414,9 +1436,11 @@ def moved_withdraw(w, published, second, hotfix=False, *, nourl=False, cut=False
     Without H's success nothing is taken at L, and H2 and G keep r. With `nourl` (the read
     of 2ad6d9e, F6), another poster's success without a URL is G's newest: passed over, G
     is judged at L still. With `cut` (F5), that success lands once over the first failure
-    the withdrawal posts on G, and the withdrawal is cut off and run again; its URL names
-    what `names` says (`contest`; the read of bfca75d, R1): A, G's merge base now, where r
-    counts for nothing, so the readback leaves it standing, or L, where it posts again."""
+    the withdrawal posts on G (or, `window` "list", just after its read of the open heads,
+    before that failure), and the withdrawal is cut off and run again; its URL names what
+    `names` says (`contest`): A, G's merge base now, where r counts for nothing, so a run
+    after a cut that reads it before judging G keeps it (the race of Cut off, then run
+    again), or L, where G rests on r and every run fails G."""
     a = w.change(w.base, "A", {"hotfix": "moved-hotfix"})
     h = w.change(a, "H", {"work": "moved-work"})
     w.review(h)
@@ -1441,7 +1465,7 @@ def moved_withdraw(w, published, second, hotfix=False, *, nourl=False, cut=False
     w.advance(w.clean(w.track(), a, "J"), "merge-on-main")
     w.mark("moved-withdraw" + ("" if published else "-unpublished"))
     if cut:
-        contest(w, g, names)
+        contest(w, g, names, window)
         w.attempt("withdraw", lambda: w.withdraw(h))
     else:
         w.withdraw(h)
@@ -1624,6 +1648,278 @@ def delta_across_merge(w):
     w.withdraw(h)
 
 
+def two_contests(w):
+    """Section 1, Withdrawn (a), the readback posts again whatever a success names (the
+    read of dd87f70, S1): the moved world (G, H's tree on A, published on r naming L; a
+    merge back of A). Two colleagues answer `withdraw H`'s failures on G, the first with a
+    success naming L, the second with one naming A, G's merge base now: the call posts
+    again over both."""
+    a = w.change(w.base, "A", {"hotfix": "two-contests-a"})
+    h = w.change(a, "H", {"work": "two-contests-h"})
+    w.review(h)
+    w.publish(h)
+    g = commit(w.dev, "G", tree(w.dev, h), a)
+    w.publish(g)
+    w.advance(w.clean(w.track(), a, "J"), "merge-on-main")
+    bases = [w.base, a]
+
+    def intervene(commit_id, state):
+        if commit_id != g or state != "failure":
+            w.server.after_post = intervene
+            return
+        base = bases.pop(0)
+        with w.server.as_actor("colleague"):
+            w.server.put(g, "success", "published concurrently",
+                         f"https://github.com/{w.server.name}/compare/{base}...{g}")
+        w.events.append(f"colleague's success on {g[:10]} naming {base[:10]}")
+        if bases:
+            w.server.after_post = intervene
+
+    w.server.after_post = intervene
+    w.mark("two-contests")
+    w.withdraw(h)
+
+
+def kept_then_publish(w):
+    """Section 1, Withdrawn (a) and Final (the read of dd87f70, F3): A on L; H on A, a full
+    review r; G on H, a delta after r; both published (naming L); a merge back of A; G
+    reviewed again as a delta from A's tree, where it is covered. A colleague's success
+    naming A lands just after `withdraw H`'s failure on G: the call posts again over it.
+    Then `publish G` in the same clone finds the failure, a withdrawal, and puts it back."""
+    a = w.change(w.base, "A", {"hotfix": "kept-publish-a"})
+    h = w.change(a, "H", {"feature": "kept-publish-h"})
+    r = w.review(h)
+    w.publish(h)
+    g = w.change(h, "G", {"more": "kept-publish-g"})
+    w.review(g, after=r)
+    w.publish(g)
+    w.advance(w.clean(w.track(), a, "merge back"), "merge-on-main")
+    w.track()
+    w.review(g, start=a)
+    contest(w, g, "now", "failure")
+    w.mark("kept-then-publish")
+    w.withdraw(h)
+    w.publish(g, pull=False)
+
+
+def second_withdraw(w):
+    """Section 1, Withdrawn (a) and (b), two withdrawals in one clone and a third poster
+    (the read of dd87f70, F4): A on L; H1 on A, a full review r1, published (naming L); G on
+    H1, a delta after r1, published (naming L); a merge back of A; G reviewed again as a
+    delta from A's tree (dGA); H2, G's tree committed again on A, published on dGA (naming
+    A). `withdraw H1` takes r1 and fails G. Just after that failure a second session of the
+    same person runs `withdraw H2` in a linked worktree of the clone (it takes dGA), and a
+    colleague then posts a success on G naming A, where G rests on dGA only: `withdraw H1`
+    posts again over it, whatever it names."""
+    w.server.identities["session"] = w.server.actor
+    a = w.change(w.base, "A", {"hotfix": "second-withdraw-a"})
+    h1 = w.change(a, "H1", {"feature": "second-withdraw-h1"})
+    r1 = w.review(h1)
+    w.publish(h1)
+    g = w.change(h1, "G", {"more": "second-withdraw-g"})
+    w.review(g, after=r1)
+    w.publish(g)
+    w.advance(w.clean(w.track(), a, "merge back"), "merge-on-main")
+    w.track()
+    w.review(g, start=a)
+    h2 = commit(w.dev, "H2", tree(w.dev, g), a)
+    w.publish(h2)
+    lane = w.worktree(w.dev, h2)
+    url = f"https://github.com/{w.server.name}/compare/{a}...{g}"
+
+    def intervene(commit_id, state):
+        if commit_id != g or state != "failure":
+            w.server.after_post = intervene
+            return
+        with w.server.as_actor("session"):
+            w.withdraw(h2, repo=lane)
+        with w.server.as_actor("colleague"):
+            w.server.put(g, "success", "published concurrently", url)
+        w.events.append(f"a second session withdrew {h2[:10]}, then a colleague's success "
+                        f"on {g[:10]} naming A")
+
+    w.server.after_post = intervene
+    w.mark("second-withdraw", "worktree")
+    w.withdraw(h1)
+
+
+def two_deltas(w):
+    """Section 1, Withdrawn (b), every course that ends on the commit's tree (the read of
+    dd87f70, F2): A on L reviewed in full (r0); H on A; two READY deltas of A..H, both
+    continuing r0 (the same change read twice: VERIFY's read run again). H is published,
+    then withdrawn: both courses [r0, dA] and [r0, dX] are taken."""
+    a = w.change(w.base, "A", {"work": "two-deltas-a"})
+    r0 = w.review(a)
+    h = w.change(a, "H", {"more": "two-deltas-h"})
+    w.review(h, after=r0)
+    w.review(h, after=r0)
+    w.mark("two-deltas")
+    w.publish(h)
+    w.withdraw(h)
+
+
+def two_deltas_stacked(w):
+    """`two_deltas` in a stack (the read of dd87f70, F2): A, reviewed in full (r0), is
+    published too. `withdraw H` takes r0 and both deltas and fails A; A is reviewed in full
+    again (r0b); H2, H's tree committed again on A, is published: the twin delta of the
+    withdrawn read is withdrawn too, so nothing covers A..H2 and it is refused."""
+    a = w.change(w.base, "A", {"work": "two-stacked-a"})
+    r0 = w.review(a)
+    w.publish(a)
+    h = w.change(a, "H", {"more": "two-stacked-h"})
+    w.review(h, after=r0)
+    w.review(h, after=r0)
+    w.publish(h)
+    w.withdraw(h)
+    w.review(a)
+    h2 = commit(w.dev, "H2", tree(w.dev, h), a)
+    w.mark("two-deltas-stacked")
+    w.publish(h2)
+
+
+def twins_under_merge(w):
+    """Section 1, Withdrawn (b), a commit under it taken in turn (the builder's probe at
+    8803365): W on L reviewed in full (r0); W2 on W, two READY deltas of W..W2 both
+    continuing r0; M, a clean merge of main into W2, published and withdrawn. The loop
+    takes r0 and one delta, which leaves W2 uncovered at its own merge base, so W2's every
+    course is taken in turn, the twin too. W is reviewed in full again, and M's tree
+    committed again as a merge of the same parents is refused: the twin read of W..W2 is
+    withdrawn."""
+    work = w.change(w.base, "W", {"work": "twins-merge-w"})
+    r0 = w.review(work)
+    w2 = w.change(work, "W2", {"more": "twins-merge-w2"})
+    w.review(w2, after=r0)
+    w.review(w2, after=r0)
+    later = w.on_main({"later": "twins-merge-l2"})
+    m = w.clean(w2, later, "merge main")
+    w.mark("twins-under-merge")
+    w.publish(m)
+    w.withdraw(m)
+    w.review(work)
+    w.publish(commit(w.dev, "M2", tree(w.dev, m), w2, later))
+
+
+def twin_integrations(w):
+    """Section 1, Withdrawn (b), every integration review of the commit (the builder's probe
+    at 8803365): W on L reviewed in full (rw); main moves; M, W merged with main and a
+    resolution of its own, reviewed twice as an integration review over rw. M is published
+    and withdrawn: rw and both integration reviews are taken. W is reviewed in full again,
+    and M's tree committed again as a merge of the same parents is refused."""
+    work = w.change(w.base, "W", {"work": "twin-int-w"})
+    rw = w.review(work)
+    later = w.on_main({"later": "twin-int-l2"})
+    clean = w.clean(work, later, "clean merge")
+    m = commit(w.dev, "M", edit(w.dev, clean, {"resolution": "twin-int-x"}), work, later)
+    w.review(m, integration=rw)
+    w.review(m, integration=rw)
+    w.mark("twin-integrations")
+    w.publish(m)
+    w.withdraw(m)
+    w.review(work)
+    w.publish(commit(w.dev, "M2", tree(w.dev, m), work, later))
+
+
+def twins_under_course_from_above(w):
+    """Section 1, Withdrawn (b), a commit under it taken in turn (the builder's probe at
+    8803365): K on L reviewed in full (rk); A on K, two READY deltas of K..A both
+    continuing rk; H on A reviewed as a delta from A's tree. H is published and withdrawn:
+    the loop takes the delta of H, rk and one delta of A, which leaves A uncovered, so A's
+    twin is taken too. K is reviewed in full again and H's tree committed again on A is
+    refused."""
+    k = w.change(w.base, "K", {"work": "twins-above-k"})
+    rk = w.review(k)
+    a = w.change(k, "A", {"more": "twins-above-a"})
+    w.review(a, after=rk)
+    w.review(a, after=rk)
+    h = w.change(a, "H", {"top": "twins-above-h"})
+    w.review(h, start=a)
+    w.mark("twins-under-course-from-above")
+    w.publish(h)
+    w.withdraw(h)
+    w.review(k)
+    w.publish(commit(w.dev, "H2", tree(w.dev, h), a))
+
+
+def reviewed_twice_under(w):
+    """Section 1, Withdrawn (b), a commit under it that keeps a cover of its own keeps it
+    (the builder's probe at 8803365; the design's section 8): A on L reviewed in full twice;
+    H on A reviewed as a delta from A's tree. H is published and withdrawn: the loop takes
+    the delta and one review of A, and A, covered by the other, keeps it. A is published,
+    and H's tree committed again on A is refused."""
+    a = w.change(w.base, "A", {"work": "twice-under-a"})
+    w.review(a)
+    w.review(a)
+    h = w.change(a, "H", {"more": "twice-under-h"})
+    w.review(h, start=a)
+    w.mark("reviewed-twice-under")
+    w.publish(h)
+    w.withdraw(h)
+    w.publish(a)
+    w.publish(commit(w.dev, "H2", tree(w.dev, h), a))
+
+
+def under_kept_cover(w):
+    """Section 1, Withdrawn (b), what `covers` used under the commit, where the commit under
+    it keeps a cover of its own (kills `withdraw-undermarks`, whose skipped review is on no
+    course ending on the commit's tree): Y on L reviewed in full twice (p, p2); X on Y read
+    as a delta continuing p (d) and as a delta from Y's tree (d2); H on X read as a delta
+    from X's tree. H is published and withdrawn: the loop takes H's delta and one way X is
+    shown (d with p or p2, or d2 with either), and X, shown the other way, keeps it and is
+    published."""
+    y = w.change(w.base, "Y", {"work": "kept-cover-y"})
+    p = w.review(y)
+    w.review(y)
+    x = w.change(y, "X", {"more": "kept-cover-x"})
+    w.review(x, after=p)
+    w.review(x, start=y)
+    h = w.change(x, "H", {"top": "kept-cover-h"})
+    w.review(h, start=x)
+    w.mark("under-kept-cover")
+    w.publish(h)
+    w.withdraw(h)
+    w.publish(x)
+
+
+def under_marked_earlier(w):
+    """Section 1, Withdrawn (b), counted as if no review were marked (kills
+    `withdraw-counts-other-marks`, whose review left out is on no course ending on the
+    commit's tree): Y on L reviewed in full (p); X and Z on Y, each read as a delta
+    continuing p; H on X read as a delta from X's tree. Z is withdrawn first, which takes p.
+    Then H is published and withdrawn: its set is H's delta, X's delta and p, as it would
+    be with nothing marked."""
+    y = w.change(w.base, "Y", {"work": "marked-earlier-y"})
+    p = w.review(y)
+    x = w.change(y, "X", {"more": "marked-earlier-x"})
+    w.review(x, after=p)
+    z = w.change(y, "Z", {"side": "marked-earlier-z"})
+    w.review(z, after=p)
+    h = w.change(x, "H", {"top": "marked-earlier-h"})
+    w.review(h, start=x)
+    w.mark("under-marked-earlier")
+    w.publish(z)
+    w.withdraw(z)
+    w.publish(h)
+    w.withdraw(h)
+
+
+def publish_across_merge(w, stray):
+    """Section 1, What is refused, the shape `delta-across-merge` and no wider (the read of
+    dd87f70, S2): P1 on L reviewed in full (r1); main moves; M, a clean merge of main into
+    P1; H on M reviewed as a delta from M's tree (the cure) and, with `stray`, also as a
+    delta continuing r1 across the merge. The evidence through the cure is complete, so H
+    is published, the stray course or not."""
+    p1 = w.change(w.base, "P1", {"work": "publish-across-p1"})
+    r1 = w.review(p1)
+    tip = w.on_main({"other": "publish-across-main"})
+    m = w.clean(p1, tip, "merge main")
+    h = w.change(m, "H", {"more": "publish-across-h"})
+    w.review(h, start=m)
+    if stray:
+        w.review(h, after=r1)
+    w.mark("publish-across-merge" + ("-stray" if stray else ""))
+    w.publish(h)
+
+
 def revert_in_course(w):
     """Section 1, Withdrawn (b), a course taken whole (the read of bfca75d, S2): A on L
     reviewed in full (r0); A2 on A changes the work and adds a file, a delta d1 after r0;
@@ -1676,7 +1972,8 @@ NINTH_PASS = {
     "older-success": lambda w: older_success(w, False),
     "older-success-off-history": lambda w: older_success(w, True),
     "open-head-moved-no-url": lambda w: moved_withdraw(w, True, False, True, nourl=True),
-    "cut-moved-contest": lambda w: moved_withdraw(w, True, False, True, cut=True, names=None),
+    "cut-moved-contest": lambda w: moved_withdraw(w, True, False, True, cut=True, names=None,
+                                                  window="failure"),
 }
 # The read of 2ad6d9e: fixed cases that pin a judgment the range need not draw.
 FIX2_PASS = {
@@ -1686,11 +1983,31 @@ FIX2_PASS = {
 }
 # The read of bfca75d: where a course can start, a course taken whole, and an open head
 # with two successes that name two bases (drawn too).
+# The read of dd87f70: fixed cases (not drawn).
+FIX4_PASS = {
+    "rd4-two-contests": two_contests,
+    "rd4-kept-then-publish": kept_then_publish,
+    "rd4-second-withdraw-stale": second_withdraw,
+    "rd4-after-list-A": lambda w: moved_withdraw(w, True, False, True, cut=True,
+                                                 names="now", window="list"),
+    "rd4-after-list-L": lambda w: moved_withdraw(w, True, False, True, cut=True,
+                                                 names="start", window="list"),
+    "rd4-two-deltas": two_deltas,
+    "rd4-two-deltas-stacked": two_deltas_stacked,
+    "rd4-stray-publish-only": lambda w: publish_across_merge(w, True),
+    "rd4-nostray-publish-only": lambda w: publish_across_merge(w, False),
+    "rd4-twins-under-merge": twins_under_merge,
+    "rd4-twin-integrations": twin_integrations,
+    "rd4-twins-under-course-from-above": twins_under_course_from_above,
+    "rd4-reviewed-twice-under": reviewed_twice_under,
+    "rd4-under-kept-cover": under_kept_cover,
+    "rd4-under-marked-earlier": under_marked_earlier,
+}
 FIX3_PASS = {
     "rd3-contest-names-A": lambda w: moved_withdraw(w, True, False, True, cut=True,
-                                                    names="now"),
+                                                    names="now", window="failure"),
     "rd3-contest-names-L": lambda w: moved_withdraw(w, True, False, True, cut=True,
-                                                    names="start"),
+                                                    names="start", window="failure"),
     "rd3-stray-delta": lambda w: stray_delta(w, False),
     "rd3-stray-delta-first": lambda w: stray_delta(w, True),
     "rd3-delta-across-merge": delta_across_merge,
@@ -1712,6 +2029,10 @@ NINTH_DRAWN = (
     lambda w: moved_withdraw(w, True, False, True, nourl=True),
     lambda w: moved_withdraw(w, True, False, True, cut=True),
     two_named_bases,
+    # The race of Cut off, then run again, in both windows, with the success naming G's
+    # merge base now after the merge back (the read of dd87f70, F1).
+    lambda w: moved_withdraw(w, True, False, True, cut=True, names="now", window="failure"),
+    lambda w: moved_withdraw(w, True, False, True, cut=True, names="now", window="list"),
 )
 
 
@@ -1723,7 +2044,7 @@ CASES = {
     "copy-review": lambda w: retract(w, "other-clone"),
     "clone-driver": lambda w: conflict(w, driver=True),
     **ADDITIONS, **THIRD_PASS, **FOURTH_PASS, **FIFTH_PASS, **SIXTH_PASS, **SEVENTH_PASS,
-    **EIGHTH_PASS, **NINTH_PASS, **FIX2_PASS, **FIX3_PASS,
+    **EIGHTH_PASS, **NINTH_PASS, **FIX2_PASS, **FIX3_PASS, **FIX4_PASS,
     "shallow-side": lambda w: shallow_side(w, False),
     "shallow-side-whole": lambda w: shallow_side(w, True),
 }

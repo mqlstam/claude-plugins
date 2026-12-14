@@ -274,12 +274,17 @@ def exercise(name, build, rule, reader_shift=0, cut=None, cure=None):
 
 
 def differences(uncut, cut):
-    """Section 1, Cut off, then run again: what the rerun left that the uncut call did not."""
-    (first, (verdicts, marks)), (again, (verdicts2, marks2)) = uncut, cut
+    """Section 1, Cut off, then run again: what the rerun left that the uncut call did not.
+    Its one exception, the race the statuses cannot settle: on an open head another
+    caller's `success` raced the call, one end is the call's `failure` and the other that
+    `success` the newest, where *Afterwards* lets it stand (`World.standing`'s ends)."""
+    (first, (verdicts, marks, ends)), (again, (verdicts2, marks2, ends2)) = uncut, cut
     found = []
     if first != again:
         found.append(f"answered {again} where the uncut call answered {first}")
     for commit_id in sorted(verdicts.keys() | verdicts2.keys()):
+        if {ends.get(commit_id), ends2.get(commit_id)} == {"failure", "success"}:
+            continue
         if verdicts.get(commit_id) != verdicts2.get(commit_id):
             found.append(f"left {verdicts2.get(commit_id)!r} the newest verify/verdict on "
                          f"{commit_id[:10]}, the uncut call {verdicts.get(commit_id)!r}")

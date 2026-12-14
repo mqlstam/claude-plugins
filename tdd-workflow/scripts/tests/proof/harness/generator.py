@@ -243,11 +243,14 @@ FAMILIES = [
 # commit off its history or an id no clone holds; the read of 2ad6d9e: a delta from the
 # moved base, an older success under a newer one that names none, an open head whose
 # newest success names none, cut off with that success landing over its failure; the
-# read of bfca75d: a head on two successes naming two bases). Every world from 0 also
+# read of bfca75d: a head on two successes naming two bases; the read of dd87f70: the
+# race of a cut-off withdrawal with another caller's success naming the head's merge base
+# now, after its failure and after its list read). Every world from 0 also
 # draws, apart from its history, its default branch's name, the repository's name, other
-# contexts' statuses and wrong labels; from 491 also the default branch's rules (RULES)
-# and a skewed clock (SKEWED). From 741 the rules are governed or hidden, where `publish`
-# posts what a success names, except in the histories where the rules change.
+# contexts' statuses and wrong labels; from 491 also the default branch's rules (RULES),
+# a skewed clock (SKEWED) and deltas and full reviews read twice (TWINS). From 741 the
+# rules are governed or hidden, where `publish` posts what a success names, except in the
+# histories where the rules change.
 SEVENTH = 673
 EIGHTH = SEVENTH + 2 * len(SEVENTH_PASS)
 NINTH = EIGHTH + 2 * len(EIGHTH_PASS)
@@ -262,6 +265,13 @@ WEIGHTS = {"governed": 7, "hidden": 1, "no-queue": 1, "always": 1, "exempt": 1}
 # Section 5, S2: the share of worlds from 491 whose clock is skewed. A quarter puts some in
 # every shard while most worlds keep the plain history their families were written on.
 SKEWED = 0.25
+
+# Section 1, Withdrawn (b), the read of dd87f70 (F2): the share of READY deltas continuing a
+# review that a world from 491 reads twice (`World.twins`), and, from its own stream, the
+# share of READY full reviews it makes twice (`World.full_twins`: a commit under a withdrawn
+# one covered two ways, the builder's probe at 8803365). A quarter, as SKEWED: some in
+# every shard while most reviews keep the history their families were written on.
+TWINS = 0.25
 
 
 def generate(w):
@@ -338,6 +348,10 @@ def generate(w):
         w.server.governance = kind
         if kind != "governed":
             w.mark("rules-" + kind)
+    # From 491 a world also reads some of its deltas and full reviews twice (TWINS).
+    if w.seed >= RULES:
+        w.twins = (random.Random(f"twins/{w.seed}"), TWINS)
+        w.full_twins = (random.Random(f"full-twins/{w.seed}"), TWINS)
     # From 491 a world may also draw a skewed clock (SKEWED): main takes a commit dated after
     # its descendants before the work, and after it a head that reaches that commit apart
     # from its merge base is published.

@@ -147,6 +147,9 @@ class Server:
         self.after_post = None
         # Every request the rule makes, as (actor, method), in order.
         self.requests = []
+        # Each read of the open heads' list: who read it, and how many status events had
+        # been recorded when it was read (section 1, Cut off, then run again).
+        self.listed = []
         # The cut-off class: [actor, method, occurrences still to pass, mode] of the request
         # that fails, counted from when it was armed. A POST fails "unrecorded", "lost"
         # (recorded, and its answer lost) or refused, per caller or per commit; any other
@@ -398,6 +401,7 @@ class Server:
         commits than the query lists) it is the last commit listed, here the head's first
         parent when the pull request has another commit of its own."""
         self.request("open_heads")
+        self.listed.append((self.actor, len(self.status_events)))
         heads = []
         for pr in self.open():
             listed = pr["head"]

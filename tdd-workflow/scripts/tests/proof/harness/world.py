@@ -1,19 +1,20 @@
 """Build real commits and honest review inputs. Keep the labels outside the rule."""
 
 import hashlib
+import itertools
 import json
 import os
 import random
 import re
 import threading
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from oracle import (KINDS, PROPERTIES, Red, Review, answered_posts, contested, described,
-                    explain, final, landed_after_failure, landing, posts_of,
-                    published_where, put_back_refused,
-                    refused_first, refused_report, rejected_left_out, shown,
-                    unconfirmed_holds)
+                    explain, final, given_failure, landing, posts_of, published_where,
+                    put_back_refused, refused_first, refused_report, rejected_left_out, shown,
+                    status_key, unconfirmed_holds)
 from server import (REFUSALS, NotFound, Refused, Server, Unread, between, blobs, exists, git,
                     invoke, merge, tree)
 
@@ -62,6 +63,15 @@ NAMES = ("o/r", "EndoxiaBV/claude-plugins", "acme/widgets", "Org-9/repo.name")
 # slop) past the last one it must show, and eight outnumber that with room to spare.
 LATE = "2002-02-03T04:05:06Z"
 EARLY = 8
+
+
+@dataclass(frozen=True)
+class Level:
+    """What counts for one commit at a base (`World.course_level`)."""
+    base: str
+    courses: list
+    parts: set
+    nexts: list
 
 
 def cuts(methods, seed):
@@ -158,6 +168,15 @@ class World:
         self.backs = []
         # The set each `withdraw` call still running takes, by the clone it runs in.
         self.inflight = {}
+        # The `withdraw` calls running, outermost first: what the calls made inside each
+        # (another session's, between two of its requests) marked and failed, so that each
+        # is judged by what it wrote itself.
+        self.calls = []
+        # Section 1, Cut off, then run again, its one exception: by open head, the
+        # `success`es another caller put there after a `withdraw` read the list of open
+        # heads and before its readback of the head ended (by status key: whether
+        # Afterwards lets it stand), and who that `withdraw`'s caller is.
+        self.races = {}
         # Who read each review, and the marker files `withdraw` calls wrote (section 4: no
         # other call writes into a clone).
         self.readers = {}
@@ -165,6 +184,13 @@ class World:
         # Section 1, Ended: the harness writes a request's `reread` field wrongly as well as
         # rightly, drawn apart from the history.
         self.label_rand = random.Random(f"labels/{self.label}")
+        # Section 1, Withdrawn (b): with `twins` (the generator's draw, a share of TWINS)
+        # a READY delta that continues a review is read a second time, the same change
+        # continuing the same review (VERIFY's read run again; the read of dd87f70, F2).
+        # With `full_twins` a READY full review is made a second time, so a commit under a
+        # withdrawn one can be covered two ways (the builder's probe at 8803365).
+        self.twins = None
+        self.full_twins = None
         # Clones hold receipts. Every path the rule can be called through reaches one
         # clone (section 2, Clones): the clone itself, a linked worktree of it, a symbolic
         # link to either, or its git directory read as a bare repository. `doors` lists a
@@ -552,6 +578,21 @@ class World:
         self.mark(kind, verdict)
         if self.home[repo] != self.dev:
             self.mark("second-clone-review")
+        twins, self.twins = self.twins, None
+        full, self.full_twins = self.full_twins, None
+        try:
+            if (twins and kind == "delta" and after and not reread and verdict == "READY"
+                    and twins[0].random() < twins[1]):
+                self.review(head, verdict, after=after, start=start, repo=repo,
+                            old_format=old_format)
+                self.mark("twin-delta")
+            elif (full and kind == "full" and verdict == "READY"
+                    and full[0].random() < full[1]):
+                self.review(head, verdict, repo=repo, old_format=old_format)
+                self.mark("twin-full")
+        finally:
+            self.twins = twins
+            self.full_twins = full
         return rid
 
     def red(self, why, prop):
@@ -614,7 +655,15 @@ class World:
         if withdrawal:
             for head in sorted(p["head"] for p in self.server.open()
                                if p["verdict"] == "success"):
-                judged = self.judged_open(head, before)
+                newest = self.server.newest(head)
+                statuses = before
+                if status_key(newest) in self.races.get(head, {}).get("keys", {}):
+                    # A success another caller raced a `withdraw` with (`raced`) is judged
+                    # as Afterwards judges it: from the statuses before the call, with it
+                    # the newest (the call that read it judged the head with it).
+                    statuses = {c: list(s) for c, s in (before or {}).items()}
+                    statuses.setdefault(head, []).insert(0, newest)
+                judged = self.judged_open(head, statuses)
                 if judged is None or self.missing_at(None, head, judged, set()):
                     continue
                 missing = self.missing_at(None, head, judged, self.withdrawn)
@@ -964,7 +1013,10 @@ class World:
             kinds.add(lacking)
         if self.several_bases(repo, head):
             kinds.add("several-bases")
-        if self.across_merge(repo, head):
+        stray = self.across_merge(repo, head)
+        if stray and result.missing([r for r in everything if r.id not in stray], set()):
+            # Only where the stray courses are what the evidence lacks without (the read of
+            # dd87f70, S2): a head that also holds the cure's delta is not in that shape.
             kinds.add("delta-across-merge")
         if head in self.rewritten:
             kinds.add(self.rewritten[head])
@@ -991,15 +1043,15 @@ class World:
         return off
 
     def across_merge(self, repo, head):
-        """Section 1, What is refused: a course of this place that ends on the head's tree
-        has a link that starts at the tree of a commit between the base R names and the
-        head that a merge of the default branch into the work left below the base (its merge
-        base with the base has not the base's tree): a delta that continues a review from
-        before that merge, which `covers`' rule 1b cannot start from. Its cure is a delta
-        from the merge."""
+        """Section 1, What is refused: the reviews of this place's courses that end on the
+        head's tree, from a link that starts at the tree of a commit between the base R
+        names and the head that a merge of the default branch into the work left below the
+        base (its merge base with the base has not the base's tree) to the course's end: a
+        delta that continues a review from before that merge, which `covers`' rule 1b
+        cannot start from, and what continues it. Its cure is a delta from the merge."""
         bases = git(self.remote, "merge-base", "--all", self.server.tip, head).split()
         if len(bases) != 1:
-            return False
+            return set()
         origin = git(self.remote, "rev-parse", bases[0] + "^{tree}")
         below = set()
         for c in between(self.remote, bases[0], head):
@@ -1008,7 +1060,13 @@ class World:
                     self.remote, "rev-parse", forked[0] + "^{tree}") == origin):
                 below.add(git(self.remote, "rev-parse", c + "^{tree}"))
         mine = git(self.remote, "rev-parse", head + "^{tree}")
-        return any(r.base in below for course in self.course_list(repo, mine) for r in course)
+        stray = set()
+        for course in self.course_list(repo, mine):
+            # From the end back: the earliest link that starts below, and every later one.
+            starts = [i for i, r in enumerate(course) if r.base in below]
+            if starts:
+                stray.update(r.id for r in course[:max(starts) + 1])
+        return stray
 
     def tells_several(self, repo, head):
         """Section 1, No success the gate can never take: the head has several merge bases
@@ -1192,41 +1250,126 @@ class World:
         rests = self.rests_on(repo, head, base)
         return changes.missing([r for r in self.reviews.values() if r.id in rests], gone)
 
-    def needed(self, repo, head):
-        """Section 1, Withdrawn (b), from the world: what the commit's success needs,
-        counted as if no review were marked (what a withdrawal takes does not depend on the
-        withdrawals before it), the union over the bases it is judged at (`judged_at`). At
-        each, the courses of reviews of this place that its evidence may rest on there
-        (`rests_on`); of those, every review some evidence for what the commit shows over
-        that base uses, round after round while evidence remains (each course, where there
-        are several), with every link of each course one of them is in; and with each review
-        a re-read settled, the re-read. A course that ends on another tree is not among
-        them: it was shown and ended READY apart."""
+    def takes(self, repo, head):
+        """Section 1, Withdrawn (b), from the world: every set the commit's withdrawal may
+        take, counted as if no review were marked (what a withdrawal takes does not depend on
+        the withdrawals before it). At each base it is judged at (`judged_at`), what its
+        coverage there used (`used_at`), the bases apart and joined; every course counted
+        there that ends on its own tree, where it has changes; then the commits under it in
+        turn (`in_turn`); and with each review a re-read settled, the re-read. More than one
+        where the commit's evidence can be shown more than one way: which way `covers` takes
+        is the rule's, and any of them is the set."""
         if not exists(self.remote, head):
-            return set()
+            return [frozenset()]
         place = self.place(repo)
         pool = [r for r in self.reviews.values()
                 if self.made[r.id] == place and r.id not in self.placeless]
-        needed = set()
+        levels, entered, used = {}, set(), []
         for base in self.judged_at(repo, head):
-            changes = shown(self.remote, base, head)
-            courses = self.counted_courses(repo, head, base)
-            counted = set().union(*courses)
-            at = set()
-            while changes.changes:
-                used = changes.used([r for r in pool if r.id in counted], at)
-                if not used:
-                    break
-                at |= used
-            # A course is taken whole: also a link whose change the commit no longer shows
-            # (one that reverted an earlier link), as `covers` used every link of it.
-            needed |= at.union(*(course for course in courses if course & at))
-        for r in pool:
-            earlier = self.reviews.get(r.continued)
-            if (earlier and earlier.id in needed and earlier.verdict == "NEEDS_FIX"
-                    and r.rereads(earlier)):
-                needed.add(r.id)
-        return needed
+            here = self.course_levels(repo, head, base)
+            levels.update(here)
+            used.append(self.used_at(repo, head, base, here))
+            if shown(self.remote, base, head).changes:
+                entered.add((head, base))
+        found = set()
+        for ways in itertools.product(*used):
+            taken = self.in_turn(repo, levels, entered, frozenset().union(*ways))
+            for r in pool:
+                earlier = self.reviews.get(r.continued)
+                if (earlier and earlier.id in taken and earlier.verdict == "NEEDS_FIX"
+                        and r.rereads(earlier)):
+                    taken.add(r.id)
+            found.add(frozenset(taken))
+        return sorted(found, key=sorted)
+
+    def used_at(self, repo, head, base, levels):
+        """Section 1, Withdrawn (b), at one base: what the commit's coverage there used, one
+        way it can be shown after another until it is shown no more, every way it may go (a
+        commit under it reviewed twice is covered by either review). A way is a least set of
+        unmarked parts of the courses counted there (`course_level`) whose evidence shows
+        what the commit shows over the base."""
+        counted = set().union(*(course for level in levels.values()
+                                for course in level.courses))
+        changes = shown(self.remote, base, head)
+        reviews = self.in_order(counted)
+        parts = sorted({part for level in levels.values() for part in level.parts}, key=sorted)
+        ends, seen = set(), set()
+
+        def ways(marks):
+            free = [part for part in parts if not part & marks]
+            found = []
+            for size in range(1, len(free) + 1):
+                for chosen in itertools.combinations(free, size):
+                    rids = frozenset().union(*chosen)
+                    if not any(way <= rids for way in found) and not changes.missing(
+                            self.in_order(rids), set()):
+                        found.append(rids)
+            return [way for way in found if not any(other < way for other in found)]
+
+        def loop(marks):
+            if marks in seen:
+                return
+            seen.add(marks)
+            found = (ways(marks) if changes.changes and not changes.missing(reviews, marks)
+                     else [])
+            if not found:
+                ends.add(marks)
+            for way in found:
+                loop(marks | way)
+
+        loop(frozenset())
+        return ends
+
+    def in_turn(self, repo, levels, entered, marks):
+        """Section 1, Withdrawn (b): to what the coverage used, every course of the commit's
+        own tree at each base where it has changes (`entered`); and every course of each
+        commit under one taken that its evidence starts from, where what the withdrawal
+        takes leaves that commit uncovered at its own merge base with the base, counted
+        with no marks but these, again and again until no more is taken. A commit under it
+        that keeps a cover of its own keeps it."""
+        marks = set(marks)
+        for key in entered:
+            marks.update(*levels[key].courses)
+        taken, grew = set(entered), True
+        while grew:
+            grew = False
+            for key in sorted(taken):
+                for under in levels[key].nexts:
+                    if under in taken or under not in levels:
+                        continue
+                    commit, base = under
+                    rests = set().union(*self.counted_courses(repo, commit, base))
+                    if not shown(self.remote, base, commit).missing(
+                            self.in_order(rests), marks):
+                        continue
+                    taken.add(under)
+                    marks.update(*levels[under].courses)
+                    grew = True
+        return marks
+
+    def in_order(self, rids):
+        """These reviews in the order they were made: the evidence joins a link to the one
+        it continues only after that one (`evidence`)."""
+        return [r for r in self.reviews.values() if r.id in rids]
+
+    def chosen(self, repo, head, takes, marks, answered=None):
+        """Which of the sets a withdrawal may take (`takes`) this call took: the first that
+        holds what it marked and, when it answered `withdrawn` (`answered`, the ids it
+        named), that its answer names (a re-read outside the commit's own courses is taken
+        with the review it settled, named or not: `loose`); else the first that holds what
+        it marked; else the one it marked least outside of."""
+        whole = [take for take in takes if marks <= take and (
+            answered is None or take - self.loose(repo, head, take) <= answered <= take)]
+        held = [take for take in takes if marks <= take]
+        return (whole or held or [min(takes, key=lambda take: len(marks - take))])[0]
+
+    def loose(self, repo, head, take):
+        """Section 1, Ended: a re-read has no place without the NEEDS_FIX it settled, so one
+        outside the commit's own courses is withdrawn with that review, marked or not."""
+        own = self.courses(repo, {git(self.remote, "rev-parse", head + "^{tree}")})
+        return {r.id for r in self.reviews.values() if r.id in take and r.id not in own
+                and r.continued in take and self.reviews[r.continued].verdict == "NEEDS_FIX"
+                and r.rereads(self.reviews[r.continued])}
 
     def rests_on(self, repo, commit, base):
         """Section 1, Withdrawn (b): the reviews of this place (of every place, with `repo`
@@ -1234,62 +1377,84 @@ class World:
         there (`counted_courses`)."""
         return set().union(*self.counted_courses(repo, commit, base))
 
-    def counted_courses(self, repo, commit, base, seen=None):
+    def counted_courses(self, repo, commit, base):
         """Section 1, Withdrawn (b): the courses of reviews of this place (of every place,
         with `repo` None) a commit's success may rest on at `base`, each as the set of its
-        counted links: every course that ends on its own tree, from its earliest link that
-        starts where coverage at that base can start, at the base's own tree or at the tree
-        of a commit above the base (one between the base and the commit whose merge base
-        with the base has the base's tree, where `covers`' rule 1b starts a chain; a commit
-        a merge of the default branch into the work left below the base is not one). A
-        course from anywhere else showed another change: a full review made at L showed
-        L..H, not what H shows over A after a merge back moved its base to A, while a delta
-        from A's tree counts at A. An integration review counts as it starts. And, where its
-        evidence starts from a commit under it, that commit's in turn, at that commit's own
-        merge base with the base (as `covers` judges it): the commit whose tree the counted
-        part of a course of its own starts from (a delta from a commit under it); with no
-        course of its own, the commit under it with its tree (nothing changed since); and
-        for a merge with no review of its own or with an integration review, its parents
-        above the base (a clean merge of the default branch rests on the review of the
-        commit it merged onto)."""
-        seen = set() if seen is None else seen
-        seen.add(commit)
+        counted links, of the commit and of each commit under it its evidence starts from
+        (`course_levels`)."""
+        return [course for level in self.course_levels(repo, commit, base).values()
+                for course in level.courses]
+
+    def course_levels(self, repo, commit, base, seen=None):
+        """Section 1, Withdrawn (b): for the commit and each commit under it its evidence
+        starts from, each at its own merge base with the base (as `covers` judges it), what
+        counts there (`course_level`), by (commit, base)."""
+        seen = {} if seen is None else seen
+        level = seen[(commit, base)] = self.course_level(repo, commit, base)
+        for under in level.nexts:
+            if under not in seen:
+                self.course_levels(repo, *under, seen)
+        return seen
+
+    def course_level(self, repo, commit, base):
+        """Section 1, Withdrawn (b): what counts for one commit at `base`. Its courses:
+        every course that ends READY on its own tree, from its earliest link that starts
+        where coverage at that base can start, at the base's own tree or at the tree of a
+        commit above the base (one between the base and the commit whose merge base with the
+        base has the base's tree, where `covers`' rule 1b starts a chain; a commit a merge
+        of the default branch into the work left below the base is not one), never at its
+        own tree (that link shows no change). A course from anywhere else showed another
+        change: a full review made at L showed L..H, not what H shows over A after a merge
+        back moved its base to A, while a delta from A's tree counts at A. An integration
+        review of a merge of the default branch counts from the tree of git's merge of its
+        parents. Its parts: each part of such a course from a link that
+        starts there to its end (a chain `covers` can use on its own). And the commits under
+        it its evidence starts from, each with its merge base with the base: each commit
+        above the base whose tree a part starts from or that has its tree (rule 1b), and the
+        first parent of a merge of the default branch (rules 2 and 3: a clean merge rests on
+        the review of the commit it merged onto)."""
         mine = git(self.remote, "rev-parse", commit + "^{tree}")
         origin = git(self.remote, "rev-parse", base + "^{tree}")
         under = [c for c in between(self.remote, base, commit) if c != commit]
         trees = {}
-        for c in reversed(under):
+        for c in under:
             forked = git(self.remote, "merge-base", "--all", c, base).split()
             if len(forked) == 1 and git(self.remote, "rev-parse", forked[0] + "^{tree}") == origin:
-                trees[git(self.remote, "rev-parse", c + "^{tree}")] = c
-        found, own, starts = [], set(), set()
+                trees.setdefault(git(self.remote, "rev-parse", c + "^{tree}"), []).append(
+                    (c, forked[0]))
+        parents = git(self.remote, "rev-list", "--parents", "-1", commit).split()[1:]
+        merged = None
+        if len(parents) == 2 and invoke(self.remote, "merge-base", "--is-ancestor",
+                                        parents[1], base, codes=(0, 1)).returncode == 0:
+            # A merge of the default branch: its integration reviews start at the tree of
+            # git's merge of its parents.
+            merged = merge(self.remote, *parents)[0]
+        courses, parts, starts = [], set(), {mine}
         for course in self.course_list(repo, mine):
+            if course[0].verdict != "READY":
+                # A course that ended NEEDS_FIX on the tree shows nothing (its re-read, a
+                # course of its own, joins it).
+                continue
             # From its end back to the earliest link that starts where coverage here can:
             # a delta from A's tree counts at A, the full review of A at L before it does not.
             counted = 0
             for length, r in enumerate(course, 1):
-                if (r.base == origin or r.base in trees
-                        or self.kinds.get(r.id) == "integration"):
+                if self.kinds.get(r.id) == "integration":
+                    starts_here = merged is not None and r.base == merged
+                else:
+                    starts_here = r.base != mine and (r.base == origin or r.base in trees)
+                if starts_here:
                     counted = length
+                    parts.add(frozenset(link.id for link in course[:length]))
+                    starts.add(r.base)
             if counted:
-                found.append(frozenset(r.id for r in course[:counted]))
-                own |= found[-1]
-                starts.add(course[counted - 1].base)
-        nexts = [trees[t] for t in starts if t in trees]
-        if not own and mine in trees:
-            # Nothing changed since a commit under it: its evidence is that commit's.
-            nexts.append(trees[mine])
-        if not own or any(self.kinds.get(rid) == "integration" for rid in own):
-            parents = git(self.remote, "rev-list", "--parents", "-1", commit).split()[1:]
-            if len(parents) > 1:
-                nexts += [p for p in parents if p in under]
-        for c in nexts:
-            # A commit under it is covered at its own merge base with the base (`covers`:
-            # the first parent of a clean merge of main at the base it forked from).
-            under_base = git(self.remote, "merge-base", "--all", c, base).split()
-            if c not in seen and len(under_base) == 1:
-                found += self.counted_courses(repo, c, under_base[0], seen)
-        return found
+                courses.append(frozenset(r.id for r in course[:counted]))
+        nexts = [u for t in sorted(starts) for u in trees.get(t, ())]
+        if merged is not None:
+            forked = git(self.remote, "merge-base", "--all", parents[0], base).split()
+            if len(forked) == 1 and (parents[0], forked[0]) not in nexts:
+                nexts.append((parents[0], forked[0]))
+        return Level(base, courses, parts, nexts)
 
     def course_list(self, repo, end):
         """The courses of reviews of this place (of every place, with `repo` None) that end
@@ -1334,29 +1499,32 @@ class World:
 
     def withdraw(self, head, *, repo=None):
         """`withdraw` from a clone, judged: what it must withdraw is computed from the
-        world (`needed`), never named by the history."""
+        world (`takes`), never named by the history."""
         repo = self.door(repo or self.dev)
         place = self.place(repo)
         held = exists(self.remote, head)
         unread = self.server.unread
         before = self.markers(repo)
-        needed = self.needed(repo, head)
+        takes = self.takes(repo, head)
         # What earlier withdrawals took, before this call (section 1, Withdrawn (b)).
         prior = self.withdrawn.union(*self.pending.values())
+        # And what the calls running around this one had marked of theirs.
+        taken = self.taken()
         start = len(self.server.status_events)
         actor = self.server.actor
-        self.inflight[repo] = needed
+        # While the call runs, a mark it wrote of any set it may take is taken (`taken`).
+        self.inflight[repo] = frozenset().union(*takes)
         before_call = self.before_call()
+        listed = len(self.server.listed)
+        frame = dict(marked=set(), failed=set())
+        self.calls.append(frame)
         try:
             answer = self.ask("withdraw", repo, head, "review retracted", self.server,
                               machine=place[0])
         finally:
             del self.inflight[repo]
+            self.calls.pop()
         events = self.server.status_events[start:]
-        # Section 1, Withdrawn (a): a `success` another poster put on an open head after the
-        # call's `failure` there is judged as one that landed just before the call.
-        landed = landed_after_failure(events, actor, head)
-        before_call = self.landed_before(before_call, landed)
         self.outcomes.append(("withdraw", repo.name, head, answer["outcome"],
                               *(tuple(answer.get(key) or ())
                                 for key in ("marked", "failed", "kept", "not_judged"))))
@@ -1379,8 +1547,26 @@ class World:
             elif not interrupted and answer["outcome"] != "withdrawn":
                 self.red(f"withdraw {head[:10]} answered {answer['outcome']} instead of "
                          "withdrawn", "withdrawn-a")
+        if answer["outcome"] in ("withdrawn", "unconfirmed"):
+            # Section 1, Withdrawn (a): the call posts again on every commit it failed, over
+            # whatever `success` it reads back there and whatever that `success` names.
+            for other in sorted(given_failure(events, actor) - {head} - interrupted):
+                reads = [e for e in events if e.action == "read" and e.actor == actor
+                         and e.commit == other]
+                if reads and reads[-1].state == "success" and (
+                        self.server.verdict(other) != "failure"):
+                    self.red(f"withdraw {head[:10]} gave failure to {other[:10]} and left "
+                             "another poster's success over it standing at its readback",
+                             "withdrawn-a")
         present = self.markers(repo)
-        marked = present - before
+        # What a `withdraw` made inside this one (another session's) wrote is its own.
+        marked = present - before - frame["marked"]
+        # Which of the sets the withdrawal may take the call took (`chosen`): judged by it,
+        # and counted as withdrawn when the call ends `withdrawn`.
+        needed = self.chosen(repo, head, takes, marked | set(answer["marked"]),
+                             set(answer["marked"]) if answer["outcome"] == "withdrawn"
+                             else None)
+        self.raced(repo, head, actor, start, listed, events, before_call, prior | needed)
         if opened and (marked or answer["marked"]):
             self.red(f"withdraw {head[:10]} had its first post refused, yet marked "
                      + ",".join(sorted(marked | set(answer["marked"]))), "withdrawn-a")
@@ -1392,22 +1578,11 @@ class World:
         if answered and not marked <= set(answer["marked"]) <= present:
             self.red(f"withdraw {head[:10]} answered marked={sorted(answer['marked'])} "
                      f"({answer['outcome']}) but wrote {sorted(marked)}", "report")
-        given = {e.commit for e in answered_posts(events, actor) if e.state == "failure"}
-        # A head whose readback left another poster's success standing moves from `failed`
-        # to `kept` or to the heads not judged here (section 1, Withdrawn (a)).
-        standing = {c for c in landed if self.server.verdict(c) == "success"}
-        unlisted = given - set(answer["failed"])
-        if answered and unlisted - standing:
+        given = given_failure(events, actor)
+        if answered and not given <= set(answer["failed"]):
             self.red(f"withdraw {head[:10]} ({answer['outcome']}) gave failure to "
-                     + ",".join(c[:10] for c in sorted(unlisted - standing))
+                     + ",".join(c[:10] for c in sorted(given - set(answer["failed"])))
                      + " without listing it in failed", "report")
-        loose = unlisted & standing - set(answer.get("kept") or ()) - set(
-            answer.get("not_judged") or ())
-        if answered and loose:
-            self.red(f"withdraw {head[:10]} ({answer['outcome']}) gave failure to "
-                     + ",".join(c[:10] for c in sorted(loose)) + ", where another poster's "
-                     "success then stood, without listing it in failed, kept or not_judged",
-                     "report")
         if answered:
             for why in refused_report("withdraw", head, events, actor, answer):
                 self.red(why, "report")
@@ -1430,9 +1605,12 @@ class World:
         self.events.append(f"{place[0]}/{repo.name} withdraw {head[:8]} "
                            f"{answer['outcome']} {details}")
         self.mark("withdrawal")
+        if self.calls:
+            # Made inside another `withdraw` (another session's): what it wrote is its own.
+            self.calls[-1]["marked"] |= marked | frame["marked"]
+            self.calls[-1]["failed"] |= set(answer["failed"]) | frame["failed"]
         if answered:
-            self.nothing_more(repo, head, answer, marked, needed, prior, before_call)
-            self.read_back(repo, head, events, actor, landed, needed | prior, before_call)
+            self.nothing_more(repo, head, answer, marked, needed, takes, prior, before_call)
         own = {rid for rid in marked if self.made.get(rid) == place} & needed
         if answer["outcome"] == "withdrawn":
             self.mark("withdrawn")
@@ -1443,7 +1621,9 @@ class World:
                 self.mark("withdrawal-completes-earlier")
             self.withdrawn |= needed | self.pending.pop(place, set())
             self.check("after withdrawal", withdrawal=True, before=before_call)
-            self.kept(repo, answer["kept"], before_call)
+            # A head a `withdraw` made inside this one failed afterwards was kept here.
+            self.kept(repo, [h for h in answer["kept"] if h not in frame["failed"]],
+                      before_call, gone=taken | needed)
         elif own and answer["outcome"] in ("unread", "unconfirmed"):
             # Section 1, A withdrawal is completed by the next one: what this call marked of
             # what it takes.
@@ -1451,33 +1631,32 @@ class World:
             self.mark("withdrawal-left-marks")
         return answer
 
-    def nothing_more(self, repo, head, answer, marked, needed, prior, before):
+    def nothing_more(self, repo, head, answer, marked, needed, takes, prior, before):
         """Section 1, Withdrawn (b), judged both ways: a mark the call writes is a review of
-        the set the commit's withdrawal takes (`needed`), and `marked` names that set when
-        the call ended `withdrawn`; a commit it fails is the named one or needs a review
-        withdrawn here (of that set, or of an earlier withdrawal's: afterwards no open head
-        keeps a success that needs a withdrawn review); an open head that keeps its cover
-        here without them is in `kept`, when the open heads are asked for: only when this
-        clone holds a mark (the design's section 8: in a clone with none no head can lose
-        its cover). Each open head is judged at the base its statuses before the call give
-        (`judged_open`), by this place's reviews in the courses counted there
-        (`missing_at`), on a head with no conflict and nothing this clone lacks (else the
-        rule cannot judge it and nothing is owed)."""
+        a set the commit's withdrawal may take (`takes`), all of them of one, and `marked`
+        names that set (`needed`, the one `chosen`) when the call ended `withdrawn`; a
+        commit it fails is the named one or needs a review withdrawn here (of that set, or of
+        an earlier withdrawal's: afterwards no open head keeps a success that needs a
+        withdrawn review); an open head that keeps its cover here without them is in `kept`,
+        when the open heads are asked for: only when this clone holds a mark (the design's
+        section 8: in a clone with none no head can lose its cover). Each open head is
+        judged at the base its statuses before the call give (`judged_open`), by this
+        place's reviews in the courses counted there (`missing_at`), on a head with no
+        conflict and nothing this clone lacks (else the rule cannot judge it and nothing is
+        owed)."""
         over = (marked | set(answer["marked"])) - needed
         if over:
             self.red(f"withdraw {head[:10]} marked {', '.join(sorted(over))}, which its "
-                     "withdrawal does not take", "withdrawn-b")
+                     "withdrawal does not take" + (" with the rest it marked" if len(takes) > 1
+                                                   else ""), "withdrawn-b")
         if answer["outcome"] != "withdrawn":
             return
-        # Section 1, Ended: a re-read has no place without the NEEDS_FIX it settled, so one
-        # outside the commit's own courses is withdrawn with that review, marked or not.
-        own = self.courses(repo, {git(self.remote, "rev-parse", head + "^{tree}")})
-        loose = {r.id for r in self.reviews.values() if r.id in needed and r.id not in own
-                 and r.continued in needed and self.reviews[r.continued].verdict == "NEEDS_FIX"
-                 and r.rereads(self.reviews[r.continued])}
+        loose = self.loose(repo, head, needed)
         if not needed - loose <= set(answer["marked"]) <= needed:
             self.red(f"withdraw {head[:10]} answered marked={sorted(answer['marked'])}, where "
-                     f"its withdrawal takes {sorted(needed)}", "withdrawn-b")
+                     f"its withdrawal takes {sorted(needed)}"
+                     + (f" (or one of {[sorted(t) for t in takes if t != needed]})"
+                        if len(takes) > 1 else ""), "withdrawn-b")
         def judgeable(h):
             return self.judgeable(repo, h, before)
 
@@ -1500,6 +1679,35 @@ class World:
                 self.red(f"withdraw {head[:10]} left {other[:10]} out of kept, which keeps "
                          "its cover here without what the withdrawal takes", "withdrawn-b")
 
+    def raced(self, repo, head, actor, start, listed, events, before, gone):
+        """Section 1, Cut off, then run again, its one exception: on an open head (not the
+        named commit), each `success` another caller posted after this call read the list
+        of open heads and before its readback of the head ended (its last read there that
+        showed its `failure`), with whether *Afterwards* lets it stand: judged from the
+        statuses before the call with it the newest, the head cannot be judged or does not
+        rest there on what is withdrawn (covered with those reviews, not without)."""
+        reads = [at for who, at in self.server.listed[listed:] if who == actor and at >= start]
+        if not reads:
+            return
+        poster = self.server.identities.get(actor, actor)
+        for i, e in enumerate(events):
+            if (start + i < reads[0] or e.action != "post" or e.actor == actor
+                    or e.state != "success" or e.commit == head):
+                continue
+            settled = [j for j, r in enumerate(events) if r.action == "read"
+                       and r.actor == actor and r.commit == e.commit and r.state == "failure"]
+            if settled and settled[-1] < i:
+                continue
+            judged = {c: list(statuses) for c, statuses in before.items()}
+            judged.setdefault(e.commit, []).insert(0, e.status)
+            stands = not self.judgeable(repo, e.commit, judged)
+            if not stands:
+                at = self.judged_open(e.commit, judged)
+                stands = (bool(self.missing_at(repo, e.commit, at, set()))
+                          or not self.missing_at(repo, e.commit, at, gone))
+            race = self.races.setdefault(e.commit, dict(poster=poster, keys={}))
+            race["keys"][status_key(e.status)] = stands
+
     def judgeable(self, repo, head, before):
         """Whether `withdraw` can judge an open head (`judged_open` from `before`): one base
         to judge it at, no conflict there, and nothing this clone lacks."""
@@ -1507,40 +1715,10 @@ class World:
         return (judged is not None and not judged[1].conflict
                 and head not in self.rewritten and not self.lacks(repo, head))
 
-    def landed_before(self, before, landed):
-        """The statuses `withdraw` judges an open head from: as they stood before the call,
-        with each `success` another poster put there after the call's `failure` (`landed`)
-        the newest, as one that landed just before the call (section 1, Withdrawn (a))."""
-        judged = {commit: list(statuses) for commit, statuses in before.items()}
-        for commit, posts in landed.items():
-            for event in posts:
-                judged.setdefault(commit, []).insert(0, event.status)
-        return judged
-
-    def read_back(self, repo, head, events, actor, landed, gone, before):
-        """Section 1, Withdrawn (a): on an open head the call failed, another poster's
-        `success` that landed after its `failure` is judged first, as Afterwards judges an
-        open head (`before` holds it as the newest): the call posts again only where the
-        head rests there on what is withdrawn (covered with those reviews, not without
-        them); elsewhere that `success` is another verdict and stays."""
-        for other, posts in landed.items():
-            if not self.judgeable(repo, other, before):
-                continue
-            judged = self.judged_open(other, before)
-            if (not self.missing_at(repo, other, judged, set())
-                    and self.missing_at(repo, other, judged, gone)):
-                continue
-            first = next(i for i, e in enumerate(events) if e is posts[0])
-            if any(e.action == "post" and e.actor == actor and e.commit == other
-                   and e.state == "failure" for e in events[first:]):
-                self.red(f"withdraw {head[:10]} posted failure again on {other[:10]} over "
-                         f"another poster's success, where at {judged[0][:10]} it rests on "
-                         "nothing withdrawn", "withdrawn-a")
-
-    def kept(self, repo, heads, before):
+    def kept(self, repo, heads, before, gone):
         """Section 4, `kept`: green heads still covered, by this place's reviews that are
-        not withdrawn, at the base each is judged at (`judged_open`, `missing_at`)."""
-        gone = self.taken()
+        not withdrawn by this call or before it (`gone`), at the base each is judged at
+        (`judged_open`, `missing_at`)."""
         for head in heads:
             judged = self.judged_open(head, before)
             if judged is None or judged[1].conflict:
@@ -1656,8 +1834,17 @@ class World:
         return done[0][1]
 
     def standing(self):
-        """The newest verify/verdict on every commit and the marks in every clone."""
+        """The newest verify/verdict on every commit, the marks in every clone, and on each
+        open head a race landed on (`races`) how it ended: the `failure` of the call it
+        raced, or that `success` the newest where *Afterwards* lets it stand."""
         verdicts = {c: self.server.verdict(c) for c in self.server.history}
         marks = {repo.name: sorted(self.markers(repo)) for repo in self.clones
                  if review_dir(repo).is_dir()}
-        return verdicts, marks
+        ends = {}
+        for commit_id, race in self.races.items():
+            newest = self.server.newest(commit_id)
+            if newest.get("state") == "failure" and newest.get("creator") == race["poster"]:
+                ends[commit_id] = "failure"
+            elif newest.get("state") == "success" and race["keys"].get(status_key(newest)):
+                ends[commit_id] = "success"
+        return verdicts, marks, ends

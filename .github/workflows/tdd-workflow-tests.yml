@@ -28,11 +28,11 @@ jobs:
         # witnesses run in tdd-workflow-proof.yml.
         include:
           - os: ubuntu-latest
-            # The slowest measured, 4m30 at 2ad6d9e (run 49223640708): twice that is 9.
-            timeout: 9
+            # The slowest measured, 5m29 at dd87f70 (run 49281775573): twice that is 11.
+            timeout: 11
           - os: macos-latest
-            # 23m53 at bfca75d (run 49252399774): twice that is 48.
-            timeout: 48
+            # 25m23 at dd87f70 (run 49281775573): twice that is 51.
+            timeout: 51
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout }}
     steps:
