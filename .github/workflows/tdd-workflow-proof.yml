@@ -35,7 +35,7 @@ env:
 jobs:
   changes:
     runs-on: ubuntu-latest
-    # 4 s at f98686f (run 49185960036); twice that is under the smallest bound, one minute.
+    # 5 s at 6292351 (run 49206457298); twice that is under the smallest bound, one minute.
     timeout-minutes: 1
     outputs:
       run: ${{ steps.decide.outputs.run }}
@@ -59,7 +59,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
-    # 5 s at f98686f (run 49185960036); twice that is under the smallest bound, one minute.
+    # 7 s at 6292351 (run 49206457298); twice that is under the smallest bound, one minute.
     timeout-minutes: 1
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
@@ -83,8 +83,8 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     runs-on: ubuntu-latest
-    # The slowest shard took 5m51 at f98686f (run 49185960036): twice that is 12.
-    timeout-minutes: 12
+    # The slowest shard, 370-462, took 8m21 at 6292351 (run 49206457298): twice that is 17.
+    timeout-minutes: 17
     steps:
       # GitHub's own checkout, pinned to the commit of v7.0.1.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -104,7 +104,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
-    # 1m50 at f98686f (run 49185960036): twice that is 4.
+    # 1m47 at 6292351 (run 49206457298): twice that is 4.
     timeout-minutes: 4
     steps:
       # GitHub's own checkout, pinned to the commit of v7.0.1.
@@ -125,7 +125,7 @@ jobs:
     if: always()
     needs: [changes, plan, seeds, mutations]
     runs-on: ubuntu-latest
-    # 4 s at f98686f (run 49185960036); twice that is under the smallest bound, one minute.
+    # 4 s at 6292351 (run 49206457298); twice that is under the smallest bound, one minute.
     timeout-minutes: 1
     steps:
       # GitHub's own checkout, pinned to the commit of v7.0.1.

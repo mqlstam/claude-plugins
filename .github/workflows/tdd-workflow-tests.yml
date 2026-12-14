@@ -28,11 +28,11 @@ jobs:
         # witnesses run in tdd-workflow-proof.yml.
         include:
           - os: ubuntu-latest
-            # 4m13 at f98686f (run 49185960032): twice that is 9.
-            timeout: 9
+            # 3m17 at 6292351 (run 49206457331): twice that is 7.
+            timeout: 7
           - os: macos-latest
-            # 16m05 at f98686f (run 49185960032): twice that is 33.
-            timeout: 33
+            # 19m46 at 6292351 (run 49206457331): twice that is 40.
+            timeout: 40
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout }}
     steps:
