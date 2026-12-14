@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -22,7 +23,9 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from test_verify_publish import _FakeHTTPResponse, _run_world, vs, vv  # noqa: E402
+from test_verify_publish import (  # noqa: E402
+    ADMIN_THROUGH_A_PR, QUEUE, _FakeHTTPResponse, _govern, _run_world, vs, vv,
+)
 import bounded  # noqa: E402  (the scripts directory, put on the path by the line above)
 from server import NotFound as HarnessNotFound, Unread as HarnessUnread  # noqa: E402
 from world import World, commit as hcommit, edit as hedit  # noqa: E402
@@ -201,10 +204,10 @@ def _markers(w: World) -> dict[str, dict]:
 class RunAgainTest(unittest.TestCase):
     def test_withdraw_run_again_marks_what_one_call_marks(self):
         """A marker names the commit whose withdrawal wrote it, and `withdraw` of a commit
-        computes what to mark with other commits' marks only: run again after its process
-        ended between two mark writes, or run twice, it marks exactly what one uncut call
-        marks; a marker is never written again (landing-v2.md section 8, "Run again after a
-        cut"; INTERFACE section 2, the marker)."""
+        computes what to mark as if no review were marked: run again after its process ended
+        between two mark writes, or run twice, it marks exactly what one uncut call marks; a
+        marker is never written again (landing-v2.md section 8, "Run again after a cut, and
+        in any order"; INTERFACE section 2, the marker)."""
         dev = "desktop"
 
         def course(w: World, two_fulls: bool):
@@ -264,8 +267,8 @@ class RunAgainTest(unittest.TestCase):
 
         def another_commits_mark(w: World):
             # A is read by f1; B by f1 and a delta d continuing it, and by a full review f2 of
-            # its own. The withdrawal of A marks f1; the withdrawal of B then counts that mark,
-            # marks f2 only, and leaves f1's marker naming A.
+            # its own. The withdrawal of A marks f1; the withdrawal of B counts no mark, so it
+            # lists all three, writes d's and f2's markers, and leaves f1's naming A.
             a = w.change(w.base, "A", {"f": "v1"})
             f1 = w.review(a)
             b = w.change(a, "B", {"f": "v2"})
@@ -276,10 +279,9 @@ class RunAgainTest(unittest.TestCase):
             self.assertEqual(w.withdraw(a)["marked"], [f1])
             answer = w.withdraw(b)
             self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
-            self.assertEqual(answer["marked"], [f2])
+            self.assertEqual(set(answer["marked"]), {f1, d, f2})
             markers = _markers(w)
-            self.assertEqual({rid: m["commit"] for rid, m in markers.items()}, {f1: a, f2: b})
-            self.assertNotIn(d, markers)
+            self.assertEqual({rid: m["commit"] for rid, m in markers.items()}, {f1: a, d: b, f2: b})
             self.assertFalse(vs.covers(str(w.dev), b, w.base, machine=dev)["covered"])
 
         for flow in (one_full_review, two_full_reviews, run_twice, another_commits_mark):
@@ -287,11 +289,49 @@ class RunAgainTest(unittest.TestCase):
                 w = _run_world(flow, rule=vs)
                 self.assertEqual([str(red) for red in w.problems], [])
 
+    def test_withdrawals_in_any_order_mark_the_same(self):
+        """What a commit's withdrawal marks does not depend on which withdrawals came before
+        it: A by a full review f1, B by a delta d continuing f1 and by a full review f2 of
+        its own; `withdraw B` marks f1, d and f2 whether or not `withdraw A` ran first, so a
+        later full review of A's tree never joins d to cover B's tree again (the read of
+        f98686f, R4, the reader's history s4; landing-v2.md section 8, "Run again after a
+        cut, and in any order")."""
+
+        def order(first_a: bool):
+            def flow(w: World):
+                a = w.change(w.base, "A", {"f": "v1"})
+                f1 = w.review(a)
+                b = w.change(a, "B", {"f": "v2"})
+                d = w.review(b, after=f1)
+                f2 = w.review(b)
+                w.publish(a)
+                w.publish(b)
+                if first_a:
+                    self.assertEqual(w.withdraw(a)["outcome"], "withdrawn")
+                answer = w.withdraw(b)
+                self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+                self.assertEqual(set(answer["marked"]), {f1, d, f2})
+                markers = _markers(w)
+                self.assertEqual({rid: m["commit"] for rid, m in markers.items()},
+                                 {f1: a if first_a else b, d: b, f2: b})
+                w.review(a)  # a new full review of A's tree, READY
+                again = hcommit(w.dev, "B again", htree(w.dev, b), a)
+                w.send(again, branch="again")
+                answer = vs.publish(str(w.dev), again, w.server, machine="desktop")
+                self.assertEqual(answer["outcome"], "withdrawn", answer)
+
+            return flow
+
+        for first_a in (False, True):
+            with self.subTest(withdraw_a_first=first_a):
+                w = _run_world(order(first_a), rule=vs)
+                self.assertEqual([str(red) for red in w.problems], [])
+
 
 # The requests of the server port (INTERFACE.md section 4), each one a point between which
 # another session's command can run.
-PORT_METHODS = ("default_branch", "compare", "pulls", "branch_heads", "statuses", "post_status",
-                "open_heads", "identity")
+PORT_METHODS = ("default_branch", "full_name", "compare", "pulls", "branch_heads", "statuses",
+                "rules", "ruleset", "post_status", "open_heads", "identity")
 
 
 class _Between:
@@ -312,12 +352,12 @@ class _Between:
         if name not in PORT_METHODS:
             return target
 
-        def request(*args):
+        def request(*args, **kwargs):
             number = self.requests
             self.requests += 1
             self._fire(2 * number)
             try:
-                return target(*args)
+                return target(*args, **kwargs)
             finally:
                 self._fire(2 * number + 1)
 
@@ -437,12 +477,24 @@ class _ForgeOverHttp:
                 code = self.refuse(url.rsplit("/", 1)[1], body["state"])
                 if code is not None:
                     raise self._error(req.full_url, code, {"message": f"refused by the forge ({code})"})
-                s.post_status(url.rsplit("/", 1)[1], body["state"], body["description"])
+                s.post_status(url.rsplit("/", 1)[1], body["state"], body["description"],
+                              target_url=body.get("target_url"))
                 return _FakeHTTPResponse({"state": body["state"]})
             if method == "GET" and url == f"{vv.API_BASE}/user":
                 return _FakeHTTPResponse({"login": s.identity()})
             if method == "GET" and url == self.prefix:
-                return _FakeHTTPResponse({"default_branch": s.default_branch()})
+                return _FakeHTTPResponse({"default_branch": s.default_branch(),
+                                          "full_name": s.full_name()})
+            if method == "GET" and url.startswith(f"{self.prefix}/rules/branches/"):
+                return _FakeHTTPResponse([
+                    {"type": r["type"], "ruleset_id": r["ruleset_id"], "parameters": r["parameters"],
+                     "ruleset_source_type": "Repository", "ruleset_source": self.repo}
+                    for r in s.rules(urllib.parse.unquote(url.rsplit("/", 1)[1]))])
+            if method == "GET" and url.startswith(f"{self.prefix}/rulesets/"):
+                rid = int(url.rsplit("/", 1)[1])
+                answer = {"id": rid, "name": "main merge queue", "target": "branch",
+                          "enforcement": "active", **s.ruleset(rid)}
+                return _FakeHTTPResponse(answer)
             if method == "GET" and url.startswith(f"{self.prefix}/compare/"):
                 branch, head = url.rsplit("/", 1)[1].split("...")
                 answer = s.compare(branch, head)
@@ -460,12 +512,55 @@ class _ForgeOverHttp:
                 if what == "statuses":
                     return _FakeHTTPResponse([
                         {"context": e["context"], "state": e["state"], "description": e["description"],
-                         "creator": {"login": e["creator"]}} for e in s.statuses(commit)])
+                         "target_url": e.get("target_url"), "creator": {"login": e["creator"]}}
+                        for e in s.statuses(commit)])
         except HarnessNotFound:
             raise self._error(req.full_url, 404, {"message": "Not Found"}) from None
         except HarnessUnread:
             raise urllib.error.URLError("the forge did not answer") from None
         raise AssertionError(f"request outside the port's shapes: {method} {req.full_url}")
+
+
+class BaseAndRulesThroughTheRealPortTest(unittest.TestCase):
+    def test_the_base_and_the_rules_ride_the_real_port(self):
+        """Through the real `GitHubServer` and GitHub's JSON: the `success` carries its
+        `target_url` in the POST body and is read back from the statuses list, R in it is
+        GitHub's `full_name` from the one repository answer, a ruleset answered without
+        `bypass_actors` is `bypass=unread`, and no `merge_queue` rule is `ungoverned`
+        (INTERFACE section 4; landing-v2.md section 3 "Governed", section 5 steps 4 to 6)."""
+
+        def flow(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            w.open_pull(a)
+            w.server.full_name = lambda: "Owner/Renamed"
+            forge = _ForgeOverHttp(w.server)
+
+            _govern(w, [QUEUE], {})
+            answer = vs.publish(str(w.dev), a, vv.GitHubServer("o/r", "tok", urlopen=forge),
+                                machine="desktop")
+            self.assertEqual(w.server.newest(a).get("target_url"),
+                             f"https://github.com/Owner/Renamed/compare/{w.base}...{a}")
+            self.assertEqual((answer["outcome"], answer["base"], answer["bypass"]),
+                             ("published", w.base, "unread"), answer)
+
+            _govern(w, [QUEUE], {26363474: {"bypass_actors": [ADMIN_THROUGH_A_PR]}})
+            again = vs.publish(str(w.dev), a, vv.GitHubServer("o/r", "tok", urlopen=forge),
+                               machine="desktop")
+            self.assertEqual((again["outcome"], again["posted"], again["bypass"]),
+                             ("published", False, "read"), again)
+
+            b = w.change(w.base, "B", {"g": "g1"})
+            w.review(b)
+            w.open_pull(b)
+            _govern(w, [], {})
+            ungoverned = vs.publish(str(w.dev), b, vv.GitHubServer("o/r", "tok", urlopen=forge),
+                                    machine="desktop")
+            self.assertEqual((ungoverned["outcome"], ungoverned["posted"]), ("ungoverned", False),
+                             ungoverned)
+            self.assertEqual(w.server.newest(b), {})
+
+        _run_world(flow)
 
 
 class OpenHeadsTest(unittest.TestCase):
@@ -825,6 +920,170 @@ class TokenThroughPipeTest(unittest.TestCase):
 
 
 class CureTest(unittest.TestCase):
+    SCRIPT = str(HERE.parent / "verify-state.py")
+
+    def _state(self, w: World, *args: str):
+        return subprocess.run([sys.executable, self.SCRIPT, *args], cwd=w.dev, capture_output=True, text=True)
+
+    @staticmethod
+    def _publish(w: World, head: str | None):
+        return vv.publish_cli(str(w.dev), head, server=w.server, repo="o/r")
+
+    def _refused(self, w: World, head: str | None) -> str:
+        code, lines = self._publish(w, head)
+        self.assertEqual(code, 3, lines)
+        return lines[0].split("the review that would be accepted: ", 1)[1]
+
+    def _follow(self, w: World, head: str | None, cure: str) -> None:
+        """Make the named review through the real `review-start` and `review-end`, ended
+        READY, then the same `publish` must publish."""
+        for command in re.findall(r"`((?:review-start|git) [^`]*)`", cure):
+            argv = command.split()
+            if argv[0] == "git":
+                hgit(w.dev, *argv[1:])
+                continue
+            started = self._state(w, *argv)
+            self.assertEqual(started.returncode, 0, started.stdout)
+            rid = re.search(r"^review ([0-9a-f]{16}) ", started.stdout, re.M).group(1)
+            ended = self._state(w, "review-end", rid, "READY", "--reviewer", "native")
+            self.assertEqual(ended.returncode, 0, ended.stdout)
+        code, lines = self._publish(w, head)
+        self.assertEqual(code, 0, lines)
+
+    @staticmethod
+    def _here(w: World) -> None:
+        # Receipts the real `review-end` writes state this machine's real identifier.
+        w.machines[w.dev] = vv.read_machine_id()
+
+    def test_a_continued_needs_fix_is_answered(self):
+        """A NEEDS_FIX that a delta or a re-read continues is answered, whatever that review
+        ended: after the course F (NEEDS_FIX), D1 (delta, NEEDS_FIX), D2 (delta, READY), a
+        later commit's cure is the delta from the nearest covered commit, not a delta that
+        continues F and shows B's and C's changes again; the re-read shape alike (the read
+        of f98686f, R1; landing-v2.md section 4, the cure bullet)."""
+
+        def settled_by_deltas(w: World):
+            self._here(w)
+            a = w.change(w.base, "A", {"f": "v1"})
+            first = w.review(a, "NEEDS_FIX")
+            b = w.change(a, "B", {"f": "v2"})
+            second = w.review(b, "NEEDS_FIX", after=first)
+            c = w.change(b, "C", {"f": "v3"})
+            w.review(c, after=second)
+            w.send(c, branch="feat")
+            self.assertEqual(self._publish(w, c)[0], 0)
+            e = w.change(c, "E", {"g": "later"})
+            w.send(e, branch="feat")
+            cure = self._refused(w, e)
+            self.assertEqual(cure, f"`review-start --delta --from {c} --commit {e}` "
+                                   "(the nearest covered commit under it)")
+            self._follow(w, e, cure)
+
+        def settled_after_a_reread(w: World):
+            self._here(w)
+            a = w.change(w.base, "A", {"f": "v1"})
+            first = w.review(a, "NEEDS_FIX")
+            reread = w.review(a, "NEEDS_FIX", after=first, reread=True)
+            b = w.change(a, "B", {"f": "v2"})
+            w.review(b, after=reread)
+            w.send(b, branch="feat")
+            self.assertEqual(self._publish(w, b)[0], 0)
+            e = w.change(b, "E", {"g": "later"})
+            w.send(e, branch="feat")
+            cure = self._refused(w, e)
+            self.assertEqual(cure, f"`review-start --delta --from {b} --commit {e}` "
+                                   "(the nearest covered commit under it)")
+            self._follow(w, e, cure)
+
+        for flow in (settled_by_deltas, settled_after_a_reread):
+            with self.subTest(flow.__name__):
+                _run_world(flow)
+
+    def test_the_cure_names_the_commit_on_a_changed_checkout(self):
+        """`publish` without a commit on a checkout with an uncommitted edit: the cure names
+        `--commit <H>`, so the review reads H and not the working tree, and made as named
+        the same `publish` publishes (the read of f98686f, R2; INTERFACE "The cure holds")."""
+
+        def flow(w: World):
+            self._here(w)
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.send(a, branch="feat")
+            w.work_at(a)
+            (w.dev / "f").write_text("edited-not-committed\n")
+            cure = self._refused(w, None)
+            self.assertEqual(cure, f"`review-start --full --commit {a}`")
+            self._follow(w, None, cure)
+
+        _run_world(flow)
+
+    def test_no_review_is_named_for_a_commit_no_branch_heads(self):
+        """A refused commit that is no branch's head (under a branch's head, or a fork's
+        head) gets no review named, since no review makes it publishable, and the refusal
+        says why; when that read fails, nothing is named and the answer is unread (the read
+        of f98686f, R3; INTERFACE "The cure holds"; landing-v2.md section 4)."""
+        no_review = ("no review would be accepted here (not the head of a branch of R: push the "
+                     "branch to R, then `publish` again)")
+
+        def under_a_branch_head(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            b = w.change(a, "B", {"g": "v2"})
+            w.send(b, branch="feat")
+            code, lines = self._publish(w, a)
+            self.assertEqual(code, 3, lines)
+            self.assertTrue(lines[0].endswith(no_review), lines[0])
+            self.assertNotIn("review-start", lines[0])
+
+        def a_forks_head(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.send(a)
+            w.server.add_pull(a, fork=True)
+            code, lines = self._publish(w, a)
+            self.assertEqual(code, 3, lines)
+            self.assertTrue(lines[0].endswith(no_review), lines[0])
+
+        def the_read_fails(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.send(a, branch="feat")
+
+            def unread(_commit):
+                raise HarnessUnread("branches-where-head 502")
+
+            w.server.branch_heads = unread
+            code, lines = self._publish(w, a)
+            self.assertEqual(code, 2, lines)
+            self.assertIn("whether it is the head of a branch of R could not be read", lines[0])
+            self.assertNotIn("review-start", lines[0])
+            self.assertEqual(w.server.newest(a), {})
+
+        for flow in (under_a_branch_head, a_forks_head, the_read_fails):
+            with self.subTest(flow.__name__):
+                _run_world(flow)
+
+    def test_a_tracking_ref_on_another_branch_is_told_set_head(self):
+        """A clone whose `origin/HEAD` names another branch than GitHub's default (a renamed
+        default branch, which a fetch does not move) is told `git remote set-head origin
+        --auto` before the review, as one that tracks no main is; made as named, the same
+        `publish` publishes (the read of f98686f, doubt 3; landing-v2.md section 4, the cure
+        bullet)."""
+
+        def flow(w: World):
+            self._here(w)
+            m = w.on_main({"m": "main-m"})
+            # The default branch was `old` when this clone was made; GitHub's is `main` now.
+            hgit(w.dev, "update-ref", "refs/remotes/origin/old", w.base)
+            hgit(w.dev, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/old")
+            head = w.change(m, "H", {"f": "feature"})
+            w.send(head, branch="feat")
+            cure = self._refused(w, head)
+            self.assertEqual(
+                cure,
+                "`git fetch origin`, `git remote set-head origin --auto`, then "
+                f"`review-start --full --commit {head}` "
+                "(this clone's origin/HEAD names branch old, GitHub's default branch is main)")
+            self._follow(w, head, cure)
+
+        _run_world(flow)
+
     def test_refusal_names_the_cure(self):
         """F7: publish's refusal names the review that would be accepted, from what the rule
         found: a delta from the nearest covered commit under the head; else a full review,
@@ -832,7 +1091,7 @@ class CureTest(unittest.TestCase):
         the server's (§4, "A refusal names the cure")."""
 
         def refused(w, head):
-            w.send(head)
+            w.send(head, branch="topic")
             answer = vs.publish(str(w.dev), head, w.server, machine="desktop")
             self.assertEqual(answer["outcome"], "refused", answer)
             return answer["reason"]
@@ -874,40 +1133,12 @@ class CureTest(unittest.TestCase):
     def test_the_named_review_makes_the_same_publish_publish(self):
         """D2 and D3 of the delta read: the cure is the cheapest review the rule accepts (an
         open NEEDS_FIX's delta, the integration review of an edited merge, a delta from the
-        nearest covered commit, a full review), it names `--commit <H>` when `publish` was
-        given a commit, and following it through the real `review-start` and `review-end`
+        nearest covered commit, a full review), it names `--commit <H>`, and following it
+        through the real `review-start` and `review-end`
         makes the same `publish` publish (§4 "A refusal names the cure", INTERFACE "The cure
         holds")."""
-        script = str(HERE.parent / "verify-state.py")
-
-        def state(w, *args):
-            return subprocess.run([sys.executable, script, *args], cwd=w.dev, capture_output=True, text=True)
-
-        def publish(w, head):
-            return vv.publish_cli(str(w.dev), head, server=w.server, repo="o/r")
-
-        def refused(w, head):
-            code, lines = publish(w, head)
-            self.assertEqual(code, 3, lines)
-            return lines[0].split("the review that would be accepted: ", 1)[1]
-
-        def follow(w, head, cure):
-            for command in re.findall(r"`((?:review-start|git) [^`]*)`", cure):
-                argv = command.split()
-                if argv[0] == "git":
-                    hgit(w.dev, *argv[1:])
-                    continue
-                started = state(w, *argv)
-                self.assertEqual(started.returncode, 0, started.stdout)
-                rid = re.search(r"^review ([0-9a-f]{16}) ", started.stdout, re.M).group(1)
-                ended = state(w, "review-end", rid, "READY", "--reviewer", "native")
-                self.assertEqual(ended.returncode, 0, ended.stdout)
-            code, lines = publish(w, head)
-            self.assertEqual(code, 0, lines)
-
-        def here(w: World):
-            # Receipts the real `review-end` writes state this machine's real identifier.
-            w.machines[w.dev] = vv.read_machine_id()
+        state, publish, refused, follow, here = (
+            self._state, self._publish, self._refused, self._follow, self._here)
 
         def a_fetched_head_not_checked_out(w: World):
             here(w)

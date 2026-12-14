@@ -14,12 +14,19 @@ literal values, never piped. Stay on your feature branch.
 GitHub lands a head only when it carries the VERIFY verdict as a status.
 `$S/verify-state.py publish` posts that status on `HEAD`'s commit, from the reviewer's
 receipt, and prints `repo=`, `queue=`, `base=` and, for the open PR into the default
-branch whose head is that commit, the merge line. It refuses a commit no review covers and names why:
-a delta review (VERIFY step 4), then `publish` again. Every commit you push for this PR
+branch whose head is that commit, the merge line. It refuses a commit no review covers, says
+why, and names the review to make as a command, with any steps before it (a delta continuing
+an open NEEDS_FIX, an integration review, a delta from the nearest covered commit, or a full
+review): make it exactly as printed, then `publish` again. When no review would be accepted,
+it says why instead. Every commit you push for this PR
 is followed by `publish`. `<repo>`, `<base>` and `<SHA>` below are the ones it printed.
 Exit 5: run `publish` once more, then report. Exit 2 whose reason says `GitHub refused
 POST` is GitHub refusing the status: report it with that reason. Any other exit 2 is a
 read that failed before anything was written: run `publish` once more, then report.
+Exit 6 (`verdict=ungoverned`): the review holds, but nothing gates this repository (its
+default branch has no merge queue, or someone may bypass it by pushing directly), so no
+status was posted. Land with the merge line it printed and say in the report that the
+landing was not gated, with the line `publish` printed about it.
 
 **Push** always as the commit you checked, never as a branch name:
 `$S/agent-github-token.py run git push origin <SHA>:refs/heads/<branch>`. A push to a PR
@@ -43,10 +50,8 @@ that asks for a change; changes asked → fix, VERIFY the fix, push, `publish`.
 
 **Land.** The approval is the typed `/ship`, `/approve ship`, the owner's approving
 GitHub review of exactly the head, or the standing approval naming `ship`. It covers one
-merge and is spent only when that merge takes effect. `publish` printed no merge line
-and `queue=unread`: run `publish` again. No merge line otherwise:
-the PR does not go into the default branch, or its head is another commit; report that
-and stop.
+merge and is spent only when that merge takes effect. No merge line: the PR does not go
+into the default branch, or its head is another commit; report that and stop.
 1. Once per landing, when `publish` printed `queue=yes` and the approval is not only a
    GitHub review: `git fetch origin`, merge the default branch in when `HEAD` lacks it
    (`git merge --no-edit -m "chore: integrate origin/main before shipping" origin/main`,

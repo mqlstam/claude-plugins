@@ -25,8 +25,11 @@ Landing v2 (plugin 1.23.0):
   `attested:<provider>:<clientRequestId>` stay valid.
 - `publish` computes coverage in an isolated empty bare repository borrowing only the
   clone's objects (no clone config, attributes, replace refs, shallow file or promisor
-  remote), posts the `verify/verdict` commit status over HTTPS, reads it back, and prints
-  the merge line for any open PR into the default branch whose head is that commit.
+  remote), posts the `verify/verdict` commit status over HTTPS naming the base it was
+  judged at, reads it back, and prints the merge line for any open PR into the default
+  branch whose head is that commit. It posts no `success` where the default branch is
+  not governed (no merge queue, or a ruleset an actor may bypass by a direct push): exit
+  6, the review holds and the merge line is printed.
 - `withdraw` posts `failure` on the named commit from any clone, marks every receipt its
   coverage rests on in this clone, fails open green PR heads that lose coverage, and reads
   every failure back (at most three posts per commit).
@@ -471,7 +474,7 @@ def review_start(
                 print("refused: commit is not a merge of two parents; integration review reads a merge of main")
                 return 1
             ours, theirs = parents
-            ref_name, main_tip = GitPort.tracking_tip(str(root))
+            ref_name, main_tip, _ = GitPort.tracking_tip(str(root))
             if main_tip is not None:
                 ok_anc, on_main = sandbox.is_ancestor(theirs, main_tip)
                 if not ok_anc:
@@ -523,7 +526,7 @@ def review_start(
                 tree = snapshot_tree(root, contents)
 
             if kind == "full":
-                ref_name, main_tip = GitPort.tracking_tip(str(root))
+                ref_name, main_tip, _ = GitPort.tracking_tip(str(root))
                 if main_tip is None:
                     base_tree = None
                 else:
@@ -788,7 +791,7 @@ def adopt_squash(root: Path, repo: str) -> int:
     if not branch:
         print("refused: HEAD is detached; adopt-squash runs on the branch being shipped")
         return 1
-    main_ref, main_tip = GitPort.tracking_tip(str(root))
+    main_ref, main_tip, _ = GitPort.tracking_tip(str(root))
     if not main_ref or not main_tip:
         print("refused: refs/remotes/origin/main is missing; `git fetch origin` first")
         return 1

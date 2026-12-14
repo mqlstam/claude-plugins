@@ -408,16 +408,7 @@ MUTATIONS = {
          '    if newest is not None and newest.get("state") == "failure":\n'
          + WITHDRAWN_UNPOSTED),
         ("    if _has_verdict_failure(after):\n"
-         "        return _restore_overwritten_withdrawal(\n"
-         "            head,\n"
-         "            _overwritten_failure_description(after),\n"
-         "            server,\n"
-         "            how=cov.how,\n"
-         "            receipts=cov_receipts,\n"
-         "            branch=branch,\n"
-         "            open_head_prs=open_head_prs,\n"
-         "            posted_before=True,\n"
-         "        )\n"
+         "        return put_back(_overwritten_failure_description(after), posted_before=True)\n"
          "\n",
          ""),
     ],
@@ -485,16 +476,7 @@ MUTATIONS = {
 # Anchors the suite read's planted faults found (the read at 12926df, F1-F12), shared by the
 # forms below that each of those plants became.
 _AFTER_POST_MARKED = """        if withdrawn_desc is not None:
-            return _restore_overwritten_withdrawal(
-                head,
-                withdrawn_desc,
-                server,
-                how=cov.how,
-                receipts=cov_receipts,
-                branch=branch,
-                open_head_prs=open_head_prs,
-                posted_before=True,
-            )
+            return put_back(withdrawn_desc, posted_before=True)
 """
 _HERE_SUCCESS = """    if newest is not None and newest.get("state") == "success":
         return _restore_overwritten_withdrawal(
