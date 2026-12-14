@@ -304,6 +304,35 @@ class Fixes1223Test(Base):
                 return False
             time.sleep(0.05)
 
+    def test_the_reading_that_ends_the_wait_decides_it(self):
+        # The fault CI on bfca75d met: a reading says the child is dead, ending the wait, and
+        # a later one says alive (a task being reaped shows X while kill(0) still finds it).
+        readings = iter([False])
+        with unittest.mock.patch.object(self, "alive", lambda pid: next(readings, True)):
+            self.assertTrue(self.gone(os.getpid()), "a later reading overruled the one that ended the wait")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the state is read from /proc")
+    def test_a_zombie_is_gone_at_the_first_reading(self):
+        # Green on bfca75d's helpers too (they already counted Z as dead): this holds the
+        # zombie branch on a real zombie; the test above holds the fix.
+        pid = os.fork()
+        if pid == 0:
+            os._exit(0)
+        try:
+            # A child that exits at once is a zombie within milliseconds; 10 s only bounds a
+            # fork that went wrong.
+            end = time.monotonic() + 10
+            while not Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1].startswith("Z"):
+                self.assertLess(time.monotonic(), end, "the child never became a zombie")
+                time.sleep(0.01)
+            self.assertFalse(self.alive(pid))
+            start = time.monotonic()
+            self.assertTrue(self.gone(pid))
+            # One reading answers at once; 1 s is far above that and far below gone()'s 5 s wait.
+            self.assertLess(time.monotonic() - start, 1)
+        finally:
+            os.waitpid(pid, 0)
+
     def hook_like(self, pids):
         """A fake gh that starts a grandchild (a hook, git's ssh) and waits on it."""
         return self.fake_on_path("gh", "import os, subprocess, sys, time\n"
