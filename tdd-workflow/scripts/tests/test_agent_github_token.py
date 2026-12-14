@@ -284,18 +284,25 @@ class Fixes1223Test(Base):
             os.kill(pid, 0)
         except ProcessLookupError:
             return False
-        # A zombie still answers kill(0): read its state where the system shows it.
+        # A zombie still answers kill(0), and so does a task while its parent reaps it: it
+        # then shows X ("Dead" in proc(5)) until its pid is freed. Read the state where the
+        # system shows it.
         try:
             state = Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1]
         except OSError:  # it ended while being read, or there is no /proc
             return not sys.platform.startswith("linux")  # gone on Linux; no /proc elsewhere
-        return not state.startswith("Z")
+        return state[:1] not in ("Z", "X")
 
     def gone(self, *pids):
+        # One reading per pass decides, so no later reading can contradict the one that
+        # ended the wait.
         end = time.monotonic() + 5
-        while any(self.alive(p) for p in pids) and time.monotonic() < end:
+        while True:
+            if not any(self.alive(p) for p in pids):
+                return True
+            if time.monotonic() >= end:
+                return False
             time.sleep(0.05)
-        return not any(self.alive(p) for p in pids)
 
     def hook_like(self, pids):
         """A fake gh that starts a grandchild (a hook, git's ssh) and waits on it."""
