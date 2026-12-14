@@ -490,18 +490,25 @@ made inside another (another session's, between two of its requests) are its own
 outer call is judged by what it wrote, and `kept` at what was taken before it and by it.
 
 **The race (F1; INTERFACE, Cut off, then run again).** The server records each read of
-the open heads' list. `World.raced`: on an open head of a `withdraw` (not the named
-commit), each `success` another caller posted after the call's list read and before its
-readback of that head ended (its last read there that showed `failure`), with whether
-*Afterwards* lets it stand (judged from the statuses before the call with it the newest:
-the head cannot be judged, or does not rest there on what is withdrawn). `standing`
-gives each such head's end: the call's `failure`, or that `success` the newest where it
-stands. `differences` excuses a head whose two ends are those two, and nothing else.
-`contest` also draws its window: just after the call's failure on the target, or just
-after the caller's next list read (before the failure on an open head). Fixed cases
-`rd4-after-list-A` and `rd4-after-list-L`; drawn, with the success naming G's merge base
-now after a merge back, in both windows: the ninth family's nineteenth and twentieth
-variants.
+the open heads' list. `World.read_at`: where the call read what it judges a head from,
+its first read of the head's statuses before it posted there, else its first list read.
+A `success` another caller put on a head before that read came, for the call, before it:
+`as_read` gives every commit's statuses as the call read them, and the open heads are
+judged from those (`nothing_more`, `kept`, Afterwards). `World.raced`: on an open head of
+a `withdraw` (not the named commit), each `success` another caller posted after that
+read and before the call's readback of that head ended (its last read there that showed
+`failure`), with whether *Afterwards* lets it stand (judged from the statuses as read,
+with it the newest: the head cannot be judged, or does not rest there on what is
+withdrawn). `standing` gives each such head's end: the call's `failure`, or that
+`success` the newest where it stands. `differences` excuses a head whose two ends are
+those two, and nothing else. `contest` lands its success just after the call's failure on
+the target ("failure"), just before it ("post"), or just after the caller's next list
+read ("list": inside the window where the call judges the target from the list, before
+it where the call reads the target's statuses after). Reached, by run: after the failure
+757, 759, 779, `cut-moved-contest`, `rd3-contest-names-A`/`-L`; before the failure 777,
+`rd4-after-list-A`, `rd4-in-window-A`/`-L`; before the read 760, 780,
+`rd4-after-list-L` (the success names the merge base now, where this clone's reviews do
+not cover G, and the call leaves it).
 
 **Every course on the commit's tree (F2).** `rd4-two-deltas`: two READY deltas of A..H
 continuing r0 (VERIFY's read run again); H's withdrawal takes both courses.
@@ -531,12 +538,6 @@ out is on no course ending on the commit's tree (they kill `withdraw-undermarks`
 `withdraw-counts-other-marks`, which the courses put back at the worlds they were pinned
 on before). Drawn from 491 (`World.full_twins`, its own stream): a quarter of the READY
 full reviews are made twice, so a commit under a withdrawn one can be covered two ways.
-
-**A raced success, afterwards.** Where another caller's `success` landed in a
-`withdraw`'s race window (`raced`) before the call read that head, the call judged the
-head with it the newest; *Afterwards* judges that `success` the same way, from the
-statuses before the call with it the newest (seeds 760 and 780: the success names the
-merge base now, where this clone's reviews do not cover the head, and it stands).
 
 **The refusal shape across a merge, and no wider (S2).** `rd4-stray-publish-only` and
 `rd4-nostray-publish-only`: H on M with the cure's delta from M, with and without the

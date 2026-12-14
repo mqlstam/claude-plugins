@@ -504,12 +504,14 @@ DRAW = "draw"
 
 def contest(w, target, names=DRAW, window=DRAW):
     """Another poster's success lands once on the target while a `withdraw` runs: just
-    after the first failure posted there (`window` "failure"), or just after the caller's
-    next read of the open heads' list ("list", before the call's failure on an open head:
-    the read of dd87f70, F1). Its URL names no base (None), the target's merge base with
-    the default branch now ("now") or the world's starting base ("start"). Each is drawn
-    by the world's name apart from its history's draws, unless told (the read of bfca75d,
-    R1)."""
+    after the first failure posted there (`window` "failure"), just before the caller's
+    first failure there ("post", after it read what it judges the target from), or just
+    after the caller's next read of the open heads' list ("list": inside the window where
+    the call judges the target from the list, and where it reads the target's statuses
+    after, a success that came, for the call, before it; the read of dd87f70, F1). Its URL names no
+    base (None), the target's merge base with the default branch now ("now") or the
+    world's starting base ("start"). Names and the failure or list window are drawn by the
+    world's name apart from its history's draws, unless told (the read of bfca75d, R1)."""
     if names == DRAW:
         names = random.Random(f"contest/{w.label}").choice([None, "now", "start"])
     if window == DRAW:
@@ -539,7 +541,19 @@ def contest(w, target, names=DRAW, window=DRAW):
     if window == "failure":
         w.server.after_post = intervene
         return
-    caller, read = w.server.actor, w.server.open_heads
+    caller = w.server.actor
+    if window == "post":
+        post = w.server.post_status
+
+        def posting(commit_id, state, *args, **kwargs):
+            if w.server.actor == caller and commit_id == target and state == "failure":
+                w.server.post_status = post
+                land()
+            return post(commit_id, state, *args, **kwargs)
+
+        w.server.post_status = posting
+        return
+    read = w.server.open_heads
 
     def listed():
         # A list read that fails lands nothing: the success comes after the next one.
@@ -1436,11 +1450,11 @@ def moved_withdraw(w, published, second, hotfix=False, *, nourl=False, cut=False
     Without H's success nothing is taken at L, and H2 and G keep r. With `nourl` (the read
     of 2ad6d9e, F6), another poster's success without a URL is G's newest: passed over, G
     is judged at L still. With `cut` (F5), that success lands once over the first failure
-    the withdrawal posts on G (or, `window` "list", just after its read of the open heads,
-    before that failure), and the withdrawal is cut off and run again; its URL names what
-    `names` says (`contest`): A, G's merge base now, where r counts for nothing, so a run
-    after a cut that reads it before judging G keeps it (the race of Cut off, then run
-    again), or L, where G rests on r and every run fails G."""
+    the withdrawal posts on G (or, `window` "post", just before that failure; or "list",
+    just after its read of the open heads), and the withdrawal is cut off and run again; its URL names what `names` says (`contest`): A, G's merge base
+    now, where r counts for nothing, so a call that reads it before judging G keeps it
+    (the race of Cut off, then run again), or L, where G rests on r and every run fails
+    G."""
     a = w.change(w.base, "A", {"hotfix": "moved-hotfix"})
     h = w.change(a, "H", {"work": "moved-work"})
     w.review(h)
@@ -1992,6 +2006,10 @@ FIX4_PASS = {
                                                  names="now", window="list"),
     "rd4-after-list-L": lambda w: moved_withdraw(w, True, False, True, cut=True,
                                                  names="start", window="list"),
+    "rd4-in-window-A": lambda w: moved_withdraw(w, True, False, True, cut=True,
+                                                names="now", window="post"),
+    "rd4-in-window-L": lambda w: moved_withdraw(w, True, False, True, cut=True,
+                                                names="start", window="post"),
     "rd4-two-deltas": two_deltas,
     "rd4-two-deltas-stacked": two_deltas_stacked,
     "rd4-stray-publish-only": lambda w: publish_across_merge(w, True),

@@ -198,9 +198,12 @@ Terms the sentence rests on (the product's, not the rule's):
   This holds also when another caller's post lands between two requests of the call that
   was cut off, with one exception: a race the statuses cannot settle. Another caller
   may post a `success` on an open head (not the named commit) after the call has read
-  the list of open heads and before its readback of that head ends. In a call that
-  runs through, the call's `failure` ends over that `success`: posted after it, or put
-  back over it at the readback. In a run after a cut that reads the list after that
+  what it judges that head from (the list of open heads, or the head's own statuses
+  where it reads them) and before its readback of that head ends. A `success` that
+  lands before that read is, for the call, one that came before it: the call judges
+  it as *Afterwards* says (the suite writer's seeds 760 and 780 at `52c16aa`). In a
+  call that runs through, the call's `failure` ends over a `success` in the window:
+  posted after it, or put back over it at the readback. In a run after a cut that reads the list after that
   `success` landed, the head is judged afresh as *Afterwards* says, and it keeps that
   `success` where it does not rest on what the withdrawal takes. GitHub offers no write that holds only while the status read is still the newest, so
   no rule can make the two ends one. Both are safe: what stays the newest in either

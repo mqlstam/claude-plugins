@@ -655,15 +655,7 @@ class World:
         if withdrawal:
             for head in sorted(p["head"] for p in self.server.open()
                                if p["verdict"] == "success"):
-                newest = self.server.newest(head)
-                statuses = before
-                if status_key(newest) in self.races.get(head, {}).get("keys", {}):
-                    # A success another caller raced a `withdraw` with (`raced`) is judged
-                    # as Afterwards judges it: from the statuses before the call, with it
-                    # the newest (the call that read it judged the head with it).
-                    statuses = {c: list(s) for c, s in (before or {}).items()}
-                    statuses.setdefault(head, []).insert(0, newest)
-                judged = self.judged_open(head, statuses)
+                judged = self.judged_open(head, before)
                 if judged is None or self.missing_at(None, head, judged, set()):
                     continue
                 missing = self.missing_at(None, head, judged, self.withdrawn)
@@ -1525,6 +1517,11 @@ class World:
             del self.inflight[repo]
             self.calls.pop()
         events = self.server.status_events[start:]
+        # Section 1, Cut off, then run again: a success another caller put on a head before
+        # the call read what it judges that head from came, for the call, before it; each
+        # open head is judged from its statuses as the call read them (`as_read`).
+        read_at = self.read_at(actor, start, listed, events)
+        seen = self.as_read(before_call, events, actor, read_at)
         self.outcomes.append(("withdraw", repo.name, head, answer["outcome"],
                               *(tuple(answer.get(key) or ())
                                 for key in ("marked", "failed", "kept", "not_judged"))))
@@ -1566,7 +1563,7 @@ class World:
         needed = self.chosen(repo, head, takes, marked | set(answer["marked"]),
                              set(answer["marked"]) if answer["outcome"] == "withdrawn"
                              else None)
-        self.raced(repo, head, actor, start, listed, events, before_call, prior | needed)
+        self.raced(repo, head, actor, events, read_at, seen, prior | needed)
         if opened and (marked or answer["marked"]):
             self.red(f"withdraw {head[:10]} had its first post refused, yet marked "
                      + ",".join(sorted(marked | set(answer["marked"]))), "withdrawn-a")
@@ -1610,7 +1607,7 @@ class World:
             self.calls[-1]["marked"] |= marked | frame["marked"]
             self.calls[-1]["failed"] |= set(answer["failed"]) | frame["failed"]
         if answered:
-            self.nothing_more(repo, head, answer, marked, needed, takes, prior, before_call)
+            self.nothing_more(repo, head, answer, marked, needed, takes, prior, seen)
         own = {rid for rid in marked if self.made.get(rid) == place} & needed
         if answer["outcome"] == "withdrawn":
             self.mark("withdrawn")
@@ -1620,10 +1617,10 @@ class World:
             if self.pending.get(place):
                 self.mark("withdrawal-completes-earlier")
             self.withdrawn |= needed | self.pending.pop(place, set())
-            self.check("after withdrawal", withdrawal=True, before=before_call)
+            self.check("after withdrawal", withdrawal=True, before=seen)
             # A head a `withdraw` made inside this one failed afterwards was kept here.
             self.kept(repo, [h for h in answer["kept"] if h not in frame["failed"]],
-                      before_call, gone=taken | needed)
+                      seen, gone=taken | needed)
         elif own and answer["outcome"] in ("unread", "unconfirmed"):
             # Section 1, A withdrawal is completed by the next one: what this call marked of
             # what it takes.
@@ -1679,26 +1676,25 @@ class World:
                 self.red(f"withdraw {head[:10]} left {other[:10]} out of kept, which keeps "
                          "its cover here without what the withdrawal takes", "withdrawn-b")
 
-    def raced(self, repo, head, actor, start, listed, events, before, gone):
+    def raced(self, repo, head, actor, events, read_at, seen, gone):
         """Section 1, Cut off, then run again, its one exception: on an open head (not the
-        named commit), each `success` another caller posted after this call read the list
-        of open heads and before its readback of the head ended (its last read there that
-        showed its `failure`), with whether *Afterwards* lets it stand: judged from the
-        statuses before the call with it the newest, the head cannot be judged or does not
-        rest there on what is withdrawn (covered with those reviews, not without)."""
-        reads = [at for who, at in self.server.listed[listed:] if who == actor and at >= start]
-        if not reads:
-            return
+        named commit), each `success` another caller posted after the call read what it
+        judges that head from (`read_at`) and before its readback of the head ended (its
+        last read there that showed its `failure`), with whether *Afterwards* lets it
+        stand: judged from the statuses as the call read them (`as_read`) with it the
+        newest, the head cannot be judged or does not rest there on what is withdrawn
+        (covered with those reviews, not without)."""
         poster = self.server.identities.get(actor, actor)
         for i, e in enumerate(events):
-            if (start + i < reads[0] or e.action != "post" or e.actor == actor
+            at = read_at(e.commit)
+            if (at is None or i < at or e.action != "post" or e.actor == actor
                     or e.state != "success" or e.commit == head):
                 continue
             settled = [j for j, r in enumerate(events) if r.action == "read"
                        and r.actor == actor and r.commit == e.commit and r.state == "failure"]
             if settled and settled[-1] < i:
                 continue
-            judged = {c: list(statuses) for c, statuses in before.items()}
+            judged = {c: list(statuses) for c, statuses in seen.items()}
             judged.setdefault(e.commit, []).insert(0, e.status)
             stands = not self.judgeable(repo, e.commit, judged)
             if not stands:
@@ -1707,6 +1703,36 @@ class World:
                           or not self.missing_at(repo, e.commit, at, gone))
             race = self.races.setdefault(e.commit, dict(poster=poster, keys={}))
             race["keys"][status_key(e.status)] = stands
+
+    def read_at(self, actor, start, listed, events):
+        """Section 1, Cut off, then run again: where in this call's status events the call
+        read what it judges a head from: its first read of the head's statuses before it
+        posted there, else its first read of the open heads' list (None when it read
+        neither)."""
+        lists = [at - start for who, at in self.server.listed[listed:]
+                 if who == actor and at >= start]
+        found, posted = {}, set()
+        for i, e in enumerate(events):
+            if e.actor != actor:
+                continue
+            if e.action in ("post", "refused") or (e.action, e.state) == ("unread",
+                                                                          "post_status"):
+                posted.add(e.commit)
+            elif e.action == "read" and e.commit not in found and e.commit not in posted:
+                found[e.commit] = i
+        first = lists[0] if lists else None
+        return lambda commit: found.get(commit, first)
+
+    def as_read(self, before, events, actor, read_at):
+        """Every commit's statuses as the call read them: as they stood before it, with each
+        status another caller posted on that commit before the call read what it judges the
+        commit from (`read_at`), which came, for the call, before it."""
+        seen = {commit: list(statuses) for commit, statuses in before.items()}
+        for i, e in enumerate(events):
+            at = read_at(e.commit)
+            if e.action == "post" and e.actor != actor and at is not None and i < at:
+                seen.setdefault(e.commit, []).insert(0, e.status)
+        return seen
 
     def judgeable(self, repo, head, before):
         """Whether `withdraw` can judge an open head (`judged_open` from `before`): one base
