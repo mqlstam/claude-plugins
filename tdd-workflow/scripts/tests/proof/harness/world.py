@@ -1779,6 +1779,10 @@ class World:
                     if rid in written:  # a marker an earlier withdrawal wrote stays
                         written[rid].unlink()
                         self.written.discard(written[rid])
+                        # The killed call marked only what it left (section 1, A
+                        # withdrawal is completed by the next one): never owed later.
+                        for own in self.pending.values():
+                            own.discard(rid)
             else:
                 self.server.arm(*self.cut)
                 run()

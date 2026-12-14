@@ -538,6 +538,10 @@ out is on no course ending on the commit's tree (they kill `withdraw-undermarks`
 `withdraw-counts-other-marks`, which the courses put back at the worlds they were pinned
 on before). Drawn from 491 (`World.full_twins`, its own stream): a quarter of the READY
 full reviews are made twice, so a commit under a withdrawn one can be covered two ways.
+A `withdraw` killed between two of its mark writes owes the next one only the marks it
+left: the markers taken off again leave what is pending (seed 568, a set of two twin full
+reviews, killed after the first: the head over the second stays covered, and the next
+`withdrawn` call keeps it).
 
 **The refusal shape across a merge, and no wider (S2).** `rd4-stray-publish-only` and
 `rd4-nostray-publish-only`: H on M with the cure's delta from M, with and without the
