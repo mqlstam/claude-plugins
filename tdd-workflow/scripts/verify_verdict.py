@@ -36,6 +36,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2807,28 +2808,45 @@ def _named_base(sandbox: _Sandbox, url: object, repo: str, head: str) -> tuple[s
     return named, None
 
 
+def _successes_naming(
+    sandbox: _Sandbox, statuses: list[dict], repo: str, head: str
+) -> Iterator[tuple[dict, str | None, str | None]]:
+    """Each `success` on `head`, newest first, with the base it names and why it names
+    none (`_named_base`)."""
+    for status in statuses:
+        if status.get("context") == CONTEXT and status.get("state") == "success":
+            named, why = _named_base(sandbox, status.get("target_url"), repo, head)
+            yield status, named, why
+
+
 def _bases_judged_at(
     sandbox: _Sandbox, commit: str, current: _BaseResolution, statuses: list[dict], repo: str
-) -> tuple[list[str], list[str]]:
-    """The bases `withdraw` judges `commit` at (§8, "What it marks"), and why any is left out:
-    the one GitHub names now, then each one a `success` on it names, whoever posted it (an
-    unpinned gate takes anyone's). After a merge back moved its merge base, the review a
-    success rested on covers it only at the base that success names."""
-    bases: list[str] = []
+) -> tuple[dict[str, list[str]], list[str]]:
+    """The bases `withdraw` judges `commit` at (§8, "What it marks"), each with who named it,
+    and why any is left out: the one GitHub names now, then each one a `success` on it
+    names, whoever posted it (an unpinned gate takes anyone's). After a merge back moved its
+    merge base, the review a success rested on covers it only at the base that success
+    names. Who named a base is printed, so a withdrawal widened by a success naming an older
+    ancestor shows why (§14)."""
+    bases: dict[str, list[str]] = {}
     notes: list[str] = []
     if current.status == "ok" and current.base is not None:
-        bases.append(current.base)
+        bases[current.base] = ["the base GitHub names now"]
     else:
         notes.append(f"cannot judge commit {commit[:12]} in this clone ({current.reason})")
-    for status in statuses:
-        if status.get("context") != CONTEXT or status.get("state") != "success":
-            continue
-        named, why = _named_base(sandbox, status.get("target_url"), repo, commit)
-        if named is not None and named not in bases:
-            bases.append(named)
+    for status, named, why in _successes_naming(sandbox, statuses, repo, commit):
+        if named is not None:
+            who = f"a success from {status.get('creator') or 'a poster GitHub does not name'}"
+            if who not in bases.setdefault(named, []):
+                bases[named].append(who)
         elif why is not None and why not in notes:
             notes.append(why)
     return bases, notes
+
+
+def _judged_at_line(bases: dict[str, list[str]]) -> str:
+    """Each base judged at and who named it, for the printed answer."""
+    return "judged at " + ", ".join(f"{base[:12]} ({'; '.join(who)})" for base, who in bases.items())
 
 
 def _fetch_pointers(server, heads: list[str], pointers: dict[str, str]) -> str | None:
@@ -2923,6 +2941,7 @@ def withdraw(
     machine: str | None = None,
 ) -> dict:
     """Run the landing-v2.md §8 withdrawal rule against `server`."""
+    judged_at = ""  # the bases the commit was judged at and who named each, once judged
 
     def reply(
         outcome: str,
@@ -2941,7 +2960,7 @@ def withdraw(
             "kept": list(kept or []),
             "not_judged": list(not_judged or []),
             "pointers": dict(pointers or {}),
-            "reason": msg,
+            "reason": "; ".join(part for part in (msg, judged_at) if part),
         }
 
     common_dir = GitPort.common_git_dir(clone)
@@ -2974,20 +2993,18 @@ def withdraw(
     failed.append(commit)
 
     # Step 2 (What it marks): find every receipt `commit`'s coverage rests on in this clone.
-    no_mark_kind = "uncovered"
+    pointer_owed = True  # nothing marked: the answer carries the commit's review pointer
     no_mark_detail = ""
     base_notes: list[str] = []  # bases a success names that name nothing here, and why
     to_fail: list[str] = []
 
     if resolved_machine is None:
-        no_mark_kind = "uncovered"
         no_mark_detail = "missing machine identifier (/etc/machine-id or IOPlatformUUID); no receipts read"
     else:
         with _Sandbox(common_dir) as sandbox:
             branch: str | None = None
             repo: str | None = None
             if not sandbox.is_commit(commit):
-                no_mark_kind = "uncovered"
                 no_mark_detail = f"commit {commit[:12]} is not in this clone; review is elsewhere"
             else:
                 try:
@@ -3010,20 +3027,25 @@ def withdraw(
                         )
                     raise
                 bases, base_notes = _bases_judged_at(sandbox, commit, base_res, statuses, repo)
+                if bases:
+                    judged_at = _judged_at_line(bases)
                 # The union over those bases of what its coverage rests on, each computed as if
                 # no review were marked; uncovered only where no base covers it.
                 to_mark: list[str] = []
                 details: list[str] = []
+                kinds: set[str] = set()
                 for base in bases:
                     mc = _collect_receipts_to_mark(sandbox, common_dir, commit, base, machine=resolved_machine)
                     if mc.kind == "marked":
                         to_mark.extend(rid for rid in mc.receipt_ids if rid not in to_mark)
                         continue
-                    if mc.kind == "no_changes":
-                        no_mark_kind = "no_changes"
+                    kinds.add(mc.kind)
                     details.append(mc.detail if len(bases) == 1 else f"at base {base[:12]}: {mc.detail}")
                 if not to_mark:
                     no_mark_detail = "; ".join([*details, *base_notes]) + ("" if bases else "; review is unmarked")
+                    # None is owed only where the commit has no changes from every base it
+                    # was judged at: there it needed no review.
+                    pointer_owed = kinds != {"no_changes"}
                 # Every receipt this withdrawal marks, its markers written by an earlier run of
                 # it included; only a missing marker is written.
                 timestamp = _now_utc()
@@ -3064,8 +3086,9 @@ def withdraw(
                         )
                     raise
 
-                # Each green head with the URL of the success that makes it green.
-                green_heads: list[tuple[str, str | None]] = []
+                # Each green head, with the URL of the success that makes it green and the
+                # head's statuses where this call has read them.
+                green_heads: list[tuple[str, str | None, list[dict] | None]] = []
                 seen_heads: set[str] = {commit}
                 for entry in open_prs:
                     head_oid, listed = entry.get("head"), entry.get("commit")
@@ -3078,13 +3101,13 @@ def withdraw(
                         )
                     if head_oid in seen_heads:
                         continue
-                    verdict, url = entry.get("verdict"), entry.get("target_url")
-                    if listed != head_oid or (verdict == "success" and not url):
+                    verdict, url, read = entry.get("verdict"), entry.get("target_url"), None
+                    if listed != head_oid:
                         # The head's own statuses decide: the verdict was read from another
                         # commit of the pull request (S10 broken) or from none, never "not
-                        # green"; or the list gave no URL for the success that makes it green.
+                        # green".
                         try:
-                            newest = _newest_verdict_status(server.statuses(head_oid))
+                            read = server.statuses(head_oid)
                         except Exception as exc:
                             if _is_error(exc, "NotFound"):
                                 not_judged.append(head_oid)
@@ -3098,11 +3121,12 @@ def withdraw(
                                     msg=f"statuses failed for open head {head_oid[:12]}: {exc}",
                                 )
                             raise
+                        newest = _newest_verdict_status(read)
                         verdict = newest.get("state") if newest is not None else None
                         url = newest.get("target_url") if newest is not None else None
                     if verdict == "success":
                         seen_heads.add(head_oid)
-                        green_heads.append((head_oid, url))
+                        green_heads.append((head_oid, url, read))
 
                 if green_heads and repo is None:
                     try:
@@ -3115,17 +3139,43 @@ def withdraw(
                         raise
                 receipts_current = _load_receipts(common_dir, machine=resolved_machine)
                 receipts_unmarked = _as_if_unmarked(receipts_current)
-                for head_oid, url in green_heads:
+                for head_oid, url, read in green_heads:
                     if not sandbox.is_commit(head_oid):
                         not_judged.append(head_oid)
                         continue
-                    # A success is true or false at the base it names: the head is judged where
-                    # the success that makes it green was judged; at the base GitHub names now
-                    # when that success names none (from before 1.23.0, a poster without a URL,
-                    # or a base not under the head, another poster's). An older success it no
-                    # longer shows is no verdict it keeps.
+                    # A success is true or false at the base it names: the head is judged at the
+                    # base named by the newest success on it that names one. A success that
+                    # names none (from before 1.23.0, a poster without a URL, or a base not
+                    # under the head) is passed over, being no verdict a gate can take: another
+                    # poster's without a URL, over a failure this call posted, would otherwise
+                    # move the base a run after a cut judges at. The list gives the newest
+                    # status only, so a head whose newest success names none costs one read.
                     base, _why = _named_base(sandbox, url, repo, head_oid)
                     if base is None:
+                        if read is None:
+                            try:
+                                read = server.statuses(head_oid)
+                            except Exception as exc:
+                                if _is_error(exc, "NotFound"):
+                                    not_judged.append(head_oid)
+                                    continue
+                                if _is_error(exc, "Unread"):
+                                    return reply(
+                                        "unread",
+                                        marked=marked_written,
+                                        failed=failed,
+                                        kept=kept,
+                                        not_judged=not_judged,
+                                        pointers=pointers,
+                                        msg=f"statuses failed for open head {head_oid[:12]}: {exc}",
+                                    )
+                                raise
+                        base = next(
+                            (named for _s, named, _w in _successes_naming(sandbox, read, repo, head_oid) if named),
+                            None,
+                        )
+                    if base is None:
+                        # No success on it names a base: judged at the base GitHub names now.
                         h_res = _resolve_base_with_server(sandbox, branch, head_oid, server)
                         if h_res.status == "unread":
                             return reply(
@@ -3221,7 +3271,7 @@ def withdraw(
 
     if not marked_written:
         msg = no_mark_detail
-        if no_mark_kind == "uncovered" and rb.commit_prior_pointer:
+        if pointer_owed and rb.commit_prior_pointer:
             msg = f"{msg}; review pointer: {rb.commit_prior_pointer}"
         if len(failed) > 1:
             msg = f"{msg}; completed earlier withdrawal on {len(failed) - 1} open head(s)"

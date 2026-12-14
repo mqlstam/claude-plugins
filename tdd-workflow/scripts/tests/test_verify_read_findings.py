@@ -367,6 +367,51 @@ class WithdrawAtNamedBasesTest(unittest.TestCase):
                 w = _run_world(flow, rule=vs)
                 self.assertEqual([str(red) for red in w.problems], [])
 
+    def test_the_answer_names_each_base_and_who_named_it(self):
+        """Any poster's `success` naming an older ancestor widens a withdrawal, and the clone
+        cannot tell such a base from one a gate once took (landing-v2.md section 14), so the
+        answer names each base it judged at and who named it. H on the hotfix commit A,
+        published at L; a merge back moves its merge base to A, and a colleague's `success`
+        names A: the answer names A as the base GitHub names now and as the colleague's, and
+        L as the publisher's (the read of 2ad6d9e, F8)."""
+
+        def flow(w: World):
+            a = w.change(w.base, "A", {"hotfix": "a1"})
+            h = w.change(a, "H", {"feature": "h1"})
+            w.review(h)
+            w.publish(h)
+            publisher = w.server.newest(h)["creator"]
+            w.advance(w.clean(w.track(), a, "merge back"), "merge-on-main")
+            with w.server.as_actor("colleague"):
+                w.server.put(h, "success", "looks good to me", vv.target_url(w.server.name, a, h))
+            answer = w.withdraw(h)
+            self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+            self.assertIn(f"judged at {a[:12]} (the base GitHub names now; a success from colleague), "
+                          f"{w.base[:12]} (a success from {publisher})", answer["reason"])
+
+        w = _run_world(flow, rule=vs)
+        self.assertEqual([str(red) for red in w.problems], [])
+
+    def test_bases_of_different_kinds_keep_the_review_pointer(self):
+        """Nothing marked, the answer of a commit uncovered at a base carries its review
+        pointer, also where another base it is judged at gives "no changes": H, with L2's
+        tree on L2, has no changes there; a colleague's `success` names L, under L2, where H
+        is uncovered (the read of 2ad6d9e, its third doubt)."""
+
+        def flow(w: World):
+            l2 = w.on_main({"later": "d1"})
+            h = hcommit(w.dev, "H", htree(w.dev, l2), l2)
+            w.send(h)
+            with w.server.as_actor("colleague"):
+                w.server.put(h, "success", "colleague's verdict", vv.target_url(w.server.name, w.base, h))
+            answer = w.withdraw(h)
+            self.assertEqual((answer["outcome"], answer["marked"]), ("withdrawn", []), answer["reason"])
+            self.assertIn("no changes from base", answer["reason"])
+            self.assertIn("review pointer: colleague's verdict", answer["reason"])
+
+        w = _run_world(flow, rule=vs)
+        self.assertEqual([str(red) for red in w.problems], [])
+
 
 class OpenHeadAtItsNamedBaseTest(unittest.TestCase):
     def test_an_open_head_is_judged_where_its_success_was_judged(self):
@@ -428,11 +473,11 @@ class OpenHeadAtItsNamedBaseTest(unittest.TestCase):
     def test_a_base_not_under_the_head_is_named_by_no_success(self):
         """A success names a base when the one parser reads it and the base is under the head
         in this clone; one whose base is not (another poster's: an unpinned gate takes
-        anyone's) names none, and the head is judged at the base GitHub names now. H2, H's
-        tree committed again on L, is green on H's review r; another poster's newer success
-        on H2 names a later commit of main, or a commit this clone lacks. `withdraw H` fails
-        H2 instead of leaving it green on a withdrawn review (landing-v2.md section 8, "What
-        it reaches"; INTERFACE section 1, Withdrawn (b))."""
+        anyone's) names none and is passed over. H2, H's tree committed again on L, is green
+        on H's review r; another poster's newer success on H2 names a later commit of main,
+        or a commit this clone lacks. `withdraw H` judges H2 where its own success names, and
+        fails it instead of leaving it green on a withdrawn review (landing-v2.md section 8,
+        "What it reaches"; INTERFACE section 1, Withdrawn (b))."""
 
         def foreign(base_of):
             def flow(w: World):
@@ -455,6 +500,88 @@ class OpenHeadAtItsNamedBaseTest(unittest.TestCase):
                               ("a_commit_the_clone_lacks", lambda later: "e" * 40)):
             with self.subTest(base=name):
                 w = _run_world(foreign(base_of), rule=vs)
+                self.assertEqual([str(red) for red in w.problems], [])
+
+    def test_a_success_that_names_no_base_is_passed_over(self):
+        """An open head is judged at the base named by the newest `success` on it that names
+        one; a `success` that names none is passed over, being no verdict a gate can take. G,
+        H's tree committed on the hotfix commit A, is green on H's review r at L.
+        - A colleague's `success` without a URL lands on G before a merge back moves G's
+          merge base to A: `withdraw H` judges G at L, where r alone covered it, and fails
+          it, instead of leaving it not judged at A (the read of 2ad6d9e, F6). Through the
+          real port the list gives no URL for G's newest status, which costs one read of
+          G's statuses.
+        - Run again after a colleague's `success` without a URL landed over the `failure` the
+          first run posted on G: the rerun judges G at the same base and fails it again,
+          as the uncut call did (F5).
+        - A head no `success` on it names a base for (H2, H's tree on L, green only on a
+          colleague's `success` without a URL) is judged at the base GitHub names now.
+        (landing-v2.md section 8, "What it reaches"; INTERFACE section 1, Withdrawn.)"""
+
+        def moved(w: World):
+            a = w.change(w.base, "A", {"hotfix": "a1"})
+            h = w.change(a, "H", {"feature": "h1"})
+            r = w.review(h)
+            w.publish(h)
+            g = hcommit(w.dev, "G", htree(w.dev, h), a)  # H's tree on A: covered by r at L
+            w.publish(g)
+            return a, h, g, r
+
+        def merge_back(w: World, a: str, g: str):
+            w.advance(w.clean(w.track(), a, "merge back"), "merge-on-main")
+            self.assertEqual(hgit(w.remote, "merge-base", w.server.tip, g), a)
+
+        def colleague(w: World, commit: str):
+            with w.server.as_actor("colleague"):
+                w.server.put(commit, "success", "looks good to me", None)
+
+        def colleague_before_the_merge_back(port: bool):
+            def flow(w: World):
+                a, h, g, r = moved(w)
+                colleague(w, g)
+                merge_back(w, a, g)
+                if port:
+                    # Each statuses read, with the verdict the commit had when it was read.
+                    read, statuses = [], w.server.statuses
+                    w.server.statuses = lambda commit: (read.append((commit, w.server.verdict(commit))),
+                                                        statuses(commit))[1]
+                    server = vv.GitHubServer("o/r", "tok", urlopen=_ForgeOverHttp(w.server))
+                    answer = vs.withdraw(str(w.dev), h, "review retracted", server, machine="desktop")
+                    self.assertEqual(read.count((g, "success")), 1)
+                else:
+                    answer = w.withdraw(h)
+                self.assertEqual((answer["outcome"], answer["marked"]), ("withdrawn", [r]), answer["reason"])
+                self.assertEqual((answer["failed"], answer["not_judged"]), ([h, g], []))
+                self.assertEqual(w.server.verdict(g), "failure")
+            return flow
+
+        def rerun_after_a_colleague_over_the_failure(w: World):
+            a, h, g, r = moved(w)
+            merge_back(w, a, g)
+            self.assertEqual(w.withdraw(h)["failed"], [h, g])
+            colleague(w, g)
+            answer = w.withdraw(h)
+            self.assertEqual((answer["outcome"], answer["marked"]), ("withdrawn", [r]), answer["reason"])
+            self.assertEqual((answer["failed"], answer["not_judged"]), ([h, g], []))
+            self.assertEqual(w.server.verdict(g), "failure")
+
+        def no_success_names_a_base(w: World):
+            h = w.change(w.base, "H", {"feature": "h1"})
+            r = w.review(h)
+            w.publish(h)
+            h2 = hcommit(w.dev, "H2", htree(w.dev, h), w.base)
+            w.open_pull(h2)
+            colleague(w, h2)
+            answer = w.withdraw(h)
+            self.assertEqual((answer["outcome"], answer["marked"]), ("withdrawn", [r]), answer["reason"])
+            self.assertEqual((answer["failed"], answer["not_judged"]), ([h, h2], []))
+
+        for name, flow in (("colleague_before_the_merge_back", colleague_before_the_merge_back(False)),
+                           ("colleague_before_the_merge_back_real_port", colleague_before_the_merge_back(True)),
+                           ("rerun_after_a_colleague_over_the_failure", rerun_after_a_colleague_over_the_failure),
+                           ("no_success_names_a_base", no_success_names_a_base)):
+            with self.subTest(flow=name):
+                w = _run_world(flow, rule=vs)
                 self.assertEqual([str(red) for red in w.problems], [])
 
 
