@@ -17,8 +17,9 @@ Ports boundary (§11):
   3. `remote.origin.url` (`config --get remote.origin.url`),
   4. object format (read from `<common_dir>/config`),
   5. push URL for a 404 refusal (`remote get-url --push origin`),
-  6. the commit it tracks as main (`origin/HEAD`, else `origin/main`): the base `review-start
-     --full` takes, and for a refusal's cure whether `git fetch origin` is part of it.
+  6. the commit it tracks as main (`origin/HEAD`, else `origin/main`) and the branch that ref
+     names: the base `review-start --full` takes, and for a refusal's cure whether `git fetch
+     origin` and `git remote set-head origin --auto` are part of it.
 """
 from __future__ import annotations
 
@@ -337,8 +338,10 @@ class GitPort:
         return url or None
 
     @staticmethod
-    def tracking_tip(clone: str) -> tuple[str | None, str | None]:
-        """(ref, commit) the clone tracks as main: `origin/HEAD`, else `origin/main`; or (None, None)."""
+    def tracking_tip(clone: str) -> tuple[str | None, str | None, str | None]:
+        """(ref, commit, branch) the clone tracks as main: `origin/HEAD`, else `origin/main`; or
+        (None, None, None). `branch` is origin's branch the ref names: the one `origin/HEAD`
+        points at, None when it points at none."""
         for ref in ("refs/remotes/origin/HEAD", "refs/remotes/origin/main"):
             res = bounded.run(
                 ["git", "-c", "safe.directory=*", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
@@ -348,8 +351,16 @@ class GitPort:
             )
             oid = res.stdout.strip() if res.returncode == 0 else ""
             if _is_full_oid(oid):
-                return ref, oid
-        return None, None
+                named = bounded.run(
+                    ["git", "-c", "safe.directory=*", "rev-parse", "--verify", "--quiet", "--symbolic-full-name", ref],
+                    GIT_TIMEOUT_S,
+                    cwd=clone,
+                    env=_clean_git_env(),
+                )
+                full = named.stdout.strip() if named.returncode == 0 else ""
+                branch = full.removeprefix("refs/remotes/origin/") if full.startswith("refs/remotes/origin/") else ""
+                return ref, oid, (branch if branch and branch != "HEAD" else None)
+        return None, None, None
 
 
 class _Sandbox:
@@ -1708,6 +1719,8 @@ def _cure(
     *,
     full_base: str | None,
     tracking_ref: str | None,
+    tracked_branch: str | None,
+    default_branch: str | None,
     named_commit: str | None,
 ) -> str:
     """What a refusal of `head` at `base` says to do (§4, "A refusal names the cure"): the
@@ -1716,18 +1729,25 @@ def _cure(
     The command carries `--commit <named_commit>`: `publish` names H always, since without
     it review-start reads the working tree, which a changed or untracked file makes another
     tree than H's; review-start names its own `--commit` again, and none when it was asked
-    about the working tree, which has no commit to name. `git fetch origin` comes first when the merge base review-start asks at
-    here (`full_base`) is not `base`, and with `git remote set-head` when the clone tracks
-    no main.
+    about the working tree, which has no commit to name. `git fetch origin` comes first when
+    the merge base review-start asks at here (`full_base`) is not `base`; `git remote set-head
+    origin --auto` joins it when the clone tracks no main, or tracks another branch than
+    GitHub's default (`default_branch`, None where the caller did not read it), which a
+    fetch does not move.
     """
     flag = f" --commit {named_commit}" if named_commit else ""
     steps, why = "", None
-    if full_base != base:
+    set_head = "`git fetch origin`, `git remote set-head origin --auto`, then "
+    if tracking_ref is None:
+        steps = set_head
+        why = f"this clone tracks no main (`origin/HEAD` or `origin/main`), the server's base is {base[:12]}"
+    elif default_branch is not None and tracked_branch != default_branch:
+        steps = set_head
+        names = f"names branch {tracked_branch}" if tracked_branch else "names no branch"
+        why = f"this clone's {tracking_ref.removeprefix('refs/remotes/')} {names}, GitHub's default branch is {default_branch}"
+    elif full_base != base:
         steps = "`git fetch origin`, then "
-        if tracking_ref is None:
-            steps = "`git fetch origin`, `git remote set-head origin --auto`, then "
-            why = f"this clone tracks no main (`origin/HEAD` or `origin/main`), the server's base is {base[:12]}"
-        elif full_base is None:
+        if full_base is None:
             why = (
                 f"this clone's {tracking_ref.removeprefix('refs/remotes/')} shares more than one merge "
                 f"base with it, the server's is {base[:12]}"
@@ -1757,7 +1777,7 @@ def refusal_before_review(
     """
     if machine is None:
         return "missing machine identifier (/etc/machine-id or IOPlatformUUID); `publish` reads no receipts"
-    tracking_ref, tip = GitPort.tracking_tip(clone)
+    tracking_ref, tip, _ = GitPort.tracking_tip(clone)
     if tip is None:
         return (
             "this clone tracks no main (`origin/HEAD` or `origin/main`), so the rule cannot be asked "
@@ -1788,6 +1808,8 @@ def refusal_before_review(
         bases[0],
         full_base=bases[0],
         tracking_ref=tracking_ref,
+        tracked_branch=None,
+        default_branch=None,
         named_commit=request.get("commitSnapshot"),
     )
     return (
@@ -2349,7 +2371,7 @@ def _publish_core(
                 else:
                     raise
             if is_branch_head:
-                tracking_ref, tip = GitPort.tracking_tip(clone)
+                tracking_ref, tip, tracked_branch = GitPort.tracking_tip(clone)
                 full_base = sandbox.unique_merge_base(head, tip) if tip else None
                 cure = _cure(
                     sandbox,
@@ -2358,6 +2380,8 @@ def _publish_core(
                     base_res.base,
                     full_base=full_base,
                     tracking_ref=tracking_ref,
+                    tracked_branch=tracked_branch,
+                    default_branch=branch,
                     named_commit=head,
                 )
             else:

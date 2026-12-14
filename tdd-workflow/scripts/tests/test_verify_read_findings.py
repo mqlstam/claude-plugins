@@ -1059,6 +1059,31 @@ class CureTest(unittest.TestCase):
             with self.subTest(flow.__name__):
                 _run_world(flow)
 
+    def test_a_tracking_ref_on_another_branch_is_told_set_head(self):
+        """A clone whose `origin/HEAD` names another branch than GitHub's default (a renamed
+        default branch, which a fetch does not move) is told `git remote set-head origin
+        --auto` before the review, as one that tracks no main is; made as named, the same
+        `publish` publishes (the read of f98686f, doubt 3; landing-v2.md section 4, the cure
+        bullet)."""
+
+        def flow(w: World):
+            self._here(w)
+            m = w.on_main({"m": "main-m"})
+            # The default branch was `old` when this clone was made; GitHub's is `main` now.
+            hgit(w.dev, "update-ref", "refs/remotes/origin/old", w.base)
+            hgit(w.dev, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/old")
+            head = w.change(m, "H", {"f": "feature"})
+            w.send(head, branch="feat")
+            cure = self._refused(w, head)
+            self.assertEqual(
+                cure,
+                "`git fetch origin`, `git remote set-head origin --auto`, then "
+                f"`review-start --full --commit {head}` "
+                "(this clone's origin/HEAD names branch old, GitHub's default branch is main)")
+            self._follow(w, head, cure)
+
+        _run_world(flow)
+
     def test_refusal_names_the_cure(self):
         """F7: publish's refusal names the review that would be accepted, from what the rule
         found: a delta from the nearest covered commit under the head; else a full review,

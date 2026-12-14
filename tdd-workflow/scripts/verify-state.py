@@ -474,7 +474,7 @@ def review_start(
                 print("refused: commit is not a merge of two parents; integration review reads a merge of main")
                 return 1
             ours, theirs = parents
-            ref_name, main_tip = GitPort.tracking_tip(str(root))
+            ref_name, main_tip, _ = GitPort.tracking_tip(str(root))
             if main_tip is not None:
                 ok_anc, on_main = sandbox.is_ancestor(theirs, main_tip)
                 if not ok_anc:
@@ -526,7 +526,7 @@ def review_start(
                 tree = snapshot_tree(root, contents)
 
             if kind == "full":
-                ref_name, main_tip = GitPort.tracking_tip(str(root))
+                ref_name, main_tip, _ = GitPort.tracking_tip(str(root))
                 if main_tip is None:
                     base_tree = None
                 else:
@@ -791,7 +791,7 @@ def adopt_squash(root: Path, repo: str) -> int:
     if not branch:
         print("refused: HEAD is detached; adopt-squash runs on the branch being shipped")
         return 1
-    main_ref, main_tip = GitPort.tracking_tip(str(root))
+    main_ref, main_tip, _ = GitPort.tracking_tip(str(root))
     if not main_ref or not main_tip:
         print("refused: refs/remotes/origin/main is missing; `git fetch origin` first")
         return 1
