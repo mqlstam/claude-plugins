@@ -5,7 +5,7 @@ import shutil
 from pathlib import Path
 
 from server import REFUSALS, blobs, git, merge, tree
-from world import commit, edit, review_dir
+from world import EARLY, commit, edit, review_dir
 
 
 def retract(w, kind):
@@ -1337,6 +1337,31 @@ def date_skew(w):
     w.publish(h)
 
 
+def shallow_side(w, whole):
+    """Section 1, What is refused, and the count (S2): H merges a change on the tip with a
+    change on L, a commit main took EARLY commits before the tip, and is read in a shallow
+    clone whose tracking ref was fetched one deep. `whole`: the clone was cloned whole
+    first, so it holds every object and only its shallow file cuts the tip off; the rule's
+    walks read objects, not the shallow file, its count is exact, and `publish` posts.
+    Else the clone was cloned three deep and lacks the commits from the tip back to L,
+    which a whole walk needs: refusing is honest (shallow)."""
+    late = w.on_main({"late": "side-late"}, "late", track=False)
+    for i in range(EARLY):
+        w.on_main({"early": f"side-early-{i}"}, f"early-{i}", track=False)
+    tip = w.track()
+    topic = w.change(tip, "T", {"side-topic": "side-topic"})
+    side = w.change(late, "S", {"side-side": "side-side"})
+    h = w.clean(topic, side, "H")
+    w.send(h, branch="feature")
+    reader = w.clone(*(() if whole else ("--depth=3",)), "--single-branch", "-b", "feature")
+    git(reader, "fetch", "-q", "--depth=1", "origin", f"{w.server.branch}:{w.tracking}")
+    assert git(reader, "rev-parse", "--is-shallow-repository") == "true"
+    assert (w.count_here(reader, tip, h) is not None) == whole
+    w.mark("shallow-clone")
+    w.review(h, repo=reader)
+    w.publish(h, repo=reader)
+
+
 EIGHTH_PASS = {
     "published-again-covered": lambda w: published_again(w, True),
     "published-again-uncovered": lambda w: published_again(w, False),
@@ -1363,4 +1388,6 @@ CASES = {
     "clone-driver": lambda w: conflict(w, driver=True),
     **ADDITIONS, **THIRD_PASS, **FOURTH_PASS, **FIFTH_PASS, **SIXTH_PASS, **SEVENTH_PASS,
     **EIGHTH_PASS,
+    "shallow-side": lambda w: shallow_side(w, False),
+    "shallow-side-whole": lambda w: shallow_side(w, True),
 }

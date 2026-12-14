@@ -339,6 +339,16 @@ the tip with a change on L: one merge base, complete evidence, and a limited wal
 counts L and everything under it (`date-miscounted`). The drawn worlds run their family
 on that history before the skewed head is published.
 
+A clone's own count and what it lacks are read as the rule's sandbox reads them: from
+the clone's objects alone, in an empty repository that borrows its object store, so a
+shallow file ends no walk and a missing parent fails one. A shallow or partial clone
+lacks what the judgement needs when it lacks any commit the head or a merge base reaches
+(two whole walks need every one), or a tree or blob of a commit from the merge base to
+the head or of a parent of one. The cases `shallow-side` and `shallow-side-whole` read
+the skewed shape (dates equal) in a clone whose tracking ref was fetched one deep: cloned
+three deep it lacks the run from the tip back to L and its refusal is honest; cloned
+whole it holds every object, and `publish` posts.
+
 **Scope.** Mode 1 only: one-token files. Within-file clean merges, rename
 detection, submodules and multi-slot conflict regions are not modelled. Mode 2 is
 left out because a marker region need not identify a single slot. The runner

@@ -984,9 +984,16 @@ class World:
         return local is not None and local != len(between(self.remote, self.server.tip, head))
 
     def count_here(self, repo, base, head):
-        """The clone's exact count of the head's commits its base lacks, or None when it
-        cannot make it (an object it lacks)."""
-        walks = [invoke(self.home[repo], "rev-list", rev, codes=(0, 128)) for rev in (base, head)]
+        """The clone's exact count of the head's commits its base lacks, as its objects alone
+        give it: two whole walks in an empty repository that borrows the clone's object
+        store, as the rule's sandbox walks (a shallow file ends no walk there; a missing
+        parent fails it). None when a walk fails."""
+        lens = self.root / "lens.git"
+        if not lens.exists():
+            git(self.root, "init", "-q", "--bare", str(lens))
+        env = {**os.environ,
+               "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(git_dir(self.home[repo]) / "objects")}
+        walks = [invoke(lens, "rev-list", rev, codes=range(256), env=env) for rev in (base, head)]
         if any(walk.returncode for walk in walks):
             return None
         gone = set(walks[0].stdout.split())
@@ -1030,8 +1037,9 @@ class World:
 
     def lacks(self, repo, head):
         """`partial` or `shallow` when this clone is one and lacks an object the judgement
-        needs: a commit from the merge base R names to the head, a parent of one, or a tree
-        or blob of any of them. None otherwise."""
+        needs: a commit the head or a merge base reaches (the count is two whole walks, and
+        a walk needs every commit under it), or a tree or blob of a commit from the merge
+        base R names to the head or of a parent of one. None otherwise."""
         clone = self.home[repo]
         if invoke(clone, "config", "--get", "remote.origin.promisor",
                   codes=(0, 1)).stdout.strip() == "true":
@@ -1046,7 +1054,9 @@ class World:
         for line in git(self.remote, "rev-list", "--parents", head).splitlines():
             if line.split()[0] not in gone:
                 needed.update(line.split())
-        known = git(clone, "cat-file", "--batch-check", data="\n".join(sorted(needed)) + "\n")
+        walked = set(git(self.remote, "rev-list", head, *bases).split())
+        known = git(clone, "cat-file", "--batch-check",
+                    data="\n".join(sorted(needed | walked)) + "\n")
         if any(line.endswith(" missing") for line in known.splitlines()):
             return kind
         objects = git(clone, "rev-list", "--objects", "--missing=print", "--no-walk",
