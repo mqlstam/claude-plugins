@@ -29,7 +29,7 @@ from test_verify_publish import (  # noqa: E402
 import bounded  # noqa: E402  (the scripts directory, put on the path by the line above)
 from server import NotFound as HarnessNotFound, Unread as HarnessUnread  # noqa: E402
 from world import World, commit as hcommit, edit as hedit  # noqa: E402
-from server import git as hgit, tree as htree  # noqa: E402
+from server import git as hgit, merge as hmerge, tree as htree  # noqa: E402
 
 
 def _marks(w: World) -> set[str]:
@@ -919,6 +919,11 @@ class TokenThroughPipeTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 20)
 
 
+def _reach(repo: str, rev: str) -> set[str]:
+    """The commits reachable from `rev`, by a whole walk, which no commit date stops."""
+    return set(hgit(repo, "rev-list", rev).split())
+
+
 class CureTest(unittest.TestCase):
     SCRIPT = str(HERE.parent / "verify-state.py")
 
@@ -1086,30 +1091,83 @@ class CureTest(unittest.TestCase):
 
     def test_several_merge_bases_name_no_review(self):
         """A head with several merge bases against the default branch is refused at step 2,
-        before any review is asked about: the refusal carries the clone's count and the
-        server's and names no review, and nothing is posted, whichever base the server names
-        (INTERFACE section 1, no success the gate can never take)."""
+        before any review is asked about: the refusal carries the server's count and the
+        clone's and names no review, and nothing is posted, whichever base the server names.
+        Merged with the default branch again, as the refusal says, the head has one base:
+        `publish` then names the review it needs, and made, it publishes (INTERFACE section 1,
+        no success the gate can never take; landing-v2.md section 5 step 2)."""
 
         def flow(w: World):
+            self._here(w)
             x = w.on_main({"x": "x1"})
             y = w.change(w.base, "Y", {"y": "y1"})
             w.send(y, branch="y")
             _merge_back(w, y)  # main takes Y while the topic takes main's X: a criss-cross
-            head = w.clean(y, x, "topic merge")
+            # The topic's own change on top: merged again, it still has something to review.
+            head = w.change(w.clean(y, x, "topic merge"), "T", {"t": "t1"})
             w.send(head, branch="feat")
             bases = hgit(w.remote, "merge-base", "--all", w.server.tip, head).split()
             self.assertEqual(sorted(bases), sorted([x, y]))
-            ahead = int(hgit(w.remote, "rev-list", "--count", f"{w.server.tip}..{head}"))
-            local = int(hgit(w.dev, "rev-list", "--count", f"{x}..{head}"))
+            ahead = len(_reach(w.remote, head) - _reach(w.remote, w.server.tip))
+            local = {len(_reach(w.dev, head) - _reach(w.dev, base)) for base in bases}
+            self.assertEqual(len(local), 1)  # the same from either base
             code, lines = self._publish(w, head)
             self.assertEqual(code, 3, lines)
             self.assertNotIn("review-start", "\n".join(lines))
-            self.assertEqual(sorted(map(int, re.findall(r"\b\d+\b", lines[0]))), sorted([local, ahead]))
+            numbers = re.findall(r"\b\d+\b", re.sub(r"\b[0-9a-f]{12,}\b", "", lines[0]))
+            self.assertEqual(sorted(map(int, numbers)), sorted([*local, ahead]))
             self.assertEqual(w.server.newest(head), {})
+            again = w.clean(head, w.track(), "merge main again")
+            w.send(again, branch="feat")
+            self._follow(w, again, self._refused(w, again))
 
         for seed in (0, 1):  # the server names either base
             with self.subTest(seed=seed):
                 _run_world(flow, seed=seed)
+
+    def test_commit_dates_out_of_order_count_exactly(self):
+        """A head with one merge base is counted exactly although commit dates are out of
+        order: git's limited walk `B..H` stops by date, and where an imported history's
+        commits are dated after the commits made on them it takes ancestors of B for new
+        ones (the builder's demonstration of 2026-12-14: 14 against 12). Against a server
+        that counts exactly the head was refused as one with several merge bases; reviewed,
+        it publishes (landing-v2.md section 5 step 2)."""
+
+        def dated(repo, subject, tree, parents, date):
+            env = {**os.environ, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
+            return hgit(repo, "commit-tree", tree, *[a for p in parents for a in ("-p", p)], "-m", subject, env=env)
+
+        def flow(w: World):
+            self._here(w)
+            r, tip = w.remote, w.server.tip
+            # An imported history, R and Y, dated after the commits main makes on it.
+            root = dated(r, "R", hedit(r, w.base, {"imp": "r1"}), [], "2026-11-01T00:00:00Z")
+            y = dated(r, "Y", hedit(r, root, {"imp": "y1"}), [root], "2026-12-01T00:00:00Z")
+            line = dated(r, "M", hedit(r, tip, {"imp": "y1"}), [tip, y], "2026-01-31T00:00:00Z")
+            for i in range(1, 9):  # longer than git's limited walk looks past its last new commit (5)
+                line = dated(r, f"Z{i}", hedit(r, line, {"z": f"z{i}"}), [line], f"2026-02-01T00:{i:02d}:00Z")
+            o = line
+            d = dated(r, "D", hedit(r, o, {"d": "d1"}), [o], "2026-04-01T00:00:00Z")
+            hgit(r, "update-ref", "refs/heads/" + w.server.branch, d, tip)
+            w.track()
+            f = dated(w.dev, "F", hedit(w.dev, o, {"f": "f1"}), [o], "2026-06-01T00:00:00Z")
+            s1 = dated(w.dev, "S1", hedit(w.dev, y, {"s": "s1"}), [y], "2026-05-01T00:00:00Z")
+            merged, conflicts = hmerge(w.dev, f, s1)
+            self.assertFalse(conflicts)
+            head = dated(w.dev, "H", merged, [f, s1], "2026-07-01T00:00:00Z")
+            w.send(head, branch="feat")
+            self.assertEqual(hgit(r, "merge-base", "--all", d, head).split(), [o])
+            exact = len(_reach(w.dev, head) - _reach(w.dev, o))
+            self.assertNotEqual(int(hgit(w.dev, "rev-list", "--count", f"{o}..{head}")), exact)
+            compare = w.server.compare
+
+            def counted_exactly(branch, commit):  # whether GitHub's count is: landing-v2.md section 14
+                return {**compare(branch, commit), "ahead_by": len(_reach(r, commit) - _reach(r, branch))}
+
+            w.server.compare = counted_exactly
+            self._follow(w, head, f"`review-start --full --commit {head}`")
+
+        _run_world(flow)
 
     def test_refusal_names_the_cure(self):
         """F7: publish's refusal names the review that would be accepted, from what the rule

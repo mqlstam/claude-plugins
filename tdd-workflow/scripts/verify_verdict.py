@@ -377,6 +377,9 @@ class _Sandbox:
         self._ancestor_cache: dict[tuple[str, str], tuple[bool, bool]] = {}
         self._merge_base_cache: dict[tuple[str, str], str | None] = {}
         self._merge_tree_cache: dict[tuple[str, str], tuple[bool, bool, str | None]] = {}
+        # Every commit a whole walk reached, with its tree and parents: closed under parents.
+        self._graph: dict[str, tuple[str, tuple[str, ...]]] = {}
+        self._reach_cache: dict[str, frozenset[str]] = {}
 
     @staticmethod
     def _detect_object_format(common_dir: Path) -> str:
@@ -523,31 +526,78 @@ class _Sandbox:
                     self._ancestor_cache[key] = (False, False)
         return self._ancestor_cache[key]
 
-    def rev_list_count(self, base: str, head: str) -> tuple[bool, int | None, str]:
-        if not (_is_full_oid(base) and _is_full_oid(head)):
-            return False, None, "invalid commit id"
-        res = self.git("rev-list", "--count", f"{base}..{head}")
+    def _walk_whole(self, oid: str) -> str | None:
+        """Puts every commit reachable from `oid` into the graph with one whole walk; None, or
+        git's error (a missing object fails it). A whole walk has nothing to exclude, so no
+        commit date can end it early: git's limited walk `B..H` stops by date and, on a
+        history where a commit is dated after its descendants, takes ancestors of B for new
+        ones (landing-v2.md §5 step 2)."""
+        if oid in self._graph:
+            return None
+        res = self.git("rev-list", "--parents", "--format=%T", oid)
         if res.returncode != 0:
-            detail = res.stderr.strip() or "git rev-list failed"
-            if self.has_shallow_file():
-                detail = f"shallow clone ({detail})"
-            return False, None, detail
-        try:
-            return True, int(res.stdout.strip()), ""
-        except ValueError:
-            return False, None, "non-integer rev-list count"
+            return res.stderr.strip() or "git rev-list failed"
+        found: dict[str, tuple[str, tuple[str, ...]]] = {}
+        lines = res.stdout.splitlines()
+        for header, tree in zip(lines[::2], lines[1::2]):
+            word, commit, *parents = header.split()
+            if word != "commit" or not _is_full_oid(commit) or not _is_full_oid(tree.strip()):
+                return f"unreadable rev-list line {header!r}"
+            found[commit] = (tree.strip(), tuple(parents))
+        if oid not in found or any(p not in found for _tree, parents in found.values() for p in parents):
+            return f"rev-list of {oid[:12]} did not reach every parent"
+        self._graph.update(found)
+        return None
+
+    def _reachable(self, oid: str) -> frozenset[str]:
+        """The commits reachable from `oid`, itself included; `oid` is in the graph."""
+        if oid not in self._reach_cache:
+            seen, todo = {oid}, [oid]
+            while todo:
+                for parent in self._graph[todo.pop()][1]:
+                    if parent not in seen:
+                        seen.add(parent)
+                        todo.append(parent)
+            self._reach_cache[oid] = frozenset(seen)
+        return self._reach_cache[oid]
+
+    def _between(self, base: str, head: str) -> tuple[list[tuple[str, str]] | None, str]:
+        """The commits reachable from `head` and not from `base`, as (commit, tree), oldest
+        first: every parent before its children, a commit's parents taken in their order. The
+        set and the order come from the graph alone, never from a commit date. (None, why)
+        when a walk fails."""
+        if not (_is_full_oid(base) and _is_full_oid(head)):
+            return None, "invalid commit id"
+        for oid in (head, base):  # B under H is then in the graph already: one walk
+            err = self._walk_whole(oid)
+            if err is not None:
+                return None, f"shallow clone ({err})" if self.has_shallow_file() else err
+        seen = set(self._reachable(base))
+        out: list[tuple[str, str]] = []
+        if head in seen:
+            return out, ""
+        seen.add(head)
+        stack = [(head, iter(self._graph[head][1]))]
+        while stack:
+            commit, parents = stack[-1]
+            parent = next((p for p in parents if p not in seen), None)
+            if parent is None:
+                stack.pop()
+                out.append((commit, self._graph[commit][0]))
+            else:
+                seen.add(parent)
+                stack.append((parent, iter(self._graph[parent][1])))
+        return out, ""
+
+    def count_between(self, base: str, head: str) -> tuple[bool, int | None, str]:
+        """How many commits are reachable from `head` and not from `base` (step 2's count)."""
+        pairs, err = self._between(base, head)
+        return (False, None, err) if pairs is None else (True, len(pairs), "")
 
     def ancestors_between(self, base: str, head: str) -> tuple[bool, list[tuple[str, str]]]:
-        """Commits in base..head as (commit_oid, tree_oid), oldest first (using plumbing rev-list)."""
-        res = self.git("rev-list", "--reverse", "--format=%H %T", f"{base}..{head}")
-        if res.returncode != 0:
-            return False, []
-        pairs: list[tuple[str, str]] = []
-        for line in res.stdout.splitlines():
-            parts = line.split()
-            if len(parts) == 2 and _is_full_oid(parts[0]) and _is_full_oid(parts[1]):
-                pairs.append((parts[0], parts[1]))
-        return True, pairs
+        """The commits reachable from `head` and not from `base` as (commit, tree), oldest first."""
+        pairs, _err = self._between(base, head)
+        return (False, []) if pairs is None else (True, pairs)
 
     def merge_bases(self, a: str, b: str) -> tuple[bool, list[str]]:
         if not (_is_full_oid(a) and _is_full_oid(b)):
@@ -2083,17 +2133,22 @@ def _resolve_base_with_server(
             reason=f"server merge base {base[:12]} is not an ancestor of {commit[:12]}",
         )
 
-    ok_cnt, local_count, err = sandbox.rev_list_count(base, commit)
+    ok_cnt, local_count, err = sandbox.count_between(base, commit)
     if not ok_cnt or local_count is None:
         return _BaseResolution(
             status="refused", reason=f"failed to count {base[:12]}..{commit[:12]}: {err}"
         )
+    # This clone's count is exact (whole walks): against an exact server count it differs only
+    # when the server's B is one of several merge bases, at none of which H lands as reviewed
+    # (whether GitHub's count is exact is landing-v2.md §14's; if not, a wrong reason, no success).
     if local_count != ahead_by:
         return _BaseResolution(
             status="refused",
             reason=(
-                f"commit count mismatch: local {local_count} != server ahead_by {ahead_by} "
-                "(multiple merge bases or missing objects)"
+                f"{commit[:12]} has several merge bases with {branch} (the server counts {ahead_by} "
+                f"commits on it that {branch} lacks, this clone {local_count} from the base "
+                f"{base[:12]} the server names), so no gate can land it at one base: merge "
+                f"{branch} into it again"
             ),
         )
     return _BaseResolution(status="ok", base=base)
