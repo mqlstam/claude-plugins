@@ -963,6 +963,8 @@ class World:
             kinds.add(lacking)
         if self.several_bases(repo, head):
             kinds.add("several-bases")
+        if self.across_merge(repo, head):
+            kinds.add("delta-across-merge")
         if head in self.rewritten:
             kinds.add(self.rewritten[head])
         assert kinds <= KINDS, kinds
@@ -986,6 +988,26 @@ class World:
             if before != after:
                 off.update(order[:count])
         return off
+
+    def across_merge(self, repo, head):
+        """Section 1, What is refused: a course of this place that ends on the head's tree
+        has a link that starts at the tree of a commit between the base R names and the
+        head that a merge of the default branch into the work left below the base (its merge
+        base with the base has not the base's tree): a delta that continues a review from
+        before that merge, which `covers`' rule 1b cannot start from. Its cure is a delta
+        from the merge."""
+        bases = git(self.remote, "merge-base", "--all", self.server.tip, head).split()
+        if len(bases) != 1:
+            return False
+        origin = git(self.remote, "rev-parse", bases[0] + "^{tree}")
+        below = set()
+        for c in between(self.remote, bases[0], head):
+            forked = git(self.remote, "merge-base", "--all", c, bases[0]).split()
+            if c != head and not (len(forked) == 1 and git(
+                    self.remote, "rev-parse", forked[0] + "^{tree}") == origin):
+                below.add(git(self.remote, "rev-parse", c + "^{tree}"))
+        mine = git(self.remote, "rev-parse", head + "^{tree}")
+        return any(r.base in below for course in self.course_list(repo, mine) for r in course)
 
     def tells_several(self, repo, head):
         """Section 1, No success the gate can never take: the head has several merge bases
@@ -1176,8 +1198,9 @@ class World:
         each, the courses of reviews of this place that its evidence may rest on there
         (`rests_on`); of those, every review some evidence for what the commit shows over
         that base uses, round after round while evidence remains (each course, where there
-        are several); and with each review a re-read settled, the re-read. A course that
-        ends on another tree is not among them: it was shown and ended READY apart."""
+        are several), with every link of each course one of them is in; and with each review
+        a re-read settled, the re-read. A course that ends on another tree is not among
+        them: it was shown and ended READY apart."""
         if not exists(self.remote, head):
             return set()
         place = self.place(repo)
@@ -1186,14 +1209,17 @@ class World:
         needed = set()
         for base in self.judged_at(repo, head):
             changes = shown(self.remote, base, head)
-            courses = self.rests_on(repo, head, base)
+            courses = self.counted_courses(repo, head, base)
+            counted = set().union(*courses)
             at = set()
             while changes.changes:
-                used = changes.used([r for r in pool if r.id in courses], at)
+                used = changes.used([r for r in pool if r.id in counted], at)
                 if not used:
                     break
                 at |= used
-            needed |= at
+            # A course is taken whole: also a link whose change the commit no longer shows
+            # (one that reverted an earlier link), as `covers` used every link of it.
+            needed |= at.union(*(course for course in courses if course & at))
         for r in pool:
             earlier = self.reviews.get(r.continued)
             if (earlier and earlier.id in needed and earlier.verdict == "NEEDS_FIX"
@@ -1201,28 +1227,41 @@ class World:
                 needed.add(r.id)
         return needed
 
-    def rests_on(self, repo, commit, base, seen=None):
+    def rests_on(self, repo, commit, base):
         """Section 1, Withdrawn (b): the reviews of this place (of every place, with `repo`
-        None) a commit's success may rest on at `base`: every course that ends on its own
-        tree, from its earliest link that starts where coverage at that base can start, at
-        the base's own tree or at the tree of a commit between the base and it (a course
-        from anywhere else showed another change: a full review made at L showed L..H, not
-        what H shows over A after a merge back moved its base to A, while a delta from A's
-        tree counts at A), and its integration review; and, where its evidence starts from a
-        commit under it, that commit's in turn, at that commit's own merge base with the
-        base (as `covers` judges it): the commit whose tree the counted part of a course of
-        its own starts from (a delta from a commit under it); with no course of its own,
-        the commit under it with its tree (nothing changed since); and for a merge with no
-        review of its own or with an integration review, its parents above the base (a
-        clean merge of the default branch rests on the review of the commit it merged
-        onto)."""
+        None) a commit's success may rest on at `base`: every review of the courses counted
+        there (`counted_courses`)."""
+        return set().union(*self.counted_courses(repo, commit, base))
+
+    def counted_courses(self, repo, commit, base, seen=None):
+        """Section 1, Withdrawn (b): the courses of reviews of this place (of every place,
+        with `repo` None) a commit's success may rest on at `base`, each as the set of its
+        counted links: every course that ends on its own tree, from its earliest link that
+        starts where coverage at that base can start, at the base's own tree or at the tree
+        of a commit above the base (one between the base and the commit whose merge base
+        with the base has the base's tree, where `covers`' rule 1b starts a chain; a commit
+        a merge of the default branch into the work left below the base is not one). A
+        course from anywhere else showed another change: a full review made at L showed
+        L..H, not what H shows over A after a merge back moved its base to A, while a delta
+        from A's tree counts at A. An integration review counts as it starts. And, where its
+        evidence starts from a commit under it, that commit's in turn, at that commit's own
+        merge base with the base (as `covers` judges it): the commit whose tree the counted
+        part of a course of its own starts from (a delta from a commit under it); with no
+        course of its own, the commit under it with its tree (nothing changed since); and
+        for a merge with no review of its own or with an integration review, its parents
+        above the base (a clean merge of the default branch rests on the review of the
+        commit it merged onto)."""
         seen = set() if seen is None else seen
         seen.add(commit)
         mine = git(self.remote, "rev-parse", commit + "^{tree}")
-        under = [c for c in between(self.remote, base, commit) if c != commit]
-        trees = {git(self.remote, "rev-parse", c + "^{tree}"): c for c in reversed(under)}
         origin = git(self.remote, "rev-parse", base + "^{tree}")
-        own, starts = set(), set()
+        under = [c for c in between(self.remote, base, commit) if c != commit]
+        trees = {}
+        for c in reversed(under):
+            forked = git(self.remote, "merge-base", "--all", c, base).split()
+            if len(forked) == 1 and git(self.remote, "rev-parse", forked[0] + "^{tree}") == origin:
+                trees[git(self.remote, "rev-parse", c + "^{tree}")] = c
+        found, own, starts = [], set(), set()
         for course in self.course_list(repo, mine):
             # From its end back to the earliest link that starts where coverage here can:
             # a delta from A's tree counts at A, the full review of A at L before it does not.
@@ -1232,7 +1271,8 @@ class World:
                         or self.kinds.get(r.id) == "integration"):
                     counted = length
             if counted:
-                own |= {r.id for r in course[:counted]}
+                found.append(frozenset(r.id for r in course[:counted]))
+                own |= found[-1]
                 starts.add(course[counted - 1].base)
         nexts = [trees[t] for t in starts if t in trees]
         if not own and mine in trees:
@@ -1242,13 +1282,12 @@ class World:
             parents = git(self.remote, "rev-list", "--parents", "-1", commit).split()[1:]
             if len(parents) > 1:
                 nexts += [p for p in parents if p in under]
-        found = set(own)
         for c in nexts:
             # A commit under it is covered at its own merge base with the base (`covers`:
             # the first parent of a clean merge of main at the base it forked from).
             under_base = git(self.remote, "merge-base", "--all", c, base).split()
             if c not in seen and len(under_base) == 1:
-                found |= self.rests_on(repo, c, under_base[0], seen)
+                found += self.counted_courses(repo, c, under_base[0], seen)
         return found
 
     def course_list(self, repo, end):

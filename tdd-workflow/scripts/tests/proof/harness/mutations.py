@@ -743,6 +743,17 @@ MUTATIONS.update({
     "open-head-newest-success-only": [
         (_OPEN_HEAD_SCAN, _OPEN_HEAD_NEWEST),
     ],
+    # The read of bfca75d, S5: an open head judged at the oldest success on it that names a
+    # base, where the newest the gate takes rests on what the withdrawal took.
+    "open-head-oldest-named-base": [
+        (_OPEN_HEAD_NAMED, "                    base, _why = None, None\n"),
+        (_OPEN_HEAD_SCAN,
+         "                        base = next(\n"
+         "                            (named for _s, named, _w in _successes_naming("
+         "sandbox, list(reversed(read)), repo, head_oid) if named),\n"
+         "                            None,\n"
+         "                        )\n"),
+    ],
     # Section 5, S2: the count and the list from git's date-limited walk `B..H`. Where a
     # commit is dated after its descendants it takes ancestors of B for the head's own.
     "date-limited-walk": [
@@ -821,6 +832,7 @@ WITNESSES = {
                                         ("open-head-foreign-base-absent", "withdrawn-b")),
     "open-head-newest-success-only": (("open-head-moved-no-url", "withdrawn-b"),
                                       ("cut-moved-contest", "withdrawn-b")),
+    "open-head-oldest-named-base": (("rd3-two-named-bases", "withdrawn-b"),),
     "withdraw-at-named-bases-only": (("delta-moved", "withdrawn-b"),
                                      ("delta-moved-then-g", "withdrawn-b")),
     "withdraw-newest-success-only": (("older-success", "withdrawn-b"),

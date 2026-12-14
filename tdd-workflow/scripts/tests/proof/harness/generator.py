@@ -2,7 +2,8 @@
 
 import random
 
-from cases import (ADDITIONS, EIGHTH_PASS, FIFTH_PASS, FOURTH_PASS, NINTH_DRAWN, SEVENTH_PASS,
+from cases import (ADDITIONS, EIGHTH_PASS, FIFTH_PASS, FOURTH_PASS, NINTH_DRAWN, RULES_LOST,
+                   SEVENTH_PASS,
                    SIXTH_PASS,
                    THIRD_PASS, compact,
                    conflict, legacy, linear, movement, multi, ours, own_squash, partial,
@@ -241,10 +242,12 @@ FAMILIES = [
 # ungoverned kind; another poster's success naming a base not under its open head, a
 # commit off its history or an id no clone holds; the read of 2ad6d9e: a delta from the
 # moved base, an older success under a newer one that names none, an open head whose
-# newest success names none, cut off with that success landing over its failure).
-# Every world from 0 also draws, apart from its history, its default branch's name, the
-# repository's name, other contexts' statuses and wrong labels; from 491 also the default
-# branch's rules (RULES) and a skewed clock (SKEWED).
+# newest success names none, cut off with that success landing over its failure; the
+# read of bfca75d: a head on two successes naming two bases). Every world from 0 also
+# draws, apart from its history, its default branch's name, the repository's name, other
+# contexts' statuses and wrong labels; from 491 also the default branch's rules (RULES)
+# and a skewed clock (SKEWED). From 741 the rules are governed or hidden, where `publish`
+# posts what a success names, except in the histories where the rules change.
 SEVENTH = 673
 EIGHTH = SEVENTH + 2 * len(SEVENTH_PASS)
 NINTH = EIGHTH + 2 * len(EIGHTH_PASS)
@@ -325,8 +328,13 @@ def generate(w):
         w.open_doors()
         family = NINTH_DRAWN[(w.seed - NINTH) % len(NINTH_DRAWN)]
     if w.seed >= RULES:
+        kinds = GOVERNANCE
+        if w.seed >= NINTH and family not in RULES_LOST:
+            # What a success names is judged where `publish` posts one: a governed
+            # repository (the read of bfca75d, S4); the rules changing draw their own.
+            kinds = [k for k in GOVERNANCE if k in ("governed", "hidden")]
         kind = random.Random(f"rules/{w.seed}").choices(
-            GOVERNANCE, [WEIGHTS[k] for k in GOVERNANCE])[0]
+            kinds, [WEIGHTS[k] for k in kinds])[0]
         w.server.governance = kind
         if kind != "governed":
             w.mark("rules-" + kind)

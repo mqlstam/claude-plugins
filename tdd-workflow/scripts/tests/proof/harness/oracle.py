@@ -72,6 +72,7 @@ KINDS = {
     "squash-after-merge",  # the head squashed after its review: a clean merge made one commit
     "receipt-1.22.1",  # a receipt of 1.22.1, without a place
     "several-bases",   # several merge bases whose count the clone and the server disagree on
+    "delta-across-merge",  # a delta continuing a review from before a merge of main into the work
 }
 
 

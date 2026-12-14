@@ -1561,6 +1561,82 @@ def foreign_base(w, absent):
     w.withdraw(a)
 
 
+def stray_delta(w, stray_first):
+    """Section 1, Withdrawn (b), where a course can start (the read of bfca75d, S1): P1 on
+    L reviewed in full (r1); main moves; M, a clean merge of main into P1; H on M. H is
+    reviewed as a delta from M's tree (dH2, the cure) and as a delta continuing r1 from
+    P1's tree (dH, a stray course across the merge), in either order, published (M by a
+    clean merge of main on r1, then dH2) and withdrawn. P1 is below the base H is judged
+    at (its merge base with it is L): no course starts there, so dH is not taken."""
+    p1 = w.change(w.base, "P1", {"work": "stray-p1"})
+    r1 = w.review(p1)
+    tip = w.on_main({"other": "stray-main"})
+    m = w.clean(p1, tip, "merge main")
+    h = w.change(m, "H", {"more": "stray-h"})
+    if stray_first:
+        w.review(h, after=r1)
+        w.review(h, start=m)
+    else:
+        w.review(h, start=m)
+        w.review(h, after=r1)
+    w.mark("stray-delta")
+    w.publish(h)
+    w.withdraw(h)
+
+
+def delta_across_merge(w):
+    """Section 1, What is refused (the read of bfca75d, S1): P1 on L reviewed in full (r1);
+    main moves; M, a clean merge of main into P1; H on M, reviewed only as a delta
+    continuing r1 from P1's tree, across the merge. `covers` starts no chain there: the
+    refusal is the named kind `delta-across-merge` (its cure is a delta from M), and the
+    withdrawal takes nothing at the base R names."""
+    p1 = w.change(w.base, "P1", {"work": "across-p1"})
+    r1 = w.review(p1)
+    tip = w.on_main({"other": "across-main"})
+    m = w.clean(p1, tip, "merge main")
+    h = w.change(m, "H", {"more": "across-h"})
+    w.review(h, after=r1)
+    w.mark("delta-across-merge")
+    w.publish(h)
+    w.withdraw(h)
+
+
+def revert_in_course(w):
+    """Section 1, Withdrawn (b), a course taken whole (the read of bfca75d, S2): A on L
+    reviewed in full (r0); A2 on A changes the work and adds a file, a delta d1 after r0;
+    H on A2 takes that file out again, a delta d2 after d1. H's course [r0, d1, d2] is
+    taken whole, d2 too, though what H shows over L no longer holds its change."""
+    a = w.change(w.base, "A", {"work": "revert-a"})
+    r0 = w.review(a)
+    a2 = w.change(a, "A2", {"work": "revert-a2", "tmp": "revert-tmp"})
+    d1 = w.review(a2, after=r0)
+    h = w.change(a2, "H", {"tmp": None})
+    w.review(h, after=d1)
+    w.mark("revert-in-course")
+    w.publish(h)
+    w.withdraw(h)
+
+
+def two_named_bases(w):
+    """Section 1, Withdrawn (b), Afterwards, at the newest success that names a base (the
+    read of bfca75d, S5): G on A on L, reviewed in full at L (rG) and published (naming
+    L); a merge back of A moves G's merge base to A; G reviewed again as a delta from A's
+    tree (dG) and published again (naming A). H, G's tree committed again on A, published
+    on dG, is withdrawn: G, judged at A where it rests on dG, is failed, not kept on rG."""
+    a = w.change(w.base, "A", {"hotfix": "two-a"})
+    g = w.change(a, "G", {"work": "two-g"})
+    w.review(g)
+    w.publish(g)
+    w.advance(w.clean(w.track(), a, "J"), "merge-on-main")
+    w.track()
+    w.review(g, start=a)
+    w.publish(g, pull=False)
+    h = commit(w.dev, "H", tree(w.dev, g), a)
+    w.publish(h)
+    w.mark("two-named-bases")
+    w.withdraw(h)
+
+
 # The read of 6292351: a withdrawal after a merge back moved the head's base, and the
 # rules changing under a success; and the ruling on efc8ff3's open point, a success naming
 # a base not under its open head. Fixed cases here; the generator builds every variant.
@@ -1585,16 +1661,30 @@ FIX2_PASS = {
     "several-bases-withdraw": several_withdraw,
     "old-base-named": old_base_named,
 }
+# The read of bfca75d: where a course can start, a course taken whole, and an open head
+# with two successes that name two bases (drawn too).
+FIX3_PASS = {
+    "rd3-stray-delta": lambda w: stray_delta(w, False),
+    "rd3-stray-delta-first": lambda w: stray_delta(w, True),
+    "rd3-delta-across-merge": delta_across_merge,
+    "rd3-revert-in-course": revert_in_course,
+    "rd3-two-named-bases": two_named_bases,
+}
+# The rules changing under a success: these draw the repository's rules of their own; the
+# ninth family's other histories are about what a success names, in a governed repository.
+RULES_LOST = tuple(lambda w, kind=kind: governance_lost(w, kind)
+                   for kind in ("no-queue", "always", "exempt"))
 NINTH_DRAWN = (
     lambda w: moved_withdraw(w, True, True), lambda w: moved_withdraw(w, True, False),
     lambda w: moved_withdraw(w, False, True), lambda w: moved_withdraw(w, False, False),
     lambda w: moved_withdraw(w, True, False, True), lambda w: moved_withdraw(w, False, False, True),
-    *(lambda w, kind=kind: governance_lost(w, kind) for kind in ("no-queue", "always", "exempt")),
+    *RULES_LOST,
     lambda w: foreign_base(w, False), lambda w: foreign_base(w, True),
     lambda w: delta_moved(w, False), lambda w: delta_moved(w, True),
     lambda w: older_success(w, False), lambda w: older_success(w, True),
     lambda w: moved_withdraw(w, True, False, True, nourl=True),
     lambda w: moved_withdraw(w, True, False, True, cut=True),
+    two_named_bases,
 )
 
 
@@ -1606,7 +1696,7 @@ CASES = {
     "copy-review": lambda w: retract(w, "other-clone"),
     "clone-driver": lambda w: conflict(w, driver=True),
     **ADDITIONS, **THIRD_PASS, **FOURTH_PASS, **FIFTH_PASS, **SIXTH_PASS, **SEVENTH_PASS,
-    **EIGHTH_PASS, **NINTH_PASS, **FIX2_PASS,
+    **EIGHTH_PASS, **NINTH_PASS, **FIX2_PASS, **FIX3_PASS,
     "shallow-side": lambda w: shallow_side(w, False),
     "shallow-side-whole": lambda w: shallow_side(w, True),
 }

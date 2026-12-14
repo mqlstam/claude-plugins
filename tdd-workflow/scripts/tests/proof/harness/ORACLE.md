@@ -356,16 +356,21 @@ R names now (unless this clone can tell that the commit has several merge bases,
 `publish` judges nothing either) and at each base a `success` on it names (any poster's,
 read by the rule's own `verdict_base`; a named base that is not under the commit names
 nothing). `needed` is the union over those bases (`World.judged_at`). At each base B,
-what counts is structural (`World.rests_on`): a course that ends on the commit's tree
-counts from its earliest link that starts at B's tree or at the tree of a commit between
-B and the commit, as `covers` can use it there; a course from anywhere else showed
+what counts is structural (`World.counted_courses`): a course that ends on the commit's
+tree counts from its earliest link that starts at B's tree or at the tree of a commit
+above B (between B and the commit, with B's tree at its own merge base with B: where
+`covers`' rule 1b starts a chain; a commit a merge of main into the work left below B is
+not one), as `covers` can use it there; a course from anywhere else showed
 another change (a full review made at L showed L..H, not what H shows over A after a
 merge back moved its base to A), while a delta from A's tree counts at A, made before
 the merge back or after it. An integration review counts as it starts. A commit under
 the head that the counted part of a course starts from, or a merge's first parent, is
 judged in turn at its own merge base with B, as `covers` judges it (a clean merge of
 main rests on the first parent's review where that parent forked). The bases come
-from the server's statuses on the commit, never from the rule's marks. (`off_base`, the
+from the server's statuses on the commit, never from the rule's marks. Of the courses
+counted at a base, each that some evidence for what the commit shows uses is taken
+whole: also a link whose change the commit no longer shows (one that reverted an earlier
+link), as `covers` used every link of it. (`off_base`, the
 reviews made before a merge back, by time, is left only where it was before: the
 refusal's shape, *What is refused*.)
 
@@ -429,8 +434,34 @@ withdrawn; H2, its tree on L, is judged at L from its statuses before the call.
 `old-base-named` (F8, accepted in the design's section 14): another poster's `success`
 naming an older ancestor widens the withdrawal to the review of landed work and fails K.
 The moved worlds without H's success now send H to R (F1), so `withdraw` judges it;
-there `kept` is empty, as the clone holds no mark (F3). Seeds 741-774 are two worlds of
-each of seventeen variants; the last three fixed cases are not drawn.
+there `kept` is empty, as the clone holds no mark (F3). The last three fixed cases are
+not drawn.
+
+## Added for the read of bfca75d (S1-S5, R1)
+
+**Where a course can start (S1).** `rd3-stray-delta` and `rd3-stray-delta-first`: P1 on
+L reviewed in full; main moves; M, a clean merge of main into P1; H on M reviewed as a
+delta from M's tree and as a delta continuing P1's review across the merge, in either
+order; published and withdrawn. P1 is below the base (its merge base with it is L), so
+the stray delta counts for nothing there and is not taken. `rd3-delta-across-merge`: the
+stray delta is H's only review after P1's; `publish` refuses it, the named kind
+`delta-across-merge` (KINDS; `World.across_merge`: a link of a course ending on the
+head's tree starts at the tree of a commit between the base and the head that is below
+the base), whose cure is a delta from the merge.
+
+**A course taken whole (S2).** `rd3-revert-in-course`: a full review of A, a delta to
+A2 that adds a file, a delta to H that takes it out again; H's withdrawal takes all
+three.
+
+**Two successes naming two bases (S5).** `rd3-two-named-bases`: G published at L on its
+full review, then, after a merge back moved its base to A, reviewed as a delta from A's
+tree and published again; H, G's tree on A, published on that delta, is withdrawn. G is
+judged at A, the base its newest success names, and failed.
+
+**The ninth family's repositories (S4).** Its histories about what a success names draw
+a governed repository (`governed` or `hidden`), where `publish` posts a success; the
+rules changing under a success draw their own rules. Seeds 741-776 are two worlds of
+each of eighteen variants, each world reaching its history's path.
 
 **Scope.** Mode 1 only: one-token files. Within-file clean merges, rename
 detection, submodules and multi-slot conflict regions are not modelled. Mode 2 is
