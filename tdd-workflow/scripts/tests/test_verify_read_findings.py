@@ -368,6 +368,64 @@ class WithdrawAtNamedBasesTest(unittest.TestCase):
                 self.assertEqual([str(red) for red in w.problems], [])
 
 
+class OpenHeadAtItsNamedBaseTest(unittest.TestCase):
+    def test_an_open_head_is_judged_where_its_success_was_judged(self):
+        """A `success` is true or false at the base it names: `withdraw` judges a green open
+        head at the base its newest `success` names. G, H's tree committed on the hotfix
+        commit A, is green on H's review r at L; a merge back moves G's merge base to A,
+        where r covers it neither way. `withdraw H` fails G (judged at L, where r alone
+        covered it) instead of leaving it green on a withdrawn review. Through the real port
+        the URL comes in the GraphQL list: G's statuses are not read to judge it. A green head whose
+        success names the base it has now is judged as before: H2 on r fails, K on a review
+        of its own stays (the builder's world at 7bae021; landing-v2.md section 8, "What it
+        reaches"; INTERFACE section 1, Withdrawn (b))."""
+
+        def moved_base(port: bool):
+            def flow(w: World):
+                a = w.change(w.base, "A", {"hotfix": "a1"})
+                h = w.change(a, "H", {"feature": "h1"})
+                r = w.review(h)
+                w.publish(h)
+                g = hcommit(w.dev, "G", htree(w.dev, h), a)  # H's tree on A: covered by r at L
+                w.publish(g)
+                w.advance(w.clean(w.track(), a, "merge back"), "merge-on-main")
+                self.assertEqual(hgit(w.remote, "merge-base", w.server.tip, g), a)
+                if port:
+                    # Each statuses read, with the verdict the commit had when it was read.
+                    read, statuses = [], w.server.statuses
+                    w.server.statuses = lambda commit: (read.append((commit, w.server.verdict(commit))),
+                                                        statuses(commit))[1]
+                    server = vv.GitHubServer("o/r", "tok", urlopen=_ForgeOverHttp(w.server))
+                    answer = vs.withdraw(str(w.dev), h, "review retracted", server, machine="desktop")
+                    self.assertNotIn((g, "success"), read)  # judged from the list: no read of its own
+                else:
+                    answer = w.withdraw(h)
+                self.assertEqual((answer["outcome"], answer["marked"]), ("withdrawn", [r]), answer["reason"])
+                self.assertEqual((answer["failed"], answer["not_judged"]), ([h, g], []))
+                self.assertEqual(w.server.verdict(g), "failure")
+            return flow
+
+        def usual_path(w: World):
+            a = w.change(w.base, "A", {"hotfix": "a1"})
+            h = w.change(a, "H", {"feature": "h1"})
+            r = w.review(h)
+            w.publish(h)
+            h2 = hcommit(w.dev, "H2", htree(w.dev, h), w.base)
+            w.publish(h2)
+            k = w.change(w.base, "K", {"other": "k1"})
+            w.review(k)
+            w.publish(k)
+            answer = w.withdraw(h)
+            self.assertEqual((answer["outcome"], answer["marked"]), ("withdrawn", [r]), answer["reason"])
+            self.assertEqual((answer["failed"], answer["kept"], answer["not_judged"]), ([h, h2], [k], []))
+
+        for name, flow in (("moved_base", moved_base(False)), ("moved_base_real_port", moved_base(True)),
+                           ("usual_path", usual_path)):
+            with self.subTest(flow=name):
+                w = _run_world(flow, rule=vs)
+                self.assertEqual([str(red) for red in w.problems], [])
+
+
 # The requests of the server port (INTERFACE.md section 4), each one a point between which
 # another session's command can run.
 PORT_METHODS = ("default_branch", "full_name", "compare", "pulls", "branch_heads", "statuses",
@@ -505,9 +563,10 @@ class _ForgeOverHttp:
                 nodes = []
                 for pr in s.open_heads():
                     listed = self.listed(pr)
-                    state = s.verdict(listed) if listed else None
-                    commits = [{"commit": {"oid": listed,
-                                           "status": {"context": {"state": state.upper()}} if state else None}}]
+                    newest = s.newest(listed) if listed else {}
+                    state = newest.get("state")
+                    context = {"state": state.upper(), "targetUrl": newest.get("target_url")} if state else None
+                    commits = [{"commit": {"oid": listed, "status": {"context": context} if context else None}}]
                     nodes.append({"number": pr["number"], "headRefOid": self.head(pr),
                                   "commits": {"nodes": commits if listed else []}})
                 return _FakeHTTPResponse({"data": {"repository": {"pullRequests": {
@@ -665,7 +724,8 @@ class OpenHeadsTest(unittest.TestCase):
             return _FakeHTTPResponse(body)
 
         heads = vv.GitHubServer("o/r", "tok", urlopen=urlopen).open_heads()
-        self.assertEqual(heads, [{"number": 7, "head": "a" * 40, "commit": "b" * 40, "verdict": "success"}])
+        self.assertEqual(heads, [{"number": 7, "head": "a" * 40, "commit": "b" * 40, "verdict": "success",
+                                  "target_url": None}])
         self.assertIn("commit{oid ", sent[0])
 
 

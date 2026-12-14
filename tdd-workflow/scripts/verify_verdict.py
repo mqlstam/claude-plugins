@@ -145,7 +145,7 @@ _OPEN_HEADS_QUERY = (
     "pullRequests(states:OPEN,first:100,after:$after){"
     "pageInfo{hasNextPage endCursor}"
     "nodes{number headRefOid commits(last:1){nodes{commit{oid status{"
-    'context(name:"verify/verdict"){state}}}}}}}}}'
+    'context(name:"verify/verdict"){state targetUrl}}}}}}}}}'
 )
 
 
@@ -1124,6 +1124,7 @@ class GitHubServer:
                 commits_nodes = ((node.get("commits") or {}).get("nodes")) or []
                 listed: str | None = None
                 verdict: str | None = None
+                target_url: str | None = None
                 if commits_nodes and isinstance(commits_nodes[0], dict):
                     commit_obj = commits_nodes[0].get("commit") or {}
                     listed_oid = commit_obj.get("oid")
@@ -1135,12 +1136,15 @@ class GitHubServer:
                         lowered = raw_state.lower()
                         if lowered in ("success", "failure"):
                             verdict = lowered
+                    raw_url = ctx_obj.get("targetUrl")
+                    target_url = raw_url if isinstance(raw_url, str) and raw_url else None
                 # The rule decides what an answer without a head or a listed commit means.
                 out.append({
                     "number": int(num) if isinstance(num, int) else 0,
                     "head": head_oid if isinstance(head_oid, str) else None,
                     "commit": listed,
                     "verdict": verdict,
+                    "target_url": target_url,
                 })
             page_info = prs.get("pageInfo") or {}
             if not page_info.get("hasNextPage"):
@@ -2972,6 +2976,7 @@ def withdraw(
     else:
         with _Sandbox(common_dir) as sandbox:
             branch: str | None = None
+            repo: str | None = None
             if not sandbox.is_commit(commit):
                 no_mark_kind = "uncovered"
                 no_mark_detail = f"commit {commit[:12]} is not in this clone; review is elsewhere"
@@ -3050,7 +3055,8 @@ def withdraw(
                         )
                     raise
 
-                green_heads: list[str] = []
+                # Each green head with the URL of the success that makes it green.
+                green_heads: list[tuple[str, str | None]] = []
                 seen_heads: set[str] = {commit}
                 for entry in open_prs:
                     head_oid, listed = entry.get("head"), entry.get("commit")
@@ -3063,10 +3069,11 @@ def withdraw(
                         )
                     if head_oid in seen_heads:
                         continue
-                    verdict = entry.get("verdict")
-                    if listed != head_oid:
-                        # The verdict was read from another commit of the pull request (S10
-                        # broken), or from none: the head's own statuses decide, never "not green".
+                    verdict, url = entry.get("verdict"), entry.get("target_url")
+                    if listed != head_oid or (verdict == "success" and not url):
+                        # The head's own statuses decide: the verdict was read from another
+                        # commit of the pull request (S10 broken) or from none, never "not
+                        # green"; or the list gave no URL for the success that makes it green.
                         try:
                             newest = _newest_verdict_status(server.statuses(head_oid))
                         except Exception as exc:
@@ -3083,32 +3090,52 @@ def withdraw(
                                 )
                             raise
                         verdict = newest.get("state") if newest is not None else None
+                        url = newest.get("target_url") if newest is not None else None
                     if verdict == "success":
                         seen_heads.add(head_oid)
-                        green_heads.append(head_oid)
+                        green_heads.append((head_oid, url))
 
+                if green_heads and repo is None:
+                    try:
+                        repo = server.full_name()
+                    except Exception as exc:
+                        if _is_error(exc, "Unread"):
+                            return reply(
+                                "unread", marked=marked_written, failed=failed, msg=f"full_name failed: {exc}"
+                            )
+                        raise
                 receipts_current = _load_receipts(common_dir, machine=resolved_machine)
                 receipts_unmarked = _as_if_unmarked(receipts_current)
-                for head_oid in green_heads:
+                for head_oid, url in green_heads:
                     if not sandbox.is_commit(head_oid):
                         not_judged.append(head_oid)
                         continue
-                    h_res = _resolve_base_with_server(sandbox, branch, head_oid, server)
-                    if h_res.status == "unread":
-                        return reply(
-                            "unread",
-                            marked=marked_written,
-                            failed=failed,
-                            kept=kept,
-                            not_judged=not_judged,
-                            pointers=pointers,
-                            msg=f"compare failed for open head {head_oid[:12]}",
-                        )
-                    if h_res.status != "ok" or h_res.base is None:
+                    # A success is true or false at the base it names: the head is judged where
+                    # the success that makes it green was judged; at the base GitHub names now
+                    # only when that success names none (from before 1.23.0, or a poster
+                    # without a URL). An older success it no longer shows is no verdict it keeps.
+                    base = verdict_base(url, repo, head_oid)
+                    if base is None:
+                        h_res = _resolve_base_with_server(sandbox, branch, head_oid, server)
+                        if h_res.status == "unread":
+                            return reply(
+                                "unread",
+                                marked=marked_written,
+                                failed=failed,
+                                kept=kept,
+                                not_judged=not_judged,
+                                pointers=pointers,
+                                msg=f"compare failed for open head {head_oid[:12]}",
+                            )
+                        if h_res.status != "ok" or h_res.base is None:
+                            not_judged.append(head_oid)
+                            continue
+                        base = h_res.base
+                    elif not sandbox.is_commit(base) or sandbox.is_ancestor(base, head_oid) != (True, True):
                         not_judged.append(head_oid)
                         continue
-                    cov_unmarked = _evaluate_covers(sandbox, receipts_unmarked, head_oid, h_res.base)
-                    cov_current = _evaluate_covers(sandbox, receipts_current, head_oid, h_res.base)
+                    cov_unmarked = _evaluate_covers(sandbox, receipts_unmarked, head_oid, base)
+                    cov_current = _evaluate_covers(sandbox, receipts_current, head_oid, base)
                     if cov_unmarked.covered and not cov_current.covered:
                         to_fail.append(head_oid)
                     elif cov_current.covered:
