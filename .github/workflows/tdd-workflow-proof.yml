@@ -83,7 +83,8 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     runs-on: ubuntu-latest
-    # The slowest shard, 370-462, took 8m21 at 6292351 (run 49206457298): twice that is 17.
+    # The slowest measured shard, 370-462, took 8m21 at 6292351 (run 49206457298): twice
+    # that is 17.
     timeout-minutes: 17
     steps:
       # GitHub's own checkout, pinned to the commit of v7.0.1.
@@ -104,8 +105,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
-    # 1m47 at 6292351 (run 49206457298): twice that is 4.
-    timeout-minutes: 4
+    # 3m22 at 2ad6d9e (run 49223640727): twice that is 7.
+    timeout-minutes: 7
     steps:
       # GitHub's own checkout, pinned to the commit of v7.0.1.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
