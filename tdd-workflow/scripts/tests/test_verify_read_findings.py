@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -22,7 +23,9 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from test_verify_publish import _FakeHTTPResponse, _run_world, vs, vv  # noqa: E402
+from test_verify_publish import (  # noqa: E402
+    ADMIN_THROUGH_A_PR, QUEUE, _FakeHTTPResponse, _govern, _run_world, vs, vv,
+)
 import bounded  # noqa: E402  (the scripts directory, put on the path by the line above)
 from server import NotFound as HarnessNotFound, Unread as HarnessUnread  # noqa: E402
 from world import World, commit as hcommit, edit as hedit  # noqa: E402
@@ -290,8 +293,8 @@ class RunAgainTest(unittest.TestCase):
 
 # The requests of the server port (INTERFACE.md section 4), each one a point between which
 # another session's command can run.
-PORT_METHODS = ("default_branch", "compare", "pulls", "branch_heads", "statuses", "post_status",
-                "open_heads", "identity")
+PORT_METHODS = ("default_branch", "full_name", "compare", "pulls", "branch_heads", "statuses",
+                "rules", "ruleset", "post_status", "open_heads", "identity")
 
 
 class _Between:
@@ -312,12 +315,12 @@ class _Between:
         if name not in PORT_METHODS:
             return target
 
-        def request(*args):
+        def request(*args, **kwargs):
             number = self.requests
             self.requests += 1
             self._fire(2 * number)
             try:
-                return target(*args)
+                return target(*args, **kwargs)
             finally:
                 self._fire(2 * number + 1)
 
@@ -437,12 +440,24 @@ class _ForgeOverHttp:
                 code = self.refuse(url.rsplit("/", 1)[1], body["state"])
                 if code is not None:
                     raise self._error(req.full_url, code, {"message": f"refused by the forge ({code})"})
-                s.post_status(url.rsplit("/", 1)[1], body["state"], body["description"])
+                s.post_status(url.rsplit("/", 1)[1], body["state"], body["description"],
+                              target_url=body.get("target_url"))
                 return _FakeHTTPResponse({"state": body["state"]})
             if method == "GET" and url == f"{vv.API_BASE}/user":
                 return _FakeHTTPResponse({"login": s.identity()})
             if method == "GET" and url == self.prefix:
-                return _FakeHTTPResponse({"default_branch": s.default_branch()})
+                return _FakeHTTPResponse({"default_branch": s.default_branch(),
+                                          "full_name": s.full_name()})
+            if method == "GET" and url.startswith(f"{self.prefix}/rules/branches/"):
+                return _FakeHTTPResponse([
+                    {"type": r["type"], "ruleset_id": r["ruleset_id"], "parameters": r["parameters"],
+                     "ruleset_source_type": "Repository", "ruleset_source": self.repo}
+                    for r in s.rules(urllib.parse.unquote(url.rsplit("/", 1)[1]))])
+            if method == "GET" and url.startswith(f"{self.prefix}/rulesets/"):
+                rid = int(url.rsplit("/", 1)[1])
+                answer = {"id": rid, "name": "main merge queue", "target": "branch",
+                          "enforcement": "active", **s.ruleset(rid)}
+                return _FakeHTTPResponse(answer)
             if method == "GET" and url.startswith(f"{self.prefix}/compare/"):
                 branch, head = url.rsplit("/", 1)[1].split("...")
                 answer = s.compare(branch, head)
@@ -460,12 +475,55 @@ class _ForgeOverHttp:
                 if what == "statuses":
                     return _FakeHTTPResponse([
                         {"context": e["context"], "state": e["state"], "description": e["description"],
-                         "creator": {"login": e["creator"]}} for e in s.statuses(commit)])
+                         "target_url": e.get("target_url"), "creator": {"login": e["creator"]}}
+                        for e in s.statuses(commit)])
         except HarnessNotFound:
             raise self._error(req.full_url, 404, {"message": "Not Found"}) from None
         except HarnessUnread:
             raise urllib.error.URLError("the forge did not answer") from None
         raise AssertionError(f"request outside the port's shapes: {method} {req.full_url}")
+
+
+class BaseAndRulesThroughTheRealPortTest(unittest.TestCase):
+    def test_the_base_and_the_rules_ride_the_real_port(self):
+        """Through the real `GitHubServer` and GitHub's JSON: the `success` carries its
+        `target_url` in the POST body and is read back from the statuses list, R in it is
+        GitHub's `full_name` from the one repository answer, a ruleset answered without
+        `bypass_actors` is `bypass=unread`, and no `merge_queue` rule is `ungoverned`
+        (INTERFACE section 4; landing-v2.md section 3 "Governed", section 5 steps 4 to 6)."""
+
+        def flow(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            w.open_pull(a)
+            w.server.full_name = lambda: "Owner/Renamed"
+            forge = _ForgeOverHttp(w.server)
+
+            _govern(w, [QUEUE], {})
+            answer = vs.publish(str(w.dev), a, vv.GitHubServer("o/r", "tok", urlopen=forge),
+                                machine="desktop")
+            self.assertEqual(w.server.newest(a).get("target_url"),
+                             f"https://github.com/Owner/Renamed/compare/{w.base}...{a}")
+            self.assertEqual((answer["outcome"], answer["base"], answer["bypass"]),
+                             ("published", w.base, "unread"), answer)
+
+            _govern(w, [QUEUE], {26363474: {"bypass_actors": [ADMIN_THROUGH_A_PR]}})
+            again = vs.publish(str(w.dev), a, vv.GitHubServer("o/r", "tok", urlopen=forge),
+                               machine="desktop")
+            self.assertEqual((again["outcome"], again["posted"], again["bypass"]),
+                             ("published", False, "read"), again)
+
+            b = w.change(w.base, "B", {"g": "g1"})
+            w.review(b)
+            w.open_pull(b)
+            _govern(w, [], {})
+            ungoverned = vs.publish(str(w.dev), b, vv.GitHubServer("o/r", "tok", urlopen=forge),
+                                    machine="desktop")
+            self.assertEqual((ungoverned["outcome"], ungoverned["posted"]), ("ungoverned", False),
+                             ungoverned)
+            self.assertEqual(w.server.newest(b), {})
+
+        _run_world(flow)
 
 
 class OpenHeadsTest(unittest.TestCase):

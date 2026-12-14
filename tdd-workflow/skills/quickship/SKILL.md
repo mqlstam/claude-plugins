@@ -72,7 +72,9 @@ production (`/promote`, `/release`, `/hotfix`) need their own approval.
      approval is spent by the merge), open the PR
      `gh pr create -R <REPO> --base main --head quickship/<S> --title "<the commit's conventional subject>" --body "Landed by /quickship through the merge queue."`,
      and run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py publish <C>` (must exit 0;
-     another exit, or `queue=unread`, is read as `/ship` reads it).
+     exit 6 means the review holds and nothing gates this repository: land with the merge
+     line it printed and say in the report that the landing was not gated; another exit is
+     read as `/ship` reads it).
      Take `<PR>` and `<base>` from `publish`'s output. Then land it as `/ship` says
      (`${CLAUDE_PLUGIN_ROOT}/skills/ship/SKILL.md`), with `<SHA>` = `<C>`:
      `wait-mergeable.py <PR> --head <C> --base <base> --queue --repo <REPO>`, then

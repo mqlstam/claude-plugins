@@ -125,6 +125,8 @@ QUESTION_COMMIT_ENV = {
 }
 
 _OID_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+# The ids a `target_url` names: GitHub's (SHA-1, lowercase), and nothing else (§5 step 5).
+_SHA1_RE = re.compile(r"[0-9a-f]{40}")
 # One reviewer pattern in one place (1.22.5 shape extended by `reader`, landing-v2.md §4):
 # `native`, or `attested:`/`reader:` then `<provider>:<model>:<clientRequestId>` (or `<session>`);
 # each part a non-empty word T3 gives (letters, digits, `._-`, and `/@+` too), a model id may hold
@@ -187,6 +189,30 @@ def parse_github_repo(url: str | None) -> str | None:
         return None
     slug = match.group(1)
     return slug if _REPO_SLUG_RE.fullmatch(slug) else None
+
+
+def target_url(repo: str, base: str, head: str) -> str:
+    """The `target_url` of every `success` `publish` posts: the compare of exactly the diff
+    the verdict covers, B the merge base step 2 read (landing-v2.md §5 step 5)."""
+    return f"https://github.com/{repo}/compare/{base}...{head}"
+
+
+def verdict_base(url: object, repo: str, head: str) -> str | None:
+    """The base a status's `target_url` names for this repository and head, or None.
+
+    The one parser (landing-v2.md §5 step 5): `publish`, the suite's gate and the merge
+    group's reporter all call it, so no two readers disagree on what a status names. A
+    base is named only by exactly `target_url(repo, B, head)` with B and head two full
+    40-character lowercase ids; anything else names none."""
+    if not (isinstance(url, str) and isinstance(repo, str) and isinstance(head, str)):
+        return None
+    if not (_REPO_SLUG_RE.fullmatch(repo) and _SHA1_RE.fullmatch(head)):
+        return None
+    prefix, suffix = f"https://github.com/{repo}/compare/", f"...{head}"
+    if not (url.startswith(prefix) and url.endswith(suffix)):
+        return None
+    base = url[len(prefix):len(url) - len(suffix)]
+    return base if _SHA1_RE.fullmatch(base) else None
 
 
 # --- machine identifier port ------------------------------------------------------
@@ -800,7 +826,7 @@ class TokenPort:
 
 
 class GitHubServer:
-    """Real GitHub API client implementing INTERFACE.md §4's server port plus branch_rules."""
+    """Real GitHub API client implementing INTERFACE.md §4's server port."""
 
     def __init__(
         self,
@@ -816,6 +842,7 @@ class GitHubServer:
         self._token = token
         self._identity: str | None = identity_override
         self._urlopen = urlopen
+        self._repository_answer: dict | None = None
 
     def _headers(self, *, content_type: bool = False) -> dict[str, str]:
         hdrs = {
@@ -914,15 +941,29 @@ class GitHubServer:
             url = next_url
         return items
 
+    def _repository(self) -> dict:
+        """`GET /repos/R`, read once: the default branch and the full name are one answer."""
+        if self._repository_answer is None:
+            try:
+                data, _ = self._request_json("GET", f"{API_BASE}/repos/{self.repo}")
+            except NotFound:
+                raise Unread(f"repository {self.repo} not found") from None
+            if not isinstance(data, dict):
+                raise Unread(f"repository {self.repo} answer is not an object")
+            self._repository_answer = data
+        return self._repository_answer
+
     def default_branch(self) -> str:
-        try:
-            data, _ = self._request_json("GET", f"{API_BASE}/repos/{self.repo}")
-        except NotFound:
-            raise Unread(f"repository {self.repo} not found") from None
-        branch = data.get("default_branch") if isinstance(data, dict) else None
+        branch = self._repository().get("default_branch")
         if not isinstance(branch, str) or not branch:
             raise Unread(f"repository {self.repo} has no default_branch")
         return branch
+
+    def full_name(self) -> str:
+        name = self._repository().get("full_name")
+        if not isinstance(name, str) or not _REPO_SLUG_RE.fullmatch(name):
+            raise Unread(f"repository {self.repo} answer has no full_name")
+        return name
 
     def compare(self, branch: str, head: str) -> dict:
         enc_branch = urllib.parse.quote(branch, safe="")
@@ -971,23 +1012,26 @@ class GitHubServer:
         out: list[dict] = []
         for entry in rows:
             creator = entry.get("creator") if isinstance(entry.get("creator"), dict) else {}
+            url = entry.get("target_url")
             out.append({
                 "context": str(entry.get("context") or ""),
                 "state": str(entry.get("state") or "").lower(),
                 "description": str(entry.get("description") or ""),
+                "target_url": url if isinstance(url, str) else None,
                 "creator": str(creator.get("login") or ""),
             })
         return out
 
-    def post_status(self, commit: str, state: str, description: str) -> None:
+    def post_status(
+        self, commit: str, state: str, description: str, target_url: str | None = None
+    ) -> None:
+        body = {"state": state, "context": CONTEXT, "description": description[:DESCRIPTION_LIMIT]}
+        if target_url is not None:
+            body["target_url"] = target_url
         self._request_json(
             "POST",
             f"{API_BASE}/repos/{self.repo}/statuses/{commit}",
-            body={
-                "state": state,
-                "context": CONTEXT,
-                "description": description[:DESCRIPTION_LIMIT],
-            },
+            body=body,
             status_post=True,
         )
 
@@ -1060,9 +1104,45 @@ class GitHubServer:
         self._identity = login
         return login
 
-    def branch_rules(self, branch: str) -> list[dict]:
+    def rules(self, branch: str) -> list[dict]:
         enc_branch = urllib.parse.quote(branch, safe="")
-        return self._get_paginated(f"/repos/{self.repo}/rules/branches/{enc_branch}")
+        rows = self._get_paginated(f"/repos/{self.repo}/rules/branches/{enc_branch}")
+        return [
+            {
+                "type": row.get("type"),
+                "ruleset_id": row.get("ruleset_id"),
+                "parameters": row.get("parameters") if isinstance(row.get("parameters"), dict) else {},
+            }
+            for row in rows
+        ]
+
+    def ruleset(self, ruleset_id: int) -> dict:
+        """One ruleset; `bypass_actors` only where GitHub returns it (to a token with write
+        access to the ruleset), so its absence stays visible to the rule."""
+        try:
+            data, _ = self._request_json(
+                "GET", f"{API_BASE}/repos/{self.repo}/rulesets/{int(ruleset_id)}"
+            )
+        except NotFound:
+            raise Unread(f"GitHub HTTP 404 on ruleset {ruleset_id}") from None
+        if not isinstance(data, dict):
+            raise Unread(f"ruleset {ruleset_id} answer is not an object")
+        if "bypass_actors" not in data:
+            return {}
+        actors = data["bypass_actors"]
+        if not isinstance(actors, list):
+            raise Unread(f"ruleset {ruleset_id} bypass_actors is not a list")
+        return {
+            "bypass_actors": [
+                {
+                    "actor_id": actor.get("actor_id"),
+                    "actor_type": actor.get("actor_type"),
+                    "bypass_mode": actor.get("bypass_mode"),
+                }
+                for actor in actors
+                if isinstance(actor, dict)
+            ]
+        }
 
 
 # --- receipt loading and pure coverage rule (§4) ----------------------------------
@@ -1869,10 +1949,66 @@ class _BaseResolution:
 
 
 @dataclass(frozen=True)
+class _Governance:
+    """Step 4's read of the default branch's rules (landing-v2.md §3, "Governed")."""
+
+    governed: bool
+    queue: bool
+    required: bool  # the ruleset requires `verify/verdict`
+    bypass: str | None  # "read" | "unread"; None when no ruleset was read
+    read: str  # what was read, in words, for the report
+
+
+def _read_governance(server, branch: str) -> _Governance:
+    """Whether R is governed: D's active rules include `merge_queue`, and no ruleset that
+    holds it lets an actor bypass it other than through a pull request, which would let
+    that actor push directly. The port's `Unread` passes through to the caller."""
+    rules = [r for r in server.rules(branch) if isinstance(r, dict)]
+    required = any(
+        r.get("type") == "required_status_checks"
+        and any(
+            isinstance(check, dict) and check.get("context") == CONTEXT
+            for check in ((r.get("parameters") or {}).get("required_status_checks") or [])
+        )
+        for r in rules
+    )
+    queue_ids = [r.get("ruleset_id") for r in rules if r.get("type") == "merge_queue"]
+    if not queue_ids:
+        return _Governance(False, False, required, None, f"no merge_queue rule on {branch}")
+    if any(not isinstance(rid, int) or isinstance(rid, bool) for rid in queue_ids):
+        raise Unread(f"a merge_queue rule on {branch} names no ruleset")
+    queue_rulesets = _dedup_preserve(queue_ids)
+    direct: list[str] = []
+    unread: list[str] = []
+    for rid in queue_rulesets:
+        answer = server.ruleset(rid)
+        if not isinstance(answer, dict) or "bypass_actors" not in answer:
+            unread.append(str(rid))
+            continue
+        for actor in answer["bypass_actors"] or []:
+            mode = actor.get("bypass_mode") if isinstance(actor, dict) else None
+            if mode != "pull_request":
+                direct.append(
+                    f"ruleset {rid} lets {actor.get('actor_type')} {actor.get('actor_id')} bypass {mode}"
+                )
+    bypass = "unread" if unread else "read"
+    rulesets = ", ".join(str(rid) for rid in queue_rulesets)
+    if direct:
+        return _Governance(False, True, required, bypass, "; ".join(direct))
+    if unread:
+        return _Governance(
+            True, True, required, bypass,
+            f"merge_queue in ruleset {rulesets}; who may bypass ruleset {', '.join(unread)} "
+            "was not returned to this token",
+        )
+    return _Governance(True, True, required, bypass, f"merge_queue in ruleset {rulesets}, bypassed only through a pull request")
+
+
+@dataclass(frozen=True)
 class _PublishResult:
     """Typed outcome of `_publish_core` (steps 1-6) for both INTERFACE.md and CLI."""
 
-    outcome: str  # "published" | "refused" | "withdrawn" | "unconfirmed" | "unread"
+    outcome: str  # "published" | "ungoverned" | "refused" | "withdrawn" | "unconfirmed" | "unread"
     posted: bool = False
     how: str | None = None
     receipts: tuple[str, ...] = ()
@@ -1883,11 +2019,15 @@ class _PublishResult:
     nearest_receipt_id: str | None = None
     nearest_diff_paths: tuple[str, ...] = ()
     not_on_server: bool = False
+    base: str | None = None  # the base the confirmed `success` names (published)
+    governance: _Governance | None = None  # step 4's read, once made
 
     def to_answer(self) -> dict:
         return {
             "outcome": self.outcome,
             "posted": self.posted,
+            "base": self.base,
+            "bypass": self.governance.bypass if self.governance is not None else None,
             "how": self.how,
             "receipts": list(self.receipts),
             "reason": self.reason,
@@ -2148,13 +2288,15 @@ def _publish_core(
     if not head or not _is_full_oid(head):
         return _PublishResult(outcome="refused", reason=f"invalid commit id: {commit!r}")
 
-    # Step 1: default branch from server.
+    # Step 1: the default branch, and the repository's name as GitHub gives it (the `<R>` of
+    # every `target_url`), from one answer.
     try:
         branch = server.default_branch()
+        full_name = server.full_name()
     except Exception as exc:
         if _is_error(exc, "Unread"):
             return _PublishResult(
-                outcome="unread", head=head, reason=f"default_branch failed: {exc}"
+                outcome="unread", head=head, reason=f"reading the repository failed: {exc}"
             )
         raise
 
@@ -2306,6 +2448,33 @@ def _publish_core(
             posted_before=False,
         )
 
+    # Whether R is governed (§3): after any withdrawal is put back, before any `success`.
+    try:
+        governance = _read_governance(server, branch)
+    except Exception as exc:
+        if _is_error(exc, "Unread"):
+            return _PublishResult(
+                outcome="unread",
+                how=cov.how,
+                receipts=cov_receipts,
+                head=head,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                reason=f"reading the default branch's rules failed: {exc}",
+            )
+        raise
+    if not governance.governed:
+        return _PublishResult(
+            outcome="ungoverned",
+            how=cov.how,
+            receipts=cov_receipts,
+            head=head,
+            branch=branch,
+            open_head_prs=open_head_prs,
+            governance=governance,
+            reason=governance.read,
+        )
+
     try:
         me = server.identity()
     except Exception as exc:
@@ -2317,37 +2486,65 @@ def _publish_core(
                 head=head,
                 branch=branch,
                 open_head_prs=open_head_prs,
+                governance=governance,
                 reason=f"identity failed: {exc}",
             )
         raise
 
-    if newest is not None and newest.get("state") == "success" and newest.get("creator") == me:
-        withdrawn_desc = _withdrawn_since_judged(
-            common_dir, resolved_machine, head, base_res.base, cov
+    def names_base(status: dict | None) -> bool:
+        """A `success` of this identity that names step 2's B: judged at this base."""
+        return (
+            status is not None
+            and status.get("state") == "success"
+            and status.get("creator") == me
+            and verdict_base(status.get("target_url"), full_name, head) == base_res.base
         )
-        if withdrawn_desc is not None:
-            return _restore_overwritten_withdrawal(
-                head,
-                withdrawn_desc,
-                server,
-                how=cov.how,
-                receipts=cov_receipts,
-                branch=branch,
-                open_head_prs=open_head_prs,
-                posted_before=False,
-            )
+
+    # Every answer from here carries step 4's read of the rules.
+    def result(outcome: str, *, posted: bool, reason: str, **extra) -> _PublishResult:
         return _PublishResult(
-            outcome="published",
-            posted=False,
+            outcome=outcome,
+            posted=posted,
             how=cov.how,
             receipts=cov_receipts,
             head=head,
             branch=branch,
             open_head_prs=open_head_prs,
-            reason="already published by current identity",
+            governance=governance,
+            reason=reason,
+            **extra,
         )
 
-    # Step 5: POST status.
+    def put_back(description: str, *, posted_before: bool) -> _PublishResult:
+        return replace(
+            _restore_overwritten_withdrawal(
+                head,
+                description,
+                server,
+                how=cov.how,
+                receipts=cov_receipts,
+                branch=branch,
+                open_head_prs=open_head_prs,
+                posted_before=posted_before,
+            ),
+            governance=governance,
+        )
+
+    if names_base(newest):
+        # Published at this base already: a retry costs no write.
+        withdrawn_desc = _withdrawn_since_judged(
+            common_dir, resolved_machine, head, base_res.base, cov
+        )
+        if withdrawn_desc is not None:
+            return put_back(withdrawn_desc, posted_before=False)
+        return result(
+            "published",
+            posted=False,
+            base=base_res.base,
+            reason="already published by current identity at this base",
+        )
+
+    # Step 5: POST the status, naming the base it was judged at.
     # Product prints the host's name; property suite passes an explicit machine label (INTERFACE.md §4).
     place_host = machine if machine is not None else (socket.gethostname() or resolved_machine)
     common_dir_real = os.path.realpath(str(common_dir))
@@ -2355,42 +2552,23 @@ def _publish_core(
         cov.how, cov.receipts, receipts, place_host, common_dir_real
     )
     try:
-        server.post_status(head, "success", description)
+        server.post_status(
+            head, "success", description, target_url=target_url(full_name, base_res.base, head)
+        )
     except Exception as exc:
         if _is_error(exc, "NotFound"):
-            return _PublishResult(
-                outcome="refused",
+            return result(
+                "refused",
                 posted=False,
-                how=cov.how,
-                receipts=cov_receipts,
-                head=head,
-                branch=branch,
-                open_head_prs=open_head_prs,
                 reason=f"commit {head} not found on server",
                 not_on_server=True,
             )
         if _is_error(exc, "Refused"):
             # GitHub answered and recorded nothing: not a POST that may be posted.
-            return _PublishResult(
-                outcome="unread",
-                posted=False,
-                how=cov.how,
-                receipts=cov_receipts,
-                head=head,
-                branch=branch,
-                open_head_prs=open_head_prs,
-                reason=f"nothing was written: {exc}",
-            )
+            return result("unread", posted=False, reason=f"nothing was written: {exc}")
         if _is_error(exc, "Unread"):
-            return _PublishResult(
-                outcome="unconfirmed",
-                posted=True,
-                how=cov.how,
-                receipts=cov_receipts,
-                head=head,
-                branch=branch,
-                open_head_prs=open_head_prs,
-                reason=f"post_status failed; status may be posted: {exc}",
+            return result(
+                "unconfirmed", posted=True, reason=f"post_status failed; status may be posted: {exc}"
             )
         raise
 
@@ -2399,83 +2577,44 @@ def _publish_core(
         after = server.statuses(head)
     except Exception as exc:
         if _is_error(exc, "Unread"):
-            return _PublishResult(
-                outcome="unconfirmed",
+            return result(
+                "unconfirmed",
                 posted=True,
-                how=cov.how,
-                receipts=cov_receipts,
-                head=head,
-                branch=branch,
-                open_head_prs=open_head_prs,
                 reason=f"readback statuses failed; status may be posted: {exc}",
             )
         raise
 
     newest_after = _newest_verdict_status(after)
     if newest_after is not None and newest_after.get("state") == "failure":
-        return _PublishResult(
-            outcome="withdrawn",
-            posted=True,
-            how=cov.how,
-            receipts=cov_receipts,
-            head=head,
-            branch=branch,
-            open_head_prs=open_head_prs,
-            reason="withdrawal arrived before readback",
-        )
+        return result("withdrawn", posted=True, reason="withdrawal arrived before readback")
     if _has_verdict_failure(after):
-        return _restore_overwritten_withdrawal(
-            head,
-            _overwritten_failure_description(after),
-            server,
-            how=cov.how,
-            receipts=cov_receipts,
-            branch=branch,
-            open_head_prs=open_head_prs,
-            posted_before=True,
-        )
+        return put_back(_overwritten_failure_description(after), posted_before=True)
 
-    if (
-        newest_after is not None
-        and newest_after.get("state") == "success"
-        and newest_after.get("creator") == me
-    ):
+    if names_base(newest_after):
         # A `withdraw` in this clone between the judgement and the post: of two calls that
         # overlap, one sees the other (§5 step 6; it writes its marks before it reads the heads).
         withdrawn_desc = _withdrawn_since_judged(
             common_dir, resolved_machine, head, base_res.base, cov
         )
         if withdrawn_desc is not None:
-            return _restore_overwritten_withdrawal(
-                head,
-                withdrawn_desc,
-                server,
-                how=cov.how,
-                receipts=cov_receipts,
-                branch=branch,
-                open_head_prs=open_head_prs,
-                posted_before=True,
-            )
-        return _PublishResult(
-            outcome="published",
-            posted=True,
-            how=cov.how,
-            receipts=cov_receipts,
-            head=head,
-            branch=branch,
-            open_head_prs=open_head_prs,
-            reason="published and confirmed",
-        )
+            return put_back(withdrawn_desc, posted_before=True)
+        return result("published", posted=True, base=base_res.base, reason="published and confirmed")
 
-    return _PublishResult(
-        outcome="unconfirmed",
-        posted=True,
-        how=cov.how,
-        receipts=cov_receipts,
-        head=head,
-        branch=branch,
-        open_head_prs=open_head_prs,
-        reason="readback did not show success from current identity",
+    if (
+        newest_after is not None
+        and newest_after.get("state") == "success"
+        and newest_after.get("creator") == me
+    ):
+        return result(
+            "unconfirmed",
+            posted=True,
+            reason=(
+                "the newest success of this identity names another base than "
+                f"{base_res.base[:12]}: another call judged it at another base"
+            ),
+        )
+    return result(
+        "unconfirmed", posted=True, reason="readback did not show success from current identity"
     )
 
 
@@ -2940,19 +3079,6 @@ def withdraw(
 # --- CLI wrappers (step 7 reporting and exit codes) -------------------------------
 
 
-def _classify_branch_rules(rules: list[dict]) -> tuple[str, str]:
-    queue = "yes" if any(isinstance(r, dict) and r.get("type") == "merge_queue" for r in rules) else "no"
-    required = "no"
-    for r in rules:
-        if not isinstance(r, dict) or r.get("type") != "required_status_checks":
-            continue
-        checks = (r.get("parameters") or {}).get("required_status_checks") or []
-        if any(isinstance(c, dict) and c.get("context") == CONTEXT for c in checks):
-            required = "yes"
-            break
-    return queue, required
-
-
 def _build_real_server(
     clone: str,
     *,
@@ -2982,7 +3108,7 @@ def publish_cli(
     verdict_app_path: str | None = None,
     urlopen=ApiHttp.urlopen,
 ) -> tuple[int, list[str]]:
-    """CLI publish: steps 1-7 with landing-v2.md §5 exit codes (0, 2, 3, 4, 5)."""
+    """CLI publish: steps 1-7 with landing-v2.md §5 exit codes (0, 2, 3, 4, 5, 6)."""
     if server is None:
         repo, server, err = _build_real_server(
             clone, verdict_app_path=verdict_app_path, urlopen=urlopen
@@ -2994,41 +3120,29 @@ def publish_cli(
 
     res = _publish_core(clone, commit or "", server, machine=machine)
 
-    if res.outcome == "published":
-        assert res.head is not None
-        how = res.how or "reviewed"
-        lines: list[str] = []
-        queue_val = "unread"
-        req_val = "unread"
-        rules_ok = False
-        rules_err = ""
-        if res.branch and hasattr(server, "branch_rules"):
-            try:
-                rules = server.branch_rules(res.branch)
-                queue_val, req_val = _classify_branch_rules(rules)
-                rules_ok = True
-            except Exception as exc:
-                if _is_error(exc, "Unread") or _is_error(exc, "NotFound"):
-                    rules_err = str(exc)
-                else:
-                    raise
-        else:
-            rules_err = "branch rules port unavailable"
-
-        first = (
-            f"verdict=published repo={repo} commit={res.head} base={res.branch or '-'} how={how} "
-            f"queue={queue_val} required={req_val}"
-        )
-        if not rules_ok and rules_err:
-            first += f" reason={rules_err}"
-        lines.append(first)
-        if rules_ok and res.branch:
-            for pr in res.open_head_prs:
-                if pr.get("base") == res.branch and pr.get("number"):
-                    lines.append(
-                        f"merge: gh pr merge {pr['number']} -R {repo} --squash --match-head-commit {res.head}"
-                    )
-        return 0, lines
+    if res.outcome in ("published", "ungoverned"):
+        # Step 7, reporting only: from step 4's read of the rules; no request is sent.
+        assert res.head is not None and res.governance is not None
+        rules = res.governance
+        lines = [
+            f"verdict={res.outcome} repo={repo} commit={res.head} base={res.branch} "
+            f"how={res.how or 'reviewed'} queue={'yes' if rules.queue else 'no'} "
+            f"required={'yes' if rules.required else 'no'} "
+            f"governed={'yes' if rules.governed else 'no'} bypass={rules.bypass or '-'}"
+        ]
+        if not rules.governed:
+            lines.append(
+                f"this repository is not governed: direct pushes bypass the gate ({rules.read}); "
+                "nothing was posted, the review holds"
+            )
+        elif rules.bypass == "unread":
+            lines.append(f"who may push directly was not read ({rules.read})")
+        for pr in res.open_head_prs:
+            if pr.get("base") == res.branch and pr.get("number"):
+                lines.append(
+                    f"merge: gh pr merge {pr['number']} -R {repo} --squash --match-head-commit {res.head}"
+                )
+        return (0 if res.outcome == "published" else 6), lines
 
     if res.outcome == "refused":
         lines = [f"verdict=refused repo={repo} commit={res.head or commit or 'HEAD'} reason={res.reason}"]

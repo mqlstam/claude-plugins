@@ -57,7 +57,9 @@ body's validation evidence names the command, the commit it ran on and its resul
   author work: treat it as a fix (VERIFY step 4, `review-start --delta --from <merge>`).
 - **Directly** (`queue=no`): nothing else proves the merge result, so the merged tree
   is checked once after the integration, with the command of section 1.
-- **`queue=unread`**: GitHub could not be read; run `publish` again before deciding.
+- **Exit 6** (`verdict=ungoverned`): the review holds, but nothing gates this repository
+  and no status was posted. `queue=` still says which path the merge takes; the report
+  says the landing was not gated.
 
 ## 4. What stays
 

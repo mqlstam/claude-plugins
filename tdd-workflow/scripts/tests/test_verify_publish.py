@@ -28,7 +28,7 @@ for p in (str(SCRIPTS), str(HARNESS_DIR)):
 import verify_verdict as vv  # noqa: E402
 import cases as proof_cases  # noqa: E402
 import mutations as proof_mutations  # noqa: E402
-from server import NotFound as HarnessNotFound, Server as HarnessServer, Unread as HarnessUnread, git as hgit, tree as htree  # noqa: E402
+from server import NotFound as HarnessNotFound, Server as HarnessServer, Unread as HarnessUnread, git as hgit, merge as hmerge, tree as htree  # noqa: E402
 from world import World, commit as hcommit, edit as hedit, review_dir as hreview_dir  # noqa: E402
 
 
@@ -64,6 +64,33 @@ def _clean_env() -> dict[str, str]:
         GIT_COMMITTER_DATE="2001-02-03T04:05:06Z",
     )
     return env
+
+
+# Endoxia's main as GitHub answered it on 2026-12-14 (read-only): the queue and the required
+# check from ruleset 26363474, whose one bypass is the admin role through a pull request.
+QUEUE = {"type": "merge_queue", "ruleset_id": 26363474, "parameters": {"merge_method": "SQUASH"}}
+REQUIRES_VERDICT = {"type": "required_status_checks", "ruleset_id": 26363474,
+                    "parameters": {"required_status_checks": [{"context": "verify/verdict"}]}}
+ADMIN_THROUGH_A_PR = {"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "pull_request"}
+
+
+def _govern(w: World, rules: list[dict], rulesets: dict[int, dict]) -> None:
+    """The answers of the world's server for the default branch's rules and its rulesets
+    (INTERFACE section 4, `rules` and `ruleset`); a ruleset absent from `rulesets` answers
+    without its bypass list, as GitHub answers a token without write access to it."""
+    w.server.rules = lambda branch: [dict(rule) for rule in rules]
+    w.server.ruleset = lambda rid: dict(rulesets.get(rid, {}))
+
+
+def _merge_back(w: World, branch_commit: str) -> str:
+    """Main takes a merge commit whose second parent is a branch (/hotfix's merge back, the
+    admin's bypass through a pull request): H's merge base moves without H moving."""
+    old = w.server.tip
+    merged, conflicts = hmerge(w.remote, old, branch_commit)
+    assert not conflicts
+    tip = hcommit(w.remote, "merge back", merged, old, branch_commit)
+    hgit(w.remote, "update-ref", "refs/heads/" + w.server.branch, tip, old)
+    return tip
 
 
 def _run_world(builder, *, rule=vs, seed=0):
@@ -816,12 +843,12 @@ class NamedTestsSection11Test(unittest.TestCase):
             reads = {"n": 0}
             race_injected = {"done": False}
 
-            def racing_post(cid, state, desc):
+            def racing_post(cid, state, desc, target_url=None):
                 if not race_injected["done"] and state == "success":
                     race_injected["done"] = True
                     # Competing withdrawal lands between step 4 read and step 5 POST.
                     orig_post(cid, "failure", "withdrawn: competing race")
-                return orig_post(cid, state, desc)
+                return orig_post(cid, state, desc, target_url=target_url)
 
             def cutoff_second_read(cid):
                 reads["n"] += 1
@@ -1049,6 +1076,201 @@ class NamedTestsSection11Test(unittest.TestCase):
         self.assertEqual(w.problems, [])
 
 
+    def test_a_success_names_its_base(self):
+        """Every `success` names, as its `target_url`, the compare of exactly the diff it
+        covers: R as GitHub names it, step 2's merge base B (here not main's tip) and H. A
+        squash on main leaves B in place, so a retry posts nothing (landing-v2.md section 5
+        steps 4 and 5; mutations `success-names-no-base`, `names-main-tip`)."""
+
+        def flow(w: World):
+            a = w.change(w.base, "A", {"f": "a1"})
+            w.review(a)
+            w.on_main({"m": "m1"})
+            self.assertNotEqual(w.server.tip, w.base)
+            w.server.full_name = lambda: "Owner-Renamed/repo.name"
+            _govern(w, [QUEUE], {26363474: {"bypass_actors": [ADMIN_THROUGH_A_PR]}})
+            w.open_pull(a)
+            answer = vs.publish(str(w.dev), a, w.server, machine="desktop")
+            url = w.server.newest(a).get("target_url")
+            self.assertEqual(url, f"https://github.com/Owner-Renamed/repo.name/compare/{w.base}...{a}")
+            self.assertEqual(vv.verdict_base(url, "Owner-Renamed/repo.name", a), w.base)
+            self.assertEqual((answer["outcome"], answer["posted"], answer["base"]),
+                             ("published", True, w.base), answer)
+            # Main takes the same content as a squash: the base stays and so does the success.
+            w.on_main({"n": "n1"})
+            again = vs.publish(str(w.dev), a, w.server, machine="desktop")
+            self.assertEqual((again["outcome"], again["posted"], again["base"]),
+                             ("published", False, w.base), again)
+
+        _run_world(flow)
+
+    def test_published_again_after_the_base_moved(self):
+        """A merge commit on main moves H's merge base without H moving. The `success` posted
+        before names the old base and never counts as already published: `publish` posts
+        again at the new base when H is covered there, and refuses when it is not, leaving
+        the old `success` naming its own base (section 4, "A base that moves under a head";
+        section 5 steps 4 and 6; mutation `published-at-any-base`)."""
+
+        def covered_at_the_new_base(w: World):
+            x = w.change(w.base, "X", {"x": "x1"})
+            first = w.review(x)
+            h = w.change(x, "H", {"h": "h1"})
+            w.review(h, after=first)
+            _govern(w, [QUEUE], {26363474: {"bypass_actors": [ADMIN_THROUGH_A_PR]}})
+            w.open_pull(h)
+            before = vs.publish(str(w.dev), h, w.server, machine="desktop")
+            self.assertEqual(before["outcome"], "published", before)
+            _merge_back(w, x)
+            answer = vs.publish(str(w.dev), h, w.server, machine="desktop")
+            self.assertEqual((answer["outcome"], answer["posted"]), ("published", True), answer)
+            self.assertEqual(answer["base"], x)
+            name = w.server.full_name()
+            self.assertEqual(vv.verdict_base(w.server.newest(h)["target_url"], name, h), x)
+
+        def refused_at_the_new_base(w: World):
+            x = w.change(w.base, "X", {"x": "x1"})
+            h = w.change(x, "H", {"h": "h1"})
+            w.review(h)  # one full review, from L's tree to H's
+            _govern(w, [QUEUE], {26363474: {"bypass_actors": [ADMIN_THROUGH_A_PR]}})
+            w.open_pull(h)
+            self.assertEqual(vs.publish(str(w.dev), h, w.server, machine="desktop")["outcome"],
+                             "published")
+            _merge_back(w, x)
+            answer = vs.publish(str(w.dev), h, w.server, machine="desktop")
+            self.assertEqual((answer["outcome"], answer["posted"]), ("refused", False), answer)
+            name = w.server.full_name()
+            self.assertEqual(vv.verdict_base(w.server.newest(h)["target_url"], name, h), w.base)
+
+        for flow in (covered_at_the_new_base, refused_at_the_new_base):
+            with self.subTest(flow=flow.__name__):
+                _run_world(flow)
+
+    def test_the_verdict_url_parser_is_strict(self):
+        """The one parser names a base only for exactly this R's compare of two full
+        lowercase ids ending in H; every other URL names none (section 5 step 5, the
+        orchestrator 2026-12-14: the suite's gate and the reporter call the same function)."""
+        repo = "Owner-1/repo_name.x"
+        base = "0123456789abcdef0123456789abcdef01234567"
+        head = "89abcdef0123456789abcdef0123456789abcdef"
+        url = vv.target_url(repo, base, head)
+        self.assertEqual(url, f"https://github.com/{repo}/compare/{base}...{head}")
+        self.assertEqual(vv.verdict_base(url, repo, head), base)
+        compare = f"https://github.com/{repo}/compare/"
+        names_none = {
+            "another repository": (url, "Owner-1/other", head),
+            "the repository in another case": (url, "owner-1/repo_name.x", head),
+            "a repository that is no slug": (url.replace(repo, "Owner-1"), "Owner-1", head),
+            "another head": (url, repo, "f" * 40),
+            "a short base": (f"{compare}{base[:12]}...{head}", repo, head),
+            "an upper-case base": (f"{compare}{base.upper()}...{head}", repo, head),
+            "a 64-character base": (f"{compare}{base}{'0' * 24}...{head}", repo, head),
+            "a short head": (vv.target_url(repo, base, head[:12]), repo, head[:12]),
+            "an upper-case head": (vv.target_url(repo, base, head.upper()), repo, head.upper()),
+            "a trailing slash": (url + "/", repo, head),
+            "a query": (url + "?w=1", repo, head),
+            "a fragment": (url + "#files", repo, head),
+            "http": (url.replace("https://", "http://"), repo, head),
+            "another host": (url.replace("//github.com/", "//github.example.com/"), repo, head),
+            "the API host": (url.replace("//github.com/", "//api.github.com/repos/"), repo, head),
+            "two dots": (f"{compare}{base}..{head}", repo, head),
+            "four dots": (f"{compare}{base}....{head}", repo, head),
+            "a path before the repository": (url.replace("github.com/", "github.com/x/"), repo, head),
+            "no compare": (url.replace("/compare/", "/commit/"), repo, head),
+            "an empty base": (f"{compare}...{head}", repo, head),
+            "no URL": (None, repo, head),
+            "an empty URL": ("", repo, head),
+        }
+        for name, args in names_none.items():
+            with self.subTest(name):
+                self.assertIsNone(vv.verdict_base(*args))
+
+    def test_an_ungoverned_repository_gets_no_success(self):
+        """No `merge_queue` rule on the default branch, or a ruleset that lets an actor bypass
+        it other than through a pull request: exit 6, nothing posted, the plain line and the
+        merge line. A bypass list GitHub does not return: posted, `bypass=unread`, said.
+        Either read failing: exit 2, nothing written. A withdrawal is put back first
+        (landing-v2.md section 3 "Governed", section 5 steps 4 and 7; mutations
+        `ungoverned-posts`, `bypass-always-ignored`)."""
+
+        def setting(w: World) -> str:
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            w.open_pull(a)
+            return a
+
+        def publish_cli(w: World, a: str):
+            return vv.publish_cli(str(w.dev), a, server=w.server, repo="o/r", machine="desktop")
+
+        merge_line = "merge: gh pr merge 1 -R o/r --squash --match-head-commit {}"
+
+        def no_queue(w: World):
+            a = setting(w)
+            _govern(w, [REQUIRES_VERDICT], {})
+            code, lines = publish_cli(w, a)
+            self.assertEqual(code, 6, lines)
+            self.assertEqual(w.server.newest(a), {})
+            self.assertIn("verdict=ungoverned", lines[0])
+            self.assertIn("queue=no required=yes governed=no bypass=-", lines[0])
+            self.assertEqual(lines[1], "this repository is not governed: direct pushes bypass the gate "
+                                       "(no merge_queue rule on main); nothing was posted, the review holds")
+            self.assertEqual(lines[2:], [merge_line.format(a)])
+            answer = vs.publish(str(w.dev), a, w.server, machine="desktop")
+            self.assertEqual((answer["outcome"], answer["posted"], answer["base"], answer["bypass"]),
+                             ("ungoverned", False, None, None), answer)
+
+        def bypass_always(w: World):
+            a = setting(w)
+            _govern(w, [QUEUE, REQUIRES_VERDICT], {26363474: {"bypass_actors": [
+                ADMIN_THROUGH_A_PR,
+                {"actor_id": 9, "actor_type": "Integration", "bypass_mode": "always"}]}})
+            code, lines = publish_cli(w, a)
+            self.assertEqual(code, 6, lines)
+            self.assertEqual(w.server.newest(a), {})
+            self.assertIn("queue=yes required=yes governed=no bypass=read", lines[0])
+            self.assertIn("(ruleset 26363474 lets Integration 9 bypass always)", lines[1])
+            self.assertEqual(lines[2:], [merge_line.format(a)])
+
+        def bypass_list_not_returned(w: World):
+            a = setting(w)
+            _govern(w, [QUEUE], {})
+            code, lines = publish_cli(w, a)
+            self.assertEqual(code, 0, lines)
+            self.assertEqual(w.server.verdict(a), "success")
+            self.assertIn("queue=yes required=no governed=yes bypass=unread", lines[0])
+            self.assertEqual(lines[1], "who may push directly was not read (merge_queue in ruleset "
+                                       "26363474; who may bypass ruleset 26363474 was not returned to "
+                                       "this token)")
+            self.assertEqual(lines[2:], [merge_line.format(a)])
+            answer = vs.publish(str(w.dev), a, w.server, machine="desktop")
+            self.assertEqual((answer["outcome"], answer["bypass"]), ("published", "unread"), answer)
+
+        def a_read_fails(w: World):
+            a = setting(w)
+            for rules, ruleset in ((None, {}), ([QUEUE], None)):
+                def unread(*_args):
+                    raise HarnessUnread("rules 502")
+                w.server.rules = unread if rules is None else (lambda branch: [dict(QUEUE)])
+                w.server.ruleset = unread if ruleset is None else (lambda rid: {})
+                code, lines = publish_cli(w, a)
+                self.assertEqual(code, 2, lines)
+                self.assertIn("reading the default branch's rules failed", lines[0])
+                self.assertEqual(w.server.newest(a), {})
+
+        def withdrawal_put_back_first(w: World):
+            a = setting(w)
+            w.server.put(a, "failure", "withdrawn: defect")
+            w.server.put(a, "success", "overwrote")
+            _govern(w, [], {})
+            code, lines = publish_cli(w, a)
+            self.assertEqual(code, 4, lines)
+            self.assertEqual(w.server.newest(a)["state"], "failure")
+
+        for flow in (no_queue, bypass_always, bypass_list_not_returned, a_read_fails,
+                     withdrawal_put_back_first):
+            with self.subTest(flow=flow.__name__):
+                _run_world(flow)
+
+
 class _FakeHTTPResponse:
     def __init__(self, payload, headers=None):
         self._body = json.dumps(payload).encode("utf-8")
@@ -1229,7 +1451,7 @@ class GitHubHttpPortAndCliTest(unittest.TestCase):
 
         _run_world(flow)
 
-    def test_publish_cli_step7_reports_base_queue_required_and_merge_line_and_handles_step7_unread(self):
+    def test_publish_cli_step7_reports_base_queue_required_governed_and_merge_line(self):
         def flow(w: World):
             a = w.change(w.base, "A", {"f": "v1"})
             w.review(a)
@@ -1237,30 +1459,18 @@ class GitHubHttpPortAndCliTest(unittest.TestCase):
             w.server.add_pull(a, base="main")
             w.server.add_pull(a, base="release")
 
-            # Attach branch_rules to harness server.
-            w.server.branch_rules = lambda _b: [
-                {"type": "merge_queue"},
-                {"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "verify/verdict"}]}},
-            ]
+            # Step 7 reports step 4's read of the rules and sends no request of its own.
+            _govern(w, [QUEUE, REQUIRES_VERDICT], {26363474: {"bypass_actors": [ADMIN_THROUGH_A_PR]}})
             code, lines = vv.publish_cli(str(w.dev), a, server=w.server, repo="EndoxiaBV/Endoxia", machine="desktop")
             self.assertEqual(code, 0)
             self.assertIn("verdict=published repo=EndoxiaBV/Endoxia", lines[0])
-            self.assertIn(f"commit={a} base=main how=reviewed queue=yes required=yes", lines[0])
+            self.assertIn(f"commit={a} base=main how=reviewed queue=yes required=yes governed=yes bypass=read",
+                          lines[0])
             self.assertEqual(
                 lines[1:],
                 [f"merge: gh pr merge 1 -R EndoxiaBV/Endoxia --squash --match-head-commit {a}"],
                 "only the PR targeting default branch main gets a merge line",
             )
-
-            # Step 7 failure still exits 0 with queue=unread and no merge line (§5 step 7).
-            def fail_rules(_b):
-                raise HarnessUnread("rules 502")
-
-            w.server.branch_rules = fail_rules
-            code2, lines2 = vv.publish_cli(str(w.dev), a, server=w.server, repo="EndoxiaBV/Endoxia", machine="desktop")
-            self.assertEqual(code2, 0)
-            self.assertIn("queue=unread required=unread", lines2[0])
-            self.assertEqual(len(lines2), 1)
 
             # Description on product path (machine=None) uses hostname and labels `reader:<family>:<model>`.
             b = w.change(w.base, "B", {"g": "v2"})
@@ -1272,7 +1482,6 @@ class GitHubHttpPortAndCliTest(unittest.TestCase):
             rec["origin"]["machine"] = vv.read_machine_id()
             rec_path.write_text(json.dumps(rec))
             w.send(b, branch="feat-b")
-            w.server.branch_rules = lambda _b: []
             code3, _ = vv.publish_cli(str(w.dev), b, server=w.server, repo="EndoxiaBV/Endoxia", machine=None)
             self.assertEqual(code3, 0)
             desc = w.server.newest(b)["description"]

@@ -25,8 +25,11 @@ Landing v2 (plugin 1.23.0):
   `attested:<provider>:<clientRequestId>` stay valid.
 - `publish` computes coverage in an isolated empty bare repository borrowing only the
   clone's objects (no clone config, attributes, replace refs, shallow file or promisor
-  remote), posts the `verify/verdict` commit status over HTTPS, reads it back, and prints
-  the merge line for any open PR into the default branch whose head is that commit.
+  remote), posts the `verify/verdict` commit status over HTTPS naming the base it was
+  judged at, reads it back, and prints the merge line for any open PR into the default
+  branch whose head is that commit. It posts no `success` where the default branch is
+  not governed (no merge queue, or a ruleset an actor may bypass by a direct push): exit
+  6, the review holds and the merge line is printed.
 - `withdraw` posts `failure` on the named commit from any clone, marks every receipt its
   coverage rests on in this clone, fails open green PR heads that lose coverage, and reads
   every failure back (at most three posts per commit).
