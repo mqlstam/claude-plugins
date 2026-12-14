@@ -603,21 +603,20 @@ class World:
                      + ", ".join(wrote[:6]), "writes")
         return answer
 
-    def check(self, when, *, withdrawal=None, fresh=None):
+    def check(self, when, *, withdrawal=False, before=None, fresh=None):
         """The claim on every head: after a publication or a landing (`fresh` names a
-        success posted now), each success that stands has its evidence; with `withdrawal`
-        (the withdrawing clone and the statuses before the call), afterwards no open head
-        keeps a success that needs a withdrawn review, each judged as `withdraw` judges it
-        (`judged_open`, `missing_at`)."""
+        success posted now), each success that stands has its evidence; with `withdrawal`,
+        afterwards no open head keeps a success that needs a withdrawn review, each judged
+        as `withdraw` judges it (`judged_open` from the statuses `before` the call,
+        `missing_at`), by every place's reviews: the claim is the world's, not the clone's."""
         tip = self.server.tip
         if withdrawal:
-            repo, before = withdrawal
             for head in sorted(p["head"] for p in self.server.open()
                                if p["verdict"] == "success"):
                 judged = self.judged_open(head, before)
-                if judged is None or self.missing_at(repo, head, judged, set()):
+                if judged is None or self.missing_at(None, head, judged, set()):
                     continue
-                missing = self.missing_at(repo, head, judged, self.withdrawn)
+                missing = self.missing_at(None, head, judged, self.withdrawn)
                 if missing:
                     self.red(f"{when}, H {head[:10]} on {tip[:10]} lacks READY evidence "
                              + explain(missing), "withdrawn-b")
@@ -1162,15 +1161,13 @@ class World:
 
     def missing_at(self, repo, head, judged, gone):
         """Section 1, Withdrawn (b): what the head shows at the base it is judged at that
-        this place's reviews in the courses counted there (`rests_on`), less `gone`, do not
-        show; empty when it is covered. The one judgment of an open head: for failing it,
-        for keeping it, and after the withdrawal."""
+        the reviews in the courses counted there (`rests_on`), less `gone`, do not show;
+        empty when it is covered. The one judgment of an open head: for failing it and for
+        keeping it by this place's reviews (`repo`), and after the withdrawal by every
+        place's (`repo` None)."""
         base, changes = judged
-        place = self.place(repo)
         rests = self.rests_on(repo, head, base)
-        here = [r for r in self.reviews.values() if self.made[r.id] == place
-                and r.id not in self.placeless and r.id in rests]
-        return changes.missing(here, gone)
+        return changes.missing([r for r in self.reviews.values() if r.id in rests], gone)
 
     def needed(self, repo, head):
         """Section 1, Withdrawn (b), from the world: what the commit's success needs,
@@ -1205,18 +1202,20 @@ class World:
         return needed
 
     def rests_on(self, repo, commit, base, seen=None):
-        """Section 1, Withdrawn (b): the reviews of this place a commit's success may rest
-        on at `base`: every course that ends on its own tree, from its earliest link that
-        starts where coverage at that base can start, at the base's own tree or at the tree
-        of a commit between the base and it (a course from anywhere else showed another
-        change: a full review made at L showed L..H, not what H shows over A after a merge
-        back moved its base to A, while a delta from A's tree counts at A), and its
-        integration review; and, where its evidence starts from a commit under it,
-        that commit's in turn: the commit whose tree a course of its own starts from (a
-        delta from a commit under it); with no course of its own, the commit under it with
-        its tree (nothing changed since); and for a merge with no review of its own or with
-        an integration review, its parents above the base (a clean merge of the default
-        branch rests on the review of the commit it merged onto)."""
+        """Section 1, Withdrawn (b): the reviews of this place (of every place, with `repo`
+        None) a commit's success may rest on at `base`: every course that ends on its own
+        tree, from its earliest link that starts where coverage at that base can start, at
+        the base's own tree or at the tree of a commit between the base and it (a course
+        from anywhere else showed another change: a full review made at L showed L..H, not
+        what H shows over A after a merge back moved its base to A, while a delta from A's
+        tree counts at A), and its integration review; and, where its evidence starts from a
+        commit under it, that commit's in turn, at that commit's own merge base with the
+        base (as `covers` judges it): the commit whose tree the counted part of a course of
+        its own starts from (a delta from a commit under it); with no course of its own,
+        the commit under it with its tree (nothing changed since); and for a merge with no
+        review of its own or with an integration review, its parents above the base (a
+        clean merge of the default branch rests on the review of the commit it merged
+        onto)."""
         seen = set() if seen is None else seen
         seen.add(commit)
         mine = git(self.remote, "rev-parse", commit + "^{tree}")
@@ -1232,8 +1231,9 @@ class World:
                 if (r.base == origin or r.base in trees
                         or self.kinds.get(r.id) == "integration"):
                     counted = length
-                    starts.add(r.base)
-            own |= {r.id for r in course[:counted]}
+            if counted:
+                own |= {r.id for r in course[:counted]}
+                starts.add(course[counted - 1].base)
         nexts = [trees[t] for t in starts if t in trees]
         if not own and mine in trees:
             # Nothing changed since a commit under it: its evidence is that commit's.
@@ -1244,17 +1244,21 @@ class World:
                 nexts += [p for p in parents if p in under]
         found = set(own)
         for c in nexts:
-            if c not in seen:
-                found |= self.rests_on(repo, c, base, seen)
+            # A commit under it is covered at its own merge base with the base (`covers`:
+            # the first parent of a clean merge of main at the base it forked from).
+            under_base = git(self.remote, "merge-base", "--all", c, base).split()
+            if c not in seen and len(under_base) == 1:
+                found |= self.rests_on(repo, c, under_base[0], seen)
         return found
 
     def course_list(self, repo, end):
-        """The courses of reviews of this place that end on the tree `end`: for each review
-        of that tree, it and the reviews it continues link by link (a delta from where the
-        earlier ended, or a re-read of it), from the end back."""
-        place = self.place(repo)
+        """The courses of reviews of this place (of every place, with `repo` None) that end
+        on the tree `end`: for each review of that tree, it and the reviews it continues
+        link by link (a delta from where the earlier ended, or a re-read of it), from the
+        end back."""
+        place = self.place(repo) if repo is not None else None
         mine = {r.id: r for r in self.reviews.values()
-                if self.made[r.id] == place and r.id not in self.placeless}
+                if place is None or (self.made[r.id] == place and r.id not in self.placeless)}
         found = []
         for r in mine.values():
             if r.tree != end:
@@ -1382,7 +1386,7 @@ class World:
             if self.pending.get(place):
                 self.mark("withdrawal-completes-earlier")
             self.withdrawn |= needed | self.pending.pop(place, set())
-            self.check("after withdrawal", withdrawal=(repo, before_call))
+            self.check("after withdrawal", withdrawal=True, before=before_call)
             self.kept(repo, answer["kept"], before_call)
         elif own and answer["outcome"] in ("unread", "unconfirmed"):
             # Section 1, A withdrawal is completed by the next one: what this call marked of
