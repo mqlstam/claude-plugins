@@ -2,7 +2,8 @@
 
 import random
 
-from cases import (ADDITIONS, EIGHTH_PASS, FIFTH_PASS, FOURTH_PASS, SEVENTH_PASS, SIXTH_PASS,
+from cases import (ADDITIONS, EIGHTH_PASS, FIFTH_PASS, FOURTH_PASS, NINTH_DRAWN, SEVENTH_PASS,
+                   SIXTH_PASS,
                    THIRD_PASS, compact,
                    conflict, legacy, linear, movement, multi, ours, own_squash, partial,
                    retract, shallow, shallow_integration, withdraw)
@@ -233,13 +234,18 @@ FAMILIES = [
 # seventh-pass history (the suite read at 12926df: unreached branches, a branch that moves
 # during a call, the request's label both ways); from 715 two worlds of each eighth-pass
 # history (a base that moves under a head, the gate, the default branch's rules, the
-# read of f98686f, dates out of order). Every world from 0 also draws, apart from its
-# history, its default branch's name, the repository's name, other contexts' statuses and
-# wrong labels; from 491 also the default branch's rules (RULES) and a skewed clock
-# (SKEWED).
+# read of f98686f, dates out of order); from 741 two worlds of each ninth-pass variant
+# (the read of 6292351: a withdrawal after a merge back moved the head's base, with and
+# without a success before the move, a second head on its tree on the old base, and one
+# on the commit the merge back brought; the rules changing under a success, to each
+# ungoverned kind). Every world from 0 also draws, apart
+# from its history, its default branch's name, the repository's name, other contexts'
+# statuses and wrong labels; from 491 also the default branch's rules (RULES) and a
+# skewed clock (SKEWED).
 SEVENTH = 673
 EIGHTH = SEVENTH + 2 * len(SEVENTH_PASS)
-RANGE = range(0, EIGHTH + 2 * len(EIGHTH_PASS))
+NINTH = EIGHTH + 2 * len(EIGHTH_PASS)
+RANGE = range(0, NINTH + 2 * len(NINTH_DRAWN))
 
 # Section 2: how often a world draws each kind of rules. Most are governed. Seeds before
 # 491 keep the governed repository the earlier runs built: the page and the mutations pin
@@ -308,10 +314,13 @@ def generate(w):
         w.open_doors()
         seventh = list(SEVENTH_PASS.values())
         family = seventh[(w.seed - SEVENTH) % len(seventh)]
-    else:
+    elif w.seed < NINTH:
         w.open_doors()
         eighth = list(EIGHTH_PASS.values())
         family = eighth[(w.seed - EIGHTH) % len(eighth)]
+    else:
+        w.open_doors()
+        family = NINTH_DRAWN[(w.seed - NINTH) % len(NINTH_DRAWN)]
     if w.seed >= RULES:
         kind = random.Random(f"rules/{w.seed}").choices(
             GOVERNANCE, [WEIGHTS[k] for k in GOVERNANCE])[0]

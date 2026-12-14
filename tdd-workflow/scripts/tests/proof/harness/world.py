@@ -612,6 +612,12 @@ class World:
                 self.mark("claim-held-by-the-gate")
                 continue
             result = landing(self.remote, tip, head)
+            if withdrawal:
+                # Afterwards: an open head is judged at the base its newest success names.
+                judged = self.judged_open(head)
+                if judged is None:
+                    continue
+                result = judged[1]
             gone = self.withdrawn
             if head == fresh:
                 # A success posted now may not rest on a review a withdrawal took, even
@@ -1094,32 +1100,69 @@ class World:
         return {json.loads(marker.read_text())["id"]
                 for marker in review_dir(self.home[repo]).glob("*.withdrawn.json")}
 
+    def judged_at(self, head):
+        """Section 1, Withdrawn (b): the bases a commit's success is judged at, each with the
+        reviews left out there. The base R names now, without the reviews made against a
+        main the commit is no longer built on (`off_base`: `publish` claims nothing for them
+        there); and each base a `success` on it names, whoever posted it, read by the rule's
+        own parser, when that base is under the commit, with nothing left out (they are what
+        that success rested on)."""
+        judged = {}
+        bases = sorted(git(self.remote, "merge-base", "--all", self.server.tip, head).split())
+        if bases:
+            judged[bases[self.server.seed % len(bases)]] = self.off_base(head)
+        for status in self.server.history.get(head, ()):
+            if status["context"] != "verify/verdict" or status["state"] != "success":
+                continue
+            named = self.named_base(head, status)
+            if named and invoke(self.remote, "merge-base", "--is-ancestor", named, head,
+                                codes=(0, 1, 128)).returncode == 0:
+                judged[named] = set()
+        return judged
+
+    def judged_open(self, head):
+        """Section 1, Withdrawn (b), Afterwards: what an open head other than the named
+        commit shows, at the base it is judged at, and the reviews left out there. A
+        `success` is true or not at the base it names: the base its newest success names
+        (when under it), nothing left out; else the base R names now, as the head lands
+        (`landing`), without the reviews made against a main it is no longer built on.
+        None when there is no one base R names."""
+        newest = self.server.newest(head)
+        if newest.get("state") == "success":
+            named = self.named_base(head, newest)
+            if named and invoke(self.remote, "merge-base", "--is-ancestor", named, head,
+                                codes=(0, 1, 128)).returncode == 0:
+                return named, shown(self.remote, named, head), set()
+        bases = git(self.remote, "merge-base", "--all", self.server.tip, head).split()
+        if len(bases) != 1:
+            return None
+        return bases[0], landing(self.remote, self.server.tip, head), self.off_base(head)
+
     def needed(self, repo, head):
         """Section 1, Withdrawn (b), from the world: what the commit's success needs,
         counted as if no review were marked (what a withdrawal takes does not depend on the
-        withdrawals before it). The courses of reviews of this place that its evidence may
-        rest on (`rests_on`); of those, every review some evidence for what the commit shows
-        over the merge base R names uses, round after round while evidence remains (each
-        course, where there are several), and with each review a re-read settled, the
-        re-read. A course that ends on another tree is not among them: it was shown and
-        ended READY apart."""
+        withdrawals before it), the union over the bases it is judged at (`judged_at`). At
+        each, the courses of reviews of this place that its evidence may rest on
+        (`rests_on`); of those, every review some evidence for what the commit shows over
+        that base uses, round after round while evidence remains (each course, where there
+        are several); and with each review a re-read settled, the re-read. A course that
+        ends on another tree is not among them: it was shown and ended READY apart."""
         if not exists(self.remote, head):
             return set()
-        bases = sorted(git(self.remote, "merge-base", "--all", self.server.tip, head).split())
-        if not bases:
-            return set()
-        base = bases[self.server.seed % len(bases)]
-        changes = shown(self.remote, base, head)
         place = self.place(repo)
         pool = [r for r in self.reviews.values()
                 if self.made[r.id] == place and r.id not in self.placeless]
-        courses = self.rests_on(repo, head, base)
         needed = set()
-        while changes.changes:
-            used = changes.used([r for r in pool if r.id in courses], needed)
-            if not used:
-                break
-            needed |= used
+        for base, left_out in self.judged_at(head).items():
+            changes = shown(self.remote, base, head)
+            courses = self.rests_on(repo, head, base) - left_out
+            at = set()
+            while changes.changes:
+                used = changes.used([r for r in pool if r.id in courses], at)
+                if not used:
+                    break
+                at |= used
+            needed |= at
         for r in pool:
             earlier = self.reviews.get(r.continued)
             if (earlier and earlier.id in needed and earlier.verdict == "NEEDS_FIX"
@@ -1314,18 +1357,17 @@ class World:
                 if self.made[r.id] == place and r.id not in self.placeless]
 
         def judgeable(h):
-            bases = git(self.remote, "merge-base", "--all", self.server.tip, h).split()
-            return (len(bases) == 1 and not landing(self.remote, self.server.tip, h).conflict
+            judged = self.judged_open(h)
+            return (judged is not None and not judged[1].conflict
                     and h not in self.rewritten and not self.lacks(repo, h))
 
         def covered(h, gone):
-            # By the courses its success rests on: a review shown apart in a course that
-            # ends on another tree covers another commit (Withdrawn (b)).
-            bases = sorted(git(self.remote, "merge-base", "--all", self.server.tip,
-                               h).split())
-            rests = self.rests_on(repo, h, bases[0])
-            return not landing(self.remote, self.server.tip, h).missing(
-                [r for r in here if r.id in rests], gone | self.off_base(h))
+            # At the base its success is judged at, both for failing it and for keeping it;
+            # by the courses its success rests on there: a review shown apart in a course
+            # that ends on another tree covers another commit (Withdrawn (b)).
+            base, changes, left_out = self.judged_open(h)
+            rests = self.rests_on(repo, h, base)
+            return not changes.missing([r for r in here if r.id in rests], gone | left_out)
 
         for other in answer["failed"]:
             if other == head or not judgeable(other):
@@ -1350,10 +1392,10 @@ class World:
                 if self.made[r.id] == place and r.id not in self.placeless]
         gone = self.taken()
         for head in heads:
-            result = landing(self.remote, self.server.tip, head)
-            if result.conflict:
+            judged = self.judged_open(head)
+            if judged is None or judged[1].conflict:
                 continue
-            if self.server.verdict(head) != "success" or result.missing(here, gone):
+            if self.server.verdict(head) != "success" or judged[1].missing(here, gone):
                 self.red(f"withdraw kept {head[:10]}, which is not green and covered here",
                          "withdrawn-b")
 

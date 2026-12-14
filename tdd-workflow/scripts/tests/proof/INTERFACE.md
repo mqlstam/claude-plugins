@@ -86,7 +86,14 @@ Terms the sentence rests on (the product's, not the rule's):
   on were made, those reviews are withdrawn, every one its success needs (and with each
   review that a re-read settled, the re-read: *Ended*), also the
   reviews of commits under it (a clean merge of the default branch rests on the review of
-  the commit it merged onto). Its success needs every course of reviews of that place
+  the commit it merged onto). Its success is judged at the base R names now and at each
+  base a `success` on it names (read by `verdict_base`, the one parser, whoever posted
+  it, since an unpinned gate takes anyone's; a named base that is not under the commit
+  names nothing), and what it needs is the union over those bases. At the base R names
+  now, a review made against a main the commit is no longer built on (a merge back moved
+  its merge base: *What is refused*) is not among them, as `publish` claims nothing for
+  it there; at a base a `success` names, it is what that `success` rested on. At each
+  base its success needs every course of reviews of that place
   that ends on the commit's own tree (each one, where there are several), counted as if
   no review were marked (what a withdrawal takes does not depend on the withdrawals made
   before it), the integration review of the commit, and, for a commit whose evidence starts from a commit
@@ -99,7 +106,11 @@ Terms the sentence rests on (the product's, not the rule's):
   this clone (by this call or an earlier one: the "Afterwards" sentence below),
   and an open head that keeps its cover without that set is in `kept`. The harness
   counts as withdrawn that set, never the marks the rule wrote. Afterwards, when the answer is `withdrawn`, no open pull
-  request's head may keep a `success` that needs a withdrawn review to be true. Said in
+  request's head may keep a `success` that needs a withdrawn review to be true. A
+  `success` is true or not at the base it names: an open head (other than the named
+  commit) is judged at the base its newest `success` names, or at the base R names now
+  when that `success` names none, both for what failing it needs and for what keeping
+  it needs. Said in
   another clone, no review is withdrawn and (b) claims nothing; the answer says so.
   (c) In the clone that holds the marks, `publish` never ends with `success` the newest
   on a commit whose verdict needs a withdrawn review: called on such a commit it answers
@@ -458,6 +469,9 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `withdraw-counts-other-marks` | What a withdrawal marks is computed with other commits' marks counted, so `withdraw A` then `withdraw B` leaves unmarked a delta that `withdraw B` alone marks. (R4.) |
 | `withdraw-overmarks` | `withdraw` marks every receipt of the place. (The read of the fixes, S1, planted it and it passed every world.) |
 | `withdraw-overfails` | `withdraw` fails every green open head that its marks would leave covered or not. (S1, planted.) |
+| `withdraw-at-current-base-only` | `withdraw` judges the commit only at the base GitHub names now, never at a base a `success` on it names. (The read of `6292351`, F1: after a merge back moved the commit's merge base it marked nothing, and a second head on the same review landed.) |
+| `open-head-at-current-base` | `withdraw` judges a green open head at the base GitHub names now, not at the base its newest `success` names, so a head whose merge base a merge back moved keeps a green status on a withdrawn review. (The builder's world at `7bae021`.) |
+| `shortcut-before-governance` | `publish` answers `published` from an earlier `success` that names this base before it reads the rules, so a head published while the repository was governed stays `published` after the queue is taken off. (The read of `6292351`, F5: no world changed governance between two publishes.) |
 | `date-limited-walk` | The rule counts and lists the commits between the base and the head with git's limited walk `B..H`, which stops by commit date. (The builder, 2026-12-14: on a history with a commit dated after its descendants it counted 14 for 12 and refused a head with one merge base.) |
 
 ## 7. Running

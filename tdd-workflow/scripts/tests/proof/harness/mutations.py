@@ -592,6 +592,23 @@ MUTATIONS.update({
 _POST_SUCCESS = ('            head, "success", description, '
                  'target_url=target_url(full_name, base_res.base, head)\n')
 
+# `_publish_core`'s answer where R is not governed, and its already-published answer.
+_UNGOVERNED = (
+    "    if not governance.governed:\n"
+    "        return _PublishResult(\n"
+    '            outcome="ungoverned",\n'
+    "            how=cov.how,\n"
+    "            receipts=cov_receipts,\n"
+    "            head=head,\n"
+    "            branch=branch,\n"
+    "            open_head_prs=open_head_prs,\n"
+    "            governance=governance,\n"
+    "            reason=governance.read,\n"
+    "        )\n")
+_ALREADY_PUBLISHED = (
+    '            reason="already published by current identity at this base",\n'
+    "        )\n")
+
 MUTATIONS.update({
     "success-names-no-base": [
         (_POST_SUCCESS, '            head, "success", description\n'),
@@ -650,6 +667,19 @@ MUTATIONS.update({
     "withdraw-overfails": [
         ("                    if cov_unmarked.covered and not cov_current.covered:\n",
          "                    if cov_unmarked.covered:\n"),
+    ],
+    # The read of 6292351, F5: the already-published answer comes before the rules decide.
+    # The rules are still read (the answer says whether the bypass list was), but a head
+    # whose success names this base answers `published` where R is no longer governed.
+    "shortcut-before-governance": [
+        (_UNGOVERNED, ""),
+        (_ALREADY_PUBLISHED, _ALREADY_PUBLISHED + "\n" + _UNGOVERNED.rstrip("\n") + "\n"),
+    ],
+    # The read of 6292351, F1: `withdraw` judges the commit only at the base compare gives
+    # now, never at a base a success on it names.
+    "withdraw-at-current-base-only": [
+        ("    seen = set(bases)\n    for status in statuses:\n",
+         "    seen = set(bases)\n    for status in ():\n"),
     ],
     # Section 5, S2: the count and the list from git's date-limited walk `B..H`. Where a
     # commit is dated after its descendants it takes ancestors of B for the head's own.
@@ -722,6 +752,8 @@ WITNESSES = {
     "withdraw-overmarks": (("lane-withdraw", "withdrawn-b"),),
     "withdraw-overfails": (("lane-withdraw", "withdrawn-b"),),
     "date-limited-walk": (("date-skew", "what-is-refused"),),
+    "shortcut-before-governance": (("probe-governance-lost", "governed"),),
+    "withdraw-at-current-base-only": (("moved-withdraw", "withdrawn-b"),),
 }
 
 _loaded = {}

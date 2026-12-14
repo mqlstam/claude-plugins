@@ -349,6 +349,40 @@ the skewed shape (dates equal) in a clone whose tracking ref was fetched one dee
 three deep it lacks the run from the tip back to L and its refusal is honest; cloned
 whole it holds every object, and `publish` posts.
 
+## Added for the read of 6292351 (F1, F5)
+
+**(b) at every base its success is judged at.** A commit's success is judged at the base
+R names now and at each base a `success` on it names (any poster's, read by the rule's
+own `verdict_base`; a named base that is not under the commit names nothing).
+`needed` is the union over those bases (`World.judged_at`), each with the machinery
+above: at the base R names now the reviews made against a main the commit is no longer
+built on (`off_base`) are left out, as `publish` claims nothing for them there; at a
+named base nothing is, since they are what that success rested on. The bases come from
+the server's statuses on the commit, never from the rule's marks.
+
+**Afterwards, at the base a success names.** An open head other than the named commit
+is judged at the base its newest `success` names (when that base is under it, with
+nothing left out), else at the base R names now as it lands (`off_base` left out):
+`World.judged_open`. The same base serves the claim after a withdrawal (no open head
+keeps a success that needs a withdrawn review), what a failed head must need, what an
+open head left out of `kept` keeps, and what `kept` holds. There is no union for open
+heads: an older success a head no longer shows is no verdict it keeps.
+
+**Moved, then withdrawn.** The history `moved-withdraw`: A on L, H on A, a full review r
+of H at L; H published (or not); H2, H's tree committed again on L, published on r (or
+not); G, H's tree committed again on A, published on r (or not); main takes A by a merge
+back, which moves the merge base of H and G to A; `withdraw H`; H2 is then landed. With
+H's success naming L, the withdrawal takes r, so H2 is failed, and G, whose success names
+L, is failed too; without it nothing is taken at L, and H2 and G keep r. Fixed cases
+`moved-withdraw` (H and H2 published), `moved-withdraw-unpublished` and `open-head-moved`
+(the builder's world at 7bae021: H and G published); the generator builds six variants.
+
+**The rules change under a success.** The history `governance_lost`: A published while R
+is governed, then the queue taken off (`no-queue`) or an actor allowed to bypass it
+(`always`, `exempt`), and A published again: *Governed* asks `ungoverned` and no success.
+Fixed cases `probe-governance-lost` (no-queue) and `governance-lost-always`; the
+generator builds each kind. Seeds 741-758 are two worlds of each of the nine variants.
+
 **Scope.** Mode 1 only: one-token files. Within-file clean merges, rename
 detection, submodules and multi-slot conflict regions are not modelled. Mode 2 is
 left out because a marker region need not identify a single slot. The runner

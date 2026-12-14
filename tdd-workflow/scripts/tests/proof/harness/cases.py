@@ -1379,6 +1379,68 @@ EIGHTH_PASS = {
 }
 
 
+def moved_withdraw(w, published, second, hotfix=False):
+    """Section 1, Withdrawn (b), at every base a success is judged at (the read of 6292351,
+    F1): A on L, H on A, a full review r of H at L. With `published`, H's success names L;
+    with `second`, H2, H's tree committed again on L, is published on r and names L; with
+    `hotfix`, G, H's tree committed again on A (the builder's world at 7bae021), is
+    published on r and names L too. Main then takes A by a merge back, which moves the
+    merge base of H and G to A, and H is withdrawn. At A, what was made against L is not
+    taken; at L, named by H's success, r is: H2 is failed and lands on nothing withdrawn,
+    and G, judged at the base its success names (Afterwards), is failed. Without H's
+    success nothing is taken at L, and H2 and G keep r."""
+    a = w.change(w.base, "A", {"hotfix": "moved-hotfix"})
+    h = w.change(a, "H", {"work": "moved-work"})
+    w.review(h)
+    if published:
+        w.publish(h)
+    h2 = None
+    if second:
+        h2 = commit(w.dev, "H2", tree(w.dev, h), w.base)
+        w.publish(h2)
+        w.mark("moved-withdraw-second")
+    if hotfix:
+        w.publish(commit(w.dev, "G", tree(w.dev, h), a))
+        w.mark("moved-withdraw-on-hotfix")
+    w.advance(w.clean(w.track(), a, "J"), "merge-on-main")
+    w.mark("moved-withdraw" + ("" if published else "-unpublished"))
+    w.withdraw(h)
+    if h2:
+        w.advance(h2)
+
+
+def governance_lost(w, kind):
+    """Section 1, Governed, when the rules change under a success (the read of 6292351,
+    F5): A is published while R is governed; then the queue is taken off (`no-queue`) or
+    an actor may bypass it (`always`, `exempt`), and A is published again: `ungoverned`,
+    never `published` from the success that stands."""
+    if not w.server.governed:
+        w.server.governance = "governed"
+    a = w.change(w.base, "kept", {"kept": "kept-" + kind})
+    w.review(a)
+    w.publish(a)
+    w.server.governance = kind
+    w.mark("rules-lost-" + kind)
+    w.publish(a, pull=False)
+
+
+# The read of 6292351: a withdrawal after a merge back moved the head's base, and the
+# rules changing under a success. Fixed cases here; the generator builds every variant.
+NINTH_PASS = {
+    "moved-withdraw": lambda w: moved_withdraw(w, True, True),
+    "moved-withdraw-unpublished": lambda w: moved_withdraw(w, False, True),
+    "open-head-moved": lambda w: moved_withdraw(w, True, False, True),
+    "probe-governance-lost": lambda w: governance_lost(w, "no-queue"),
+    "governance-lost-always": lambda w: governance_lost(w, "always"),
+}
+NINTH_DRAWN = (
+    lambda w: moved_withdraw(w, True, True), lambda w: moved_withdraw(w, True, False),
+    lambda w: moved_withdraw(w, False, True), lambda w: moved_withdraw(w, False, False),
+    lambda w: moved_withdraw(w, True, False, True), lambda w: moved_withdraw(w, False, False, True),
+    *(lambda w, kind=kind: governance_lost(w, kind) for kind in ("no-queue", "always", "exempt")),
+)
+
+
 CASES = {
     "A": linear, "B": own_squash, "intbase": shallow_integration, "legacy": legacy,
     "move": movement, "movedirect": lambda w: movement(w, True), "multi": multi,
@@ -1387,7 +1449,7 @@ CASES = {
     "copy-review": lambda w: retract(w, "other-clone"),
     "clone-driver": lambda w: conflict(w, driver=True),
     **ADDITIONS, **THIRD_PASS, **FOURTH_PASS, **FIFTH_PASS, **SIXTH_PASS, **SEVENTH_PASS,
-    **EIGHTH_PASS,
+    **EIGHTH_PASS, **NINTH_PASS,
     "shallow-side": lambda w: shallow_side(w, False),
     "shallow-side-whole": lambda w: shallow_side(w, True),
 }
