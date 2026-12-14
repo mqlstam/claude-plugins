@@ -278,10 +278,12 @@ parent the old tip) is drawn as before and judged as any move; the history that 
 a direct move (`movedirect`) is rebuilt on the merge back and keeps its point.
 
 **Governed.** Each world's server answers `rules(branch)` and `ruleset(id)` as GitHub
-does, drawn per seed from 491 (seven in ten governed; one in ten each: no merge queue, a
-queue whose ruleset lets an actor bypass `always`, a queue whose bypass list the token
-may not read); seeds below 491 and the fixed cases are governed unless a case sets the
-kind. In a world that is not governed `publish` posts no `success` and answers
+does, drawn per seed from 491 (seven in eleven governed; one in eleven each: no merge
+queue, a queue whose ruleset lets an actor bypass `always`, one that lets an actor bypass
+`exempt`, a queue whose bypass list the token may not read); seeds below 491 and the
+fixed cases are governed unless a case sets the kind. In every world a ruleset that
+holds no merge_queue rule lets a deploy key bypass `always`: only the rulesets that hold
+the queue decide, since a direct push must pass them too. In a world that is not governed `publish` posts no `success` and answers
 `ungoverned`; a governed world never answers `ungoverned`; a `published` answer says
 `bypass: unread` exactly when the bypass list was hidden, `read` otherwise.
 

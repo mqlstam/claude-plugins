@@ -244,7 +244,7 @@ RANGE = range(0, EIGHTH + 2 * len(EIGHTH_PASS))
 # 491 keep the governed repository the earlier runs built: the page and the mutations pin
 # worlds among them by number.
 RULES = 491
-WEIGHTS = {"governed": 7, "hidden": 1, "no-queue": 1, "always": 1}
+WEIGHTS = {"governed": 7, "hidden": 1, "no-queue": 1, "always": 1, "exempt": 1}
 
 
 def generate(w):

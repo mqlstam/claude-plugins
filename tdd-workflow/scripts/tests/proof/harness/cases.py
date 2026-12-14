@@ -1229,8 +1229,8 @@ def gate_several_bases(w):
 
 def governance(w, kind):
     """Section 1, Governed: the default branch's rules are of the given kind
-    (server.GOVERNANCE). With no queue, or a ruleset that lets an actor bypass always,
-    `publish` posts no success and answers `ungoverned`; with a bypass list the server does
+    (server.GOVERNANCE). With no queue, or a queue whose ruleset lets an actor bypass
+    `always` or `exempt`, `publish` posts no success and answers `ungoverned`; with a bypass list the server does
     not return to the token it posts and answers `bypass=unread`. `withdraw` works the
     same in all of them."""
     w.server.governance = kind
@@ -1319,6 +1319,7 @@ EIGHTH_PASS = {
     "gate-several-bases": gate_several_bases,
     "no-queue": lambda w: governance(w, "no-queue"),
     "always-bypass": lambda w: governance(w, "always"),
+    "exempt-bypass": lambda w: governance(w, "exempt"),
     "hidden-bypass": lambda w: governance(w, "hidden"),
     "cure-settled-course": lambda w: cure_settled(w, False),
     "cure-settled-reread": lambda w: cure_settled(w, True),

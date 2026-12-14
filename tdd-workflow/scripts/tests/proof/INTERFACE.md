@@ -36,8 +36,11 @@ Terms the sentence rests on (the product's, not the rule's):
   as the merge group's reporter will hold it (design §9). The harness lands that way: a
   landing the gate refuses does not happen, and its reason is its own (several merge
   bases, which is never read as a moved base; or the base moved).
-- *Governed*: the default branch's active rules include `merge_queue`, and no ruleset
-  that applies to it lets an actor bypass with mode `always`. `publish` reads both and
+- *Governed*: the default branch's active rules include `merge_queue`, and the rulesets
+  that hold that rule let no actor bypass in a mode other than `pull_request` (`always`,
+  `exempt`, or a mode GitHub adds later, each lets its actor push directly). A direct push
+  must pass every ruleset, so those rulesets are the ones that matter; one whose bypass
+  list is not returned makes the answer `bypass=unread`. `publish` reads both and
   posts no `success` on a repository that is not governed (answer `ungoverned`); a bypass
   list the server does not return to the token is `bypass=unread`, said in the answer,
   and does not stop the post.

@@ -586,9 +586,78 @@ MUTATIONS.update({
 # own history for publish-leaves-overwritten; the planted forms of the suite read have a
 # fixed case each that reaches their branch. Held by `run.py --regressions --mutation all`,
 # the proof workflow's mutations job.
+# The base a success names and whether the repository is governed (the orchestrator's
+# ruling of 2026-12-14; landing-v2.md sections 3, 4 and 5), and the read of f98686f (R1 to
+# R4, and S1's two plants).
+_POST_SUCCESS = ('            head, "success", description, '
+                 'target_url=target_url(full_name, base_res.base, head)\n')
+
+MUTATIONS.update({
+    "success-names-no-base": [
+        (_POST_SUCCESS, '            head, "success", description\n'),
+    ],
+    # The tip as this clone tracks it: the rule asks the server for no tip.
+    "names-main-tip": [
+        (_POST_SUCCESS,
+         '            head, "success", description,\n'
+         '            target_url=target_url(full_name, GitPort.tracking_tip(clone)[1] or '
+         'base_res.base, head)\n'),
+    ],
+    "published-at-any-base": [
+        ('            and verdict_base(status.get("target_url"), full_name, head) == '
+         'base_res.base\n', ""),
+    ],
+    "ungoverned-posts": [
+        ("    if not governance.governed:\n",
+         "    if governance.queue and not governance.governed:\n"),
+    ],
+    "bypass-always-ignored": [
+        ('            if mode != "pull_request":\n',
+         '            if mode not in ("pull_request", "always"):\n'),
+    ],
+    # Before b748354: a NEEDS_FIX is open unless a READY review continues it, and the newest
+    # open one is named.
+    "cure-continues-a-settled-link": [
+        ("        if r.withdrawn:\n            continue\n"
+         '        link = receipts.get(r.predecessor or "")\n',
+         '        if r.withdrawn or r.verdict != "READY":\n            continue\n'
+         '        link = receipts.get(r.predecessor or "")\n'),
+        ('            if r.verdict == "NEEDS_FIX" and r.kind in ("full", "delta") and not '
+         "r.withdrawn and r.tree in on_line\n",
+         '            if r.verdict == "NEEDS_FIX" and r.kind in ("full", "delta") and not '
+         "r.withdrawn and r.tree in on_line\n"
+         "            and r.id not in answered\n"),
+    ],
+    "cure-commit-off-head-only": [
+        ("                    named_commit=head,\n",
+         "                    named_commit=head if head != GitPort.resolve_head(clone) else None,\n"),
+    ],
+    "cure-off-branch-head": [
+        ("            if is_branch_head:\n", "            if True:\n"),
+    ],
+    # Before 6f73626: other commits' marks count; this commit's own (a cut run) do not.
+    "withdraw-counts-other-marks": [
+        ("            rid: replace(r, withdrawn=rid in excluded)\n",
+         "            rid: replace(r, withdrawn=rid in excluded or (r.withdrawn and (_read_json(\n"
+         '                common_dir / "verify-reviews" / f"{rid}.withdrawn.json") or {})'
+         '.get("commit") != commit))\n'),
+    ],
+    "withdraw-overmarks": [
+        ("        new_ids = [rid for rid in cov.receipts if rid not in excluded]\n",
+         "        new_ids = [rid for rid in receipts if rid not in excluded\n"
+         "                   and not receipts[rid].withdrawn]\n"),
+    ],
+    "withdraw-overfails": [
+        ("                    if cov_unmarked.covered and not cov_current.covered:\n",
+         "                    if cov_unmarked.covered:\n"),
+    ],
+})
+
 WITNESSES = {
     "tree-binds": ((0, "claim"),),
-    "tracking-ref-base": ((5, "claim"),),
+    # The stale base is the base the success names: the gate would refuse its landing,
+    # so its red is the name, no longer the claim (since the base binding of a0ffcc6).
+    "tracking-ref-base": ((5, "names-a-base"),),
     "merge-in-clone": ((2, "claim"),),
     "integration-in-chain": ((6, "claim"),),
     "rule3-no-base": ((3, "claim"),),
@@ -625,6 +694,18 @@ WITNESSES = {
     "default-branch-main": (("withdraw", "what-is-refused"),),
     "reread-outlives-its-link": (("reread-link-withdrawn", "withdrawn-b"),),
     "cure-reviews-head": (("A", "cure"), ("reread-labels", "cure")),
+    "success-names-no-base": (("A", "names-a-base"),),
+    "names-main-tip": (("published-again-covered", "names-a-base"),),
+    "published-at-any-base": (("published-again-covered", "names-a-base"),),
+    "ungoverned-posts": (("no-queue", "governed"),),
+    "bypass-always-ignored": (("always-bypass", "governed"),),
+    "cure-continues-a-settled-link": (("cure-settled-course", "cure"),
+                                      ("cure-settled-reread", "cure")),
+    "cure-commit-off-head-only": (("cure-dirty-checkout", "cure"),),
+    "cure-off-branch-head": (("cure-not-branch-head", "cure"),),
+    "withdraw-counts-other-marks": (("withdraw-order", "withdrawn-b"),),
+    "withdraw-overmarks": (("lane-withdraw", "withdrawn-b"),),
+    "withdraw-overfails": (("lane-withdraw", "withdrawn-b"),),
 }
 
 _loaded = {}

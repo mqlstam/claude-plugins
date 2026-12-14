@@ -29,7 +29,11 @@ REFUSALS = ("refused per caller", "refused per commit")
 # the queue's ruleset lets an admin role bypass only through a pull request (Endoxia's
 # main); `hidden`: the same, its bypass list not returned to the token; `no-queue`: rules
 # without a merge queue; `always`: a queue whose ruleset lets an actor bypass always.
-GOVERNANCE = ("governed", "hidden", "no-queue", "always")
+# The kinds of rules a world's default branch has (INTERFACE.md section 1, Governed): a
+# merge queue whose ruleset lets an actor bypass only through a pull request (its bypass
+# list returned, or `hidden` from the token), none, or one whose ruleset lets an actor
+# bypass `always` or `exempt`, either of which pushes directly.
+GOVERNANCE = ("governed", "hidden", "no-queue", "always", "exempt")
 QUEUE, OTHER = 7, 9
 
 
@@ -41,14 +45,17 @@ def ruleset_data(kind):
     deletion = dict(type="deletion", ruleset_id=OTHER, parameters={})
     admin = dict(actor_id=5, actor_type="RepositoryRole", bypass_mode="pull_request")
     bypass = [admin]
-    if kind == "always":
-        bypass = [admin, dict(actor_id=12, actor_type="Integration", bypass_mode="always")]
+    if kind in ("always", "exempt"):
+        bypass = [admin, dict(actor_id=12, actor_type="Integration", bypass_mode=kind)]
     # GitHub returns `bypass_actors` only to a token that may administer the repository.
     queue_set = dict(id=QUEUE, name="main", target="branch", enforcement="active")
     if kind != "hidden":
         queue_set["bypass_actors"] = bypass
+    # A ruleset that holds no merge_queue rule lets a deploy key bypass always: a direct
+    # push must pass the queue's ruleset too, so this one does not ungovern the branch.
     other_set = dict(id=OTHER, name="keep", target="branch", enforcement="active",
-                     bypass_actors=[])
+                     bypass_actors=[dict(actor_id=3, actor_type="DeployKey",
+                                         bypass_mode="always")])
     if kind == "no-queue":
         return [checks, deletion], {QUEUE: queue_set, OTHER: other_set}
     queue = dict(type="merge_queue", ruleset_id=QUEUE, parameters=dict(
