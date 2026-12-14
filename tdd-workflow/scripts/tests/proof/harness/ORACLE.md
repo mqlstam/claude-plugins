@@ -286,7 +286,10 @@ fixed cases are governed unless a case sets the kind. In every world a ruleset t
 holds no merge_queue rule lets a deploy key bypass `always`: only the rulesets that hold
 the queue decide, since a direct push must pass them too. In a world that is not governed `publish` posts no `success` and answers
 `ungoverned`; a governed world never answers `ungoverned`; a `published` answer says
-`bypass: unread` exactly when the bypass list was hidden, `read` otherwise.
+`bypass: unread` exactly when the bypass list was hidden, `read` otherwise. A
+`withdraw` that runs inside an ungoverned `publish` (between two of its requests) and
+posts a failure leaves `ungoverned` that publish's final answer: it posted nothing, so
+nothing of the withdrawal is its to say.
 
 **(b) both ways.** What one `withdraw` call may mark is computed as if no review were
 marked: the set `needed`, from the world (a review marked earlier, here or by an
@@ -298,10 +301,23 @@ covered with `needed` gone too. An open green head covered without `needed`, and
 named, failed or kept, is red ("left out of kept"). The oracle's withdrawn set after a
 `withdrawn` answer is `needed`, never only the reviews made in that call's place.
 
+`needed` is the commit's set as INTERFACE section 1 (b) words it, and it replaces "the
+courses that end on the tree of the commit or of a commit under it" above: every course
+of the place that ends on the commit's own tree, its integration review, and, where its
+evidence starts from a commit under it, that commit's set in turn. A commit under it
+counts when a root review of one of those courses starts from its tree; where the
+commit has no course of its own, when it has the commit's tree (nothing changed since);
+and where the commit has no course of its own or one of them is an integration review,
+when it is a parent of a merge between the base and the commit. A course on a tree under the commit
+that its evidence does not start from was shown apart and keeps its cover. Coverage the
+oracle tests a failed or kept head with is the same set (`rests_on`).
+
 **No success the gate can never take.** A head with several merge bases never lands
 through the gate, so where the clone can tell (its count from the base the server names
 differs from `ahead_by`) `publish` must refuse it (or fail a request first), post no
-success and name no review. Counted as the shape `several-bases-told`.
+success and name no review, and its refusal says that the head has several merge bases
+and that merging the default branch (by its name) into it again is what lands it.
+Counted as the shape `several-bases-told`.
 
 **The cure, as named.** A refusal that names a review names it with `--commit <H>`, H the
 refused commit; it names none for a commit that is no branch's head (a commit under a
@@ -309,6 +325,19 @@ branch head, a fork's head). A `--delta <id>` continuing a NEEDS_FIX is named on
 the newest NEEDS_FIX on H's line (reviews of this place, not withdrawn, not integration
 reviews, whose tree is on the line from the merge base to H) is one no review of the
 place continues, and `<id>` is that one.
+
+**Counted exactly** (INTERFACE section 5, S2). The server's `ahead_by` is the number of
+commits reachable from the head and not from the base, as the difference of two whole
+walks; git's limited walk `B..H` stops by commit date and, where a commit is dated
+after its descendants, takes ancestors of B for the head's own. The oracle lists and
+counts the same way wherever it compares with the rule (what a clone lacks, a line's
+trees, whether the clone can tell several merge bases). The case `date-skew`, and a
+quarter of the worlds from 491 (drawn by `skew/<seed>`), put on the default branch a
+commit L dated a year after the world's date and then eight commits dated a month
+before it (more than git's slop of five), and publish a head that merges a change on
+the tip with a change on L: one merge base, complete evidence, and a limited walk that
+counts L and everything under it (`date-miscounted`). The drawn worlds run their family
+on that history before the skewed head is published.
 
 **Scope.** Mode 1 only: one-token files. Within-file clean merges, rename
 detection, submodules and multi-slot conflict regions are not modelled. Mode 2 is

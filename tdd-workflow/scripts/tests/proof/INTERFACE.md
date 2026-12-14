@@ -373,7 +373,7 @@ a description.
 | # | Assumption | Seen at GitHub |
 |---|---|---|
 | S1 | The default branch moves only forward. Ordinarily by a squash: one new commit whose only parent is the tip and whose tree is git's merge of the tip and a pull request's head. | all 1,783 landings of 30 days |
-| S2 | `compare` gives the merge base R's own git computes and an exact `ahead_by`. | two landed heads, one 259 commits ahead |
+| S2 | `compare` gives the merge base R's own git computes and an exact `ahead_by` (the model counts it as the difference of two whole walks, never with git's limited walk, which stops by commit date; some worlds draw a commit dated after its descendants). | two landed heads, one 259 commits ahead |
 | S3 | With several merge bases `compare` names one of them; which is not known. The model picks one by seed. | observed, read-only: one criss-cross pair; GitHub named one base and its `ahead_by` (2) differed from the local count from that base (3) |
 | S4 | `compare` answers `NotFound` for a commit R does not hold. | observed |
 | S5 | `pulls` lists every pull request that contains the commit, merged and closed ones too. | observed |
@@ -458,6 +458,7 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `withdraw-counts-other-marks` | What a withdrawal marks is computed with other commits' marks counted, so `withdraw A` then `withdraw B` leaves unmarked a delta that `withdraw B` alone marks. (R4.) |
 | `withdraw-overmarks` | `withdraw` marks every receipt of the place. (The read of the fixes, S1, planted it and it passed every world.) |
 | `withdraw-overfails` | `withdraw` fails every green open head that its marks would leave covered or not. (S1, planted.) |
+| `date-limited-walk` | The rule counts and lists the commits between the base and the head with git's limited walk `B..H`, which stops by commit date. (The builder, 2026-12-14: on a history with a commit dated after its descendants it counted 14 for 12 and refused a head with one merge base.) |
 
 ## 7. Running
 

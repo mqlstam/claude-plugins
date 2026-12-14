@@ -233,9 +233,10 @@ FAMILIES = [
 # seventh-pass history (the suite read at 12926df: unreached branches, a branch that moves
 # during a call, the request's label both ways); from 715 two worlds of each eighth-pass
 # history (a base that moves under a head, the gate, the default branch's rules, the
-# read of f98686f). Every world from 0 also draws, apart from its history, its default
-# branch's name, the repository's name, other contexts' statuses and wrong labels; from
-# 491 also the default branch's rules (RULES).
+# read of f98686f, dates out of order). Every world from 0 also draws, apart from its
+# history, its default branch's name, the repository's name, other contexts' statuses and
+# wrong labels; from 491 also the default branch's rules (RULES) and a skewed clock
+# (SKEWED).
 SEVENTH = 673
 EIGHTH = SEVENTH + 2 * len(SEVENTH_PASS)
 RANGE = range(0, EIGHTH + 2 * len(EIGHTH_PASS))
@@ -245,6 +246,10 @@ RANGE = range(0, EIGHTH + 2 * len(EIGHTH_PASS))
 # worlds among them by number.
 RULES = 491
 WEIGHTS = {"governed": 7, "hidden": 1, "no-queue": 1, "always": 1, "exempt": 1}
+
+# Section 5, S2: the share of worlds from 491 whose clock is skewed. A quarter puts some in
+# every shard while most worlds keep the plain history their families were written on.
+SKEWED = 0.25
 
 
 def generate(w):
@@ -313,9 +318,20 @@ def generate(w):
         w.server.governance = kind
         if kind != "governed":
             w.mark("rules-" + kind)
+    # From 491 a world may also draw a skewed clock (SKEWED): main takes a commit dated after
+    # its descendants before the work, and after it a head that reaches that commit apart
+    # from its merge base is published.
+    late = None
+    if w.seed >= RULES and random.Random(f"skew/{w.seed}").random() < SKEWED:
+        late = w.skew()
+        w.base = w.track()
     if w.rand.choice([True, False]):
         w.base = w.on_main({"initial": f"initial-{w.seed}"}, "starting-point")
         w.mark("main-before-work")
     family(w)
+    if late:
+        skewed = w.skewed_head(late)
+        w.review(skewed)
+        w.publish(skewed)
     if w.rand.choice([True, False]):
         w.on_main({"future": f"future-{w.seed}"}, "future", track=False)

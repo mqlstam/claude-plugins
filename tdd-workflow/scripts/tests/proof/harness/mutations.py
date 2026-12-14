@@ -651,6 +651,19 @@ MUTATIONS.update({
         ("                    if cov_unmarked.covered and not cov_current.covered:\n",
          "                    if cov_unmarked.covered:\n"),
     ],
+    # Section 5, S2: the count and the list from git's date-limited walk `B..H`. Where a
+    # commit is dated after its descendants it takes ancestors of B for the head's own.
+    "date-limited-walk": [
+        ('        if not (_is_full_oid(base) and _is_full_oid(head)):\n'
+         '            return None, "invalid commit id"\n',
+         '        if not (_is_full_oid(base) and _is_full_oid(head)):\n'
+         '            return None, "invalid commit id"\n'
+         '        res = self.git("rev-list", "--reverse", "--format=%H %T", f"{base}..{head}")\n'
+         '        if res.returncode != 0:\n'
+         '            return None, res.stderr.strip() or "git rev-list failed"\n'
+         '        return [tuple(line.split()) for line in res.stdout.splitlines()\n'
+         '                if not line.startswith("commit ")], ""\n'),
+    ],
 })
 
 WITNESSES = {
@@ -708,6 +721,7 @@ WITNESSES = {
     "withdraw-counts-other-marks": (("withdraw-order", "withdrawn-b"),),
     "withdraw-overmarks": (("lane-withdraw", "withdrawn-b"),),
     "withdraw-overfails": (("lane-withdraw", "withdrawn-b"),),
+    "date-limited-walk": (("date-skew", "what-is-refused"),),
 }
 
 _loaded = {}

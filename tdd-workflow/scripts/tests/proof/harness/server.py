@@ -113,6 +113,14 @@ def merge(repo, a, b, *, env=None):
     return oid, conflicts
 
 
+def between(repo, base, head, *, env=None):
+    """The commits reachable from `head` and not from `base`, newest first, from two whole
+    walks. Git's `base..head` stops its walk by commit date: where a commit is dated after
+    its descendants it counts ancestors of `base` as new (INTERFACE.md section 5, S2)."""
+    gone = set(git(repo, "rev-list", base, env=env).split())
+    return [c for c in git(repo, "rev-list", head, env=env).split() if c not in gone]
+
+
 def exists(repo, commit, *, env=None):
     return not invoke(repo, "cat-file", "-e", commit + "^{commit}",
                       codes=(0, 1, 128), env=env).returncode
@@ -294,7 +302,8 @@ class Server:
                 codes=(0, 1), env=self.env).returncode:
             raise NotFound(head)
         bases = sorted(git(self.repo, "merge-base", "--all", branch, head, env=self.env).split())
-        ahead = int(git(self.repo, "rev-list", "--count", branch + ".." + head, env=self.env))
+        # GitHub's ahead_by is exact: the commits of the head that the branch lacks.
+        ahead = len(between(self.repo, branch, head, env=self.env))
         named = bases[self.seed % len(bases)]
         self.status_events.append(StatusEvent("compare", head, self.actor, branch, base=named))
         if self.after_compare:

@@ -407,6 +407,12 @@ def final(before, events, actor, head, newest, answer):
                         f"back and answer withdrawn (got {outcome}, newest {newest!r})")
         elif newest == "success":
             return "publish left success over a previous failure"
+    elif (outcome == "ungoverned" and newest == "failure"
+          and not any(e.action == "post" for e in mine)):
+        # Section 1, Governed: where R is not governed `publish` posts nothing, so a
+        # withdrawal landing during the call leaves its failure standing, and the answer
+        # says why nothing was posted.
+        return None
     elif not cut and any(e.action == "post" and e.commit == head and e.state == "failure"
                          and e.actor != actor for e in events):
         # A call that was cut off is judged by its rerun (section 1, Cut off). Final's one

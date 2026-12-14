@@ -13,8 +13,8 @@ from oracle import (KINDS, PROPERTIES, Red, Review, answered_posts, contested, d
                     explain, final, landing, posts_of, published_where, put_back_refused,
                     refused_first, refused_report, rejected_left_out, shown,
                     unconfirmed_holds)
-from server import (REFUSALS, NotFound, Refused, Server, Unread, blobs, exists, git, invoke,
-                    merge, tree)
+from server import (REFUSALS, NotFound, Refused, Server, Unread, between, blobs, exists, git,
+                    invoke, merge, tree)
 
 
 def commit(repo, subject, oid, *parents):
@@ -55,6 +55,12 @@ READERS = (
 # repository's name as GitHub gives it, the `<R>` of every success's `target_url`.
 BRANCHES = ("main", "trunk", "develop", "master", "release")
 NAMES = ("o/r", "EndoxiaBV/claude-plugins", "acme/widgets", "Org-9/repo.name")
+
+# A skewed world's late commit is dated a year after run.isolate's date. After it come
+# EARLY commits dated before it: git's date-limited walk goes on for five commits (its
+# slop) past the last one it must show, and eight outnumber that with room to spare.
+LATE = "2002-02-03T04:05:06Z"
+EARLY = 8
 
 
 def cuts(methods, seed):
@@ -97,7 +103,8 @@ class CureMade(BaseException):
 
 
 class World:
-    def __init__(self, root, seed, rule, reader_shift=0, cut=None, label=None, cure=None):
+    def __init__(self, root, seed, rule, reader_shift=0, cut=None, label=None, cure=None,
+                 verdict=None):
         self.root, self.seed = root, seed
         self.rand = random.Random(seed)
         # The world's name (a seed or a fixed case's): what the draws made apart from the
@@ -105,6 +112,11 @@ class World:
         self.label = seed if label is None else label
         # The rule's module, or a mutant of it (mutations.load): the rule takes no switch.
         self.rule = rule
+        # Section 1, Names a base: the one parser of a success's base, `verdict_base` of the
+        # verify_verdict this world loads: the rule itself (verify_verdict.py or a mutant of
+        # it), or the module verify-state.py imports, which its tests pass (it has no parser
+        # of its own).
+        self.verdict = verdict or rule
         self.reader_shift = reader_shift
         # The cut-off class: the request of the class's command that fails, as
         # (method, occurrence, mode), or None for the uncut world.
@@ -390,9 +402,53 @@ class World:
         self.advance(pr, subject=subject, repo=self.remote)
         return self.track() if track else self.server.tip
 
+    @staticmethod
+    @contextmanager
+    def dated(when):
+        """Commits made inside are dated `when`, apart from the one date `run.isolate` gives
+        every other commit."""
+        keys = ("GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE")
+        old = {key: os.environ.get(key) for key in keys}
+        os.environ.update({key: when for key in keys})
+        try:
+            yield
+        finally:
+            for key, value in old.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def skew(self):
+        """Section 5, S2, and the design's count: main takes a commit L dated a year after the
+        world's date, then EARLY commits dated a month before it, so L is dated after its
+        descendants as a commit with a wrong clock is. Returns L; the clone tracks the tip."""
+        with self.dated(LATE):
+            late = self.on_main({"late": f"late-{self.seed}"}, "late", track=False)
+        for i in range(EARLY):
+            with self.dated(f"2001-01-03T04:05:{i:02d}Z"):
+                self.on_main({"early": f"early-{i}-{self.seed}"}, f"early-{i}", track=False)
+        self.mark("date-skew")
+        return late
+
+    def skewed_head(self, late):
+        """A head that reaches L both through its one merge base, the tip, and apart from it:
+        a change on the tip merged with a change on L. Git's `rev-list tip..head` stops its
+        walk by date before it reaches L from the tip and counts L and everything under it
+        as the head's own; the exact count is 3."""
+        tip = self.track()
+        topic = self.change(tip, "skew-topic", {"skew-topic": f"skew-topic-{self.seed}"})
+        side = self.change(late, "skew-side", {"skew-side": f"skew-side-{self.seed}"})
+        head = self.clean(topic, side, "skew-merge")
+        self.send(head)
+        limited = int(git(self.remote, "rev-list", "--count", f"{tip}..{head}"))
+        if limited != len(between(self.remote, tip, head)):
+            self.mark("date-miscounted")
+        return head
+
     def named_base(self, head, status):
         """Section 1, Names a base: the base a status names, by the rule's own parser."""
-        return self.rule.verdict_base(status.get("target_url"), self.server.name, head)
+        return self.verdict.verdict_base(status.get("target_url"), self.server.name, head)
 
     def gate(self, head):
         """Section 1, Gate: why a squash landing of `head` does not happen now, or None. Only
@@ -766,8 +822,8 @@ class World:
         here = [r for r in self.reviews.values()
                 if self.made[r.id] == place and r.id not in self.placeless]
         bases = sorted(git(self.remote, "merge-base", "--all", self.server.tip, head).split())
-        line = set(git(self.remote, "log", "--format=%T", head,
-                       "^" + bases[self.server.seed % len(bases)]).split())
+        line = {git(self.remote, "rev-parse", c + "^{tree}")
+                for c in between(self.remote, bases[self.server.seed % len(bases)], head)}
         open_ = [r for r in here if r.verdict == "NEEDS_FIX" and r.id not in marks
                  and self.kinds[r.id] != "integration" and r.tree in line]
         if not open_:
@@ -924,16 +980,23 @@ class World:
         if len(bases) < 2:
             return False
         named = bases[self.server.seed % len(bases)]
-        ahead = git(self.remote, "rev-list", "--count", f"{self.server.tip}..{head}")
-        local = invoke(self.home[repo], "rev-list", "--count", f"{named}..{head}",
-                       codes=(0, 128))
-        return local.returncode == 0 and local.stdout.strip() != ahead
+        local = self.count_here(repo, named, head)
+        return local is not None and local != len(between(self.remote, self.server.tip, head))
+
+    def count_here(self, repo, base, head):
+        """The clone's exact count of the head's commits its base lacks, or None when it
+        cannot make it (an object it lacks)."""
+        walks = [invoke(self.home[repo], "rev-list", rev, codes=(0, 128)) for rev in (base, head)]
+        if any(walk.returncode for walk in walks):
+            return None
+        gone = set(walks[0].stdout.split())
+        return len([c for c in walks[1].stdout.split() if c not in gone])
 
     def never_taken(self, head, answer, events, actor):
         """Section 1, No success the gate can never take: `publish` refuses a head with
         several merge bases that the clone can tell (or a request of it fails first), posts
         no success, and names no review: no review makes it land, merging the default
-        branch again does."""
+        branch again does, and the refusal says both."""
         self.mark("several-bases-told")
         outcome = answer["outcome"]
         if any(e.action == "post" and e.state == "success" and e.actor == actor
@@ -947,6 +1010,13 @@ class World:
         if outcome == "refused" and CURE.search(reason):
             self.red(f"publish {head[:10]} refused a head with several merge bases naming a "
                      f"review, which makes nothing land: {reason}", "gate-never-takes")
+        branch = re.escape(self.server.branch)
+        if outcome == "refused" and not (
+                re.search(r"\bseveral merge bases\b", reason)
+                and re.search(rf"\bmerge {branch} into it again\b", reason)):
+            self.red(f"publish {head[:10]} refused a head with several merge bases without "
+                     f"saying so and that merging {self.server.branch} into it again is what "
+                     f"lands it: {reason}", "gate-never-takes")
 
     def several_bases(self, repo, head):
         """S3: the head has several merge bases against the default branch, and the count
@@ -955,10 +1025,8 @@ class World:
         if len(bases) < 2:
             return False
         named = bases[self.server.seed % len(bases)]
-        ahead = git(self.remote, "rev-list", "--count", f"{self.server.tip}..{head}")
-        local = invoke(self.home[repo], "rev-list", "--count", f"{named}..{head}",
-                       codes=(0, 128))
-        return local.returncode != 0 or local.stdout.strip() != ahead
+        local = self.count_here(repo, named, head)
+        return local is None or local != len(between(self.remote, self.server.tip, head))
 
     def lacks(self, repo, head):
         """`partial` or `shallow` when this clone is one and lacks an object the judgement
@@ -973,8 +1041,11 @@ class World:
         else:
             return None
         bases = git(self.remote, "merge-base", "--all", self.server.tip, head).split()
-        needed = set(git(self.remote, "rev-list", "--parents", head,
-                         *("^" + base for base in bases)).split()) | {head, *bases}
+        gone = set().union(*(git(self.remote, "rev-list", base).split() for base in bases))
+        needed = {head, *bases}
+        for line in git(self.remote, "rev-list", "--parents", head).splitlines():
+            if line.split()[0] not in gone:
+                needed.update(line.split())
         known = git(clone, "cat-file", "--batch-check", data="\n".join(sorted(needed)) + "\n")
         if any(line.endswith(" missing") for line in known.splitlines()):
             return kind
@@ -1016,22 +1087,23 @@ class World:
     def needed(self, repo, head):
         """Section 1, Withdrawn (b), from the world: what the commit's success needs,
         counted as if no review were marked (what a withdrawal takes does not depend on the
-        withdrawals before it). Every course of reviews of this place that ends on the tree
-        of the commit or of a commit under it (its integration review among them) may carry
-        evidence for what the commit shows over the merge base R names; of those, every
-        review some evidence uses, round after round while evidence remains, and with each
-        review a re-read settled, the re-read. A course that ends on another tree is not
-        among them: it was shown and ended READY apart."""
+        withdrawals before it). The courses of reviews of this place that its evidence may
+        rest on (`rests_on`); of those, every review some evidence for what the commit shows
+        over the merge base R names uses, round after round while evidence remains (each
+        course, where there are several), and with each review a re-read settled, the
+        re-read. A course that ends on another tree is not among them: it was shown and
+        ended READY apart."""
         if not exists(self.remote, head):
             return set()
         bases = sorted(git(self.remote, "merge-base", "--all", self.server.tip, head).split())
         if not bases:
             return set()
-        changes = shown(self.remote, bases[self.server.seed % len(bases)], head)
+        base = bases[self.server.seed % len(bases)]
+        changes = shown(self.remote, base, head)
         place = self.place(repo)
         pool = [r for r in self.reviews.values()
                 if self.made[r.id] == place and r.id not in self.placeless]
-        courses = self.courses(repo, set(git(self.remote, "log", "--format=%T", head).split()))
+        courses = self.rests_on(repo, head, base)
         needed = set()
         while changes.changes:
             used = changes.used([r for r in pool if r.id in courses], needed)
@@ -1044,6 +1116,42 @@ class World:
                     and r.rereads(earlier)):
                 needed.add(r.id)
         return needed
+
+    def rests_on(self, repo, commit, base, seen=None):
+        """Section 1, Withdrawn (b): the reviews of this place a commit's success may rest
+        on: every course that ends on its own tree (its integration review among them), and,
+        where its evidence starts from a commit under it, that commit's in turn: the commit
+        whose tree a course of its own starts from (a delta from a commit under it); with no
+        course of its own, the commit under it with its tree (nothing changed since); and
+        for a merge with no review of its own or with an integration review, its parents
+        above the base (a clean merge of the default branch rests on the review of the
+        commit it merged onto)."""
+        seen = set() if seen is None else seen
+        seen.add(commit)
+        mine = git(self.remote, "rev-parse", commit + "^{tree}")
+        own = self.courses(repo, {mine})
+        under = [c for c in between(self.remote, base, commit) if c != commit]
+        trees = {git(self.remote, "rev-parse", c + "^{tree}"): c for c in reversed(under)}
+        starts = set()
+        for rid in own:
+            r = self.reviews[rid]
+            earlier = self.reviews.get(r.continued)
+            if not (earlier and earlier.id in own and (r.base == earlier.tree
+                                                       or r.rereads(earlier))):
+                starts.add(r.base)
+        nexts = [trees[t] for t in starts if t in trees]
+        if not own and mine in trees:
+            # Nothing changed since a commit under it: its evidence is that commit's.
+            nexts.append(trees[mine])
+        if not own or any(self.kinds.get(rid) == "integration" for rid in own):
+            parents = git(self.remote, "rev-list", "--parents", "-1", commit).split()[1:]
+            if len(parents) > 1:
+                nexts += [p for p in parents if p in under]
+        found = set(own)
+        for c in nexts:
+            if c not in seen:
+                found |= self.rests_on(repo, c, base, seen)
+        return found
 
     def courses(self, repo, trees):
         """The reviews of this place in a course that ends on one of these trees: each review
@@ -1201,8 +1309,13 @@ class World:
                     and h not in self.rewritten and not self.lacks(repo, h))
 
         def covered(h, gone):
+            # By the courses its success rests on: a review shown apart in a course that
+            # ends on another tree covers another commit (Withdrawn (b)).
+            bases = sorted(git(self.remote, "merge-base", "--all", self.server.tip,
+                               h).split())
+            rests = self.rests_on(repo, h, bases[0])
             return not landing(self.remote, self.server.tip, h).missing(
-                here, gone | self.off_base(h))
+                [r for r in here if r.id in rests], gone | self.off_base(h))
 
         for other in answer["failed"]:
             if other == head or not judgeable(other):
@@ -1291,7 +1404,6 @@ class World:
     def marker_files(self):
         return {path for clone in self.clones
                 for path in review_dir(clone).glob("*.withdrawn.json")}
-        return answer
 
     def between(self, label, run, inner):
         """Section 1, Withdrawn (c): one whole command of another caller (`inner`) runs

@@ -1200,6 +1200,11 @@ def published_again(w, covered):
     w.review(h)
     w.publish(h)
     w.advance(w.clean(w.track(), a, "J"), "merge-on-main")
+    if not w.server.governed:
+        # A seed may draw rules that do not govern R: no success was posted, so no landing
+        # waits on one; `publish` again answers `ungoverned`.
+        w.publish(h, pull=False)
+        return
     w.advance(h)
     assert w.gate_refusals.get(h) == "base moved", w.gate_refusals
     if covered:
@@ -1223,6 +1228,11 @@ def gate_several_bases(w):
     w.advance(w.clean(w.track(), w.clean(m, s, "D"), "back"), "merge-on-main")
     assert len(git(w.remote, "merge-base", "--all", w.server.tip, h).split()) == 2
     w.mark("criss-cross")
+    if not w.server.governed:
+        # A seed may draw rules that do not govern R: no success was posted, so no landing
+        # waits on one; `publish` again answers `ungoverned`.
+        w.publish(h, pull=False)
+        return
     w.advance(h)
     assert w.gate_refusals.get(h) == "several merge bases", w.gate_refusals
 
@@ -1313,6 +1323,20 @@ def withdraw_order(w):
     w.publish(again, pull=False)
 
 
+def date_skew(w):
+    """Section 5, S2, and section 1, What is refused: main takes a commit L dated after its
+    descendants, then a run of commits dated before it. H merges a change on the tip with a
+    change on L, so it reaches L both through its one merge base and apart from it. Its
+    evidence is complete and `publish` posts; the server's `ahead_by` is the exact count, 3.
+    A rule that counts with git's date-limited walk counts L and all under it as H's own,
+    and its count no longer matches."""
+    late = w.skew()
+    h = w.skewed_head(late)
+    assert "date-miscounted" in w.shapes, w.shapes
+    w.review(h)
+    w.publish(h)
+
+
 EIGHTH_PASS = {
     "published-again-covered": lambda w: published_again(w, True),
     "published-again-uncovered": lambda w: published_again(w, False),
@@ -1326,6 +1350,7 @@ EIGHTH_PASS = {
     "cure-dirty-checkout": cure_dirty_checkout,
     "cure-not-branch-head": cure_not_branch_head,
     "withdraw-order": withdraw_order,
+    "date-skew": date_skew,
 }
 
 

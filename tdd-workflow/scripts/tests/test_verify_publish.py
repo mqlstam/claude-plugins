@@ -101,7 +101,9 @@ def _run_world(builder, *, rule=vs, seed=0):
             env.update(HOME=root, XDG_CONFIG_HOME=str(Path(root) / ".config"))
             os.environ.clear()
             os.environ.update(env)
-            w = World(Path(root), seed, rule)
+            # verify-state.py has no parser of a success's base: its world reads the one of
+            # the verify_verdict it imports; a mutant of verify_verdict reads its own.
+            w = World(Path(root), seed, rule, verdict=vs.verify_verdict if rule is vs else rule)
             builder(w)
             return w
         finally:
@@ -595,7 +597,7 @@ class NamedTestsSection11Test(unittest.TestCase):
                 env.update(HOME=root_td, XDG_CONFIG_HOME=str(Path(root_td) / ".config"))
                 os.environ.clear()
                 os.environ.update(env)
-                w1 = World(Path(root_td), 7, vs, reader_shift=1)
+                w1 = World(Path(root_td), 7, vs, reader_shift=1, verdict=vs.verify_verdict)
                 flow(w1)
             finally:
                 os.environ.clear()
