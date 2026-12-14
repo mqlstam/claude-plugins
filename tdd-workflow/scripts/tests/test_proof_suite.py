@@ -43,7 +43,7 @@ class ProofSuiteTest(unittest.TestCase):
 
     @staticmethod
     def ordinary(world):
-        return [f"[{prop}] {why}" for apart, prop, why in world.problems if not apart]
+        return [f"[{red.prop}] {red.why}" for red in world.problems if not red.apart]
 
     def test_fixed_cases_hold_on_the_rule(self):
         rule = mutations.load(None)

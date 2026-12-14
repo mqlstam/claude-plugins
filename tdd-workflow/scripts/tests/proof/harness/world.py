@@ -9,7 +9,7 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
-from oracle import (KINDS, PROPERTIES, Review, answered_posts, contested, described,
+from oracle import (KINDS, PROPERTIES, Red, Review, answered_posts, contested, described,
                     explain, final, landing, posts_of, published_where, put_back_refused,
                     refused_first, refused_report, rejected_left_out, shown,
                     unconfirmed_holds)
@@ -166,12 +166,16 @@ class World:
         self.tokens = set()
 
         self.remote = root / "server.git"
-        branch = random.Random(f"branch/{self.label}").choice(BRANCHES)
+        # A named world (the runner names each by its seed or case) draws its default
+        # branch's name and another system's statuses; an unnamed one, as the plugin's own
+        # tests build, is plain: `main`, and no other context.
+        named = label is not None
+        branch = random.Random(f"branch/{label}").choice(BRANCHES) if named else "main"
         git(root, "init", "-q", "--bare", "-b", branch, str(self.remote))
         self.base = commit(self.remote, "L", git(self.remote, "mktree", data=""))
         git(self.remote, "update-ref", "refs/heads/" + branch, self.base)
         self.server = Server(self.remote, seed, branch,
-                             random.Random(f"contexts/{self.label}"))
+                             random.Random(f"contexts/{label}") if named else None)
         if branch != "main":
             self.mark("default-branch-" + branch)
         self.dev = self.clone()
@@ -374,12 +378,17 @@ class World:
         return id(self.server.newest(head)) in self.before_move
 
     def review(self, head, verdict="READY", *, after=None, start=None,
-               integration=None, repo=None, reread=False, old_format=False, label=None):
+               integration=None, repo=None, reread=False, old_format=False, label=None,
+               own_merge=False):
         """Write a review's request and receipt. `label` writes the request's `reread`
         field as given; by default it says whether the review is a re-read, and a draw of
-        the world's own writes it wrongly now and then (section 1, Ended)."""
+        the world's own writes it wrongly now and then (section 1, Ended). An integration
+        review starts from the merge the clone's own git computes, as 1.22.1's review-start
+        did (section 2); with `own_merge` from git's own merge of its parents, as this
+        plugin's review-start computes it, apart from the clone's configuration."""
         repo = self.door(repo or self.dev)
         target = tree(repo, head)
+        source = repo
         # Section 2 uses 16 hex digits. Vary prefixes as real review IDs do.
         rid = hashlib.sha256(f"{self.seed}/{len(self.reviews)}".encode()).hexdigest()[:16]
         request = dict(id=rid, head=head, tree=target, predecessor=after)
@@ -388,7 +397,11 @@ class World:
             kind = "integration"
             parents = git(repo, "rev-list", "--parents", "-1", head).split()[1:]
             left, right = parents
-            origin, conflicts = merge(repo, left, right, env=self.user_env)
+            if own_merge:
+                source = self.remote
+                origin, conflicts = merge(source, left, right)
+            else:
+                origin, conflicts = merge(repo, left, right, env=self.user_env)
             if conflicts:
                 a, b = blobs(repo, left), blobs(repo, right)
                 markers = {p: (a[p], b[p]) for p in conflicts}
@@ -420,7 +433,7 @@ class World:
         elif label is not None and after and kind == "delta" and self.label_rand.random() < 0.5:
             request["reread"] = False
         request.update(kind=kind, base=origin)
-        self.reviews[rid] = Review(rid, verdict, origin, target, blobs(repo, origin),
+        self.reviews[rid] = Review(rid, verdict, origin, target, blobs(source, origin),
                                    blobs(repo, target), after, markers, reread)
         ended = datetime(2001, 2, 3, tzinfo=timezone.utc) + timedelta(seconds=len(self.reviews))
         reviewer = READERS[(self.seed + len(self.reviews) + self.reader_shift) % len(READERS)]
@@ -449,7 +462,7 @@ class World:
         """A red about the property `prop` (oracle.PROPERTIES); `apart` when it is about a
         success that stood before a move that is not ordinary."""
         assert prop in PROPERTIES, prop
-        self.problems.append((apart, prop, why))
+        self.problems.append(Red(apart, prop, why))
 
     def snapshot(self, repo):
         """Every file under the clone's common git directory, with its size, time and mode."""
@@ -671,7 +684,8 @@ class World:
             self.review(head, after=link.id, reread=link.tree == tree(clone, head), repo=repo)
         elif options == ["--integration"] and len(
                 git(clone, "rev-list", "--parents", "-1", head).split()) == 3:
-            self.review(head, integration=next(reversed(self.reviews), "none"), repo=repo)
+            self.review(head, integration=next(reversed(self.reviews), "none"), repo=repo,
+                        own_merge=True)
         else:
             self.red(f"the refusal of {head[:10]} names `{named}`, no review review-start makes",
                      "cure")
@@ -861,6 +875,8 @@ class World:
         return needed
 
     def withdraw(self, head, *, repo=None):
+        """`withdraw` from a clone, judged: what it must withdraw is computed from the
+        world (`needed`), never named by the history."""
         repo = self.door(repo or self.dev)
         place = self.place(repo)
         held = exists(self.remote, head)

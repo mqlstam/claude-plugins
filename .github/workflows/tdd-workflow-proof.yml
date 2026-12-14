@@ -18,8 +18,8 @@ permissions:
   contents: read
 
 env:
-  # Eight shards: the cut-off worlds of 405-432 are most of the time, and the slowest shard
-  # took 4m50 on GitHub at d6922bc.
+  # Eight shards: the cut-off worlds of 405-432 are most of the time. Each shard is a range,
+  # so more shards would leave those 28 seeds in one shard all the same.
   SHARDS: 8
   RUNNER: tdd-workflow/scripts/tests/proof/harness/run.py
   TRIGGER: tdd-workflow/scripts/tests/proof/harness/trigger.py
@@ -73,9 +73,10 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     runs-on: ubuntu-latest
-    # The slowest shard took 4m50 on GitHub at d6922bc; fifteen leaves three times that
-    # for a slow runner and ends a hung world instead of GitHub's six hours.
-    timeout-minutes: 15
+    # The slowest shard (357-445) took 411 s on the loaded worker at 925156d, the others 68
+    # to 197 s, and GitHub ran shards about 1.5 times the worker: ~10m20, and thirty-one
+    # leaves three times that and ends a hung world instead of GitHub's six hours.
+    timeout-minutes: 31
     steps:
       # GitHub's own checkout, pinned to the commit of v7.0.1.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -95,9 +96,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
-    # The 43 pinned worlds of 23 mutations took 60 s on a loaded workstation, and GitHub ran
-    # the shards about 1.5 times as long as there: ten ends a hung world with room for a
-    # slow runner.
+    # The 53 pinned worlds of 35 mutations took 118-127 s on the worker at 925156d; GitHub
+    # ran the shards about 1.5 times as long as the worker: ten leaves three times that
+    # for a slow runner and ends a hung world.
     timeout-minutes: 10
     steps:
       # GitHub's own checkout, pinned to the commit of v7.0.1.

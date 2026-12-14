@@ -342,7 +342,7 @@ class NamedTestsSection11Test(unittest.TestCase):
             w.review(other_h, repo=other)
             w.publish(other_h, repo=other)
 
-            ans = w.withdraw(a, r_a)
+            ans = w.withdraw(a)
             self.assertEqual(ans["outcome"], "withdrawn")
             for h in (a, same, k, cm):
                 self.assertIn(h, ans["failed"])
@@ -379,12 +379,12 @@ class NamedTestsSection11Test(unittest.TestCase):
 
         def empty_on_clean_merge(w: World):
             a = w.change(w.base, "A", {"topic": "topic-em"})
-            rid = w.review(a)
+            w.review(a)
             w.publish(a)
             cm = w.clean(a, w.on_main({"main": "main-em"}))
             empty = hcommit(w.dev, "empty", htree(w.dev, cm), cm)
             w.publish(empty)
-            w.withdraw(empty, rid)
+            w.withdraw(empty)
 
         w_mut = _run_world(empty_on_clean_merge, rule=proof_mutations.load("withdraw-own-receipts"))
         self.assertTrue([m for exc, m in w_mut.problems if not exc])
@@ -535,7 +535,7 @@ class NamedTestsSection11Test(unittest.TestCase):
         # 4. covers, publish, and withdraw answer identically when every reader is renamed.
         def flow(w: World):
             a = w.change(w.base, "A", {"f": "v1"})
-            ra = w.review(a)
+            w.review(a)
             w.publish(a)
             m = w.on_main({"m": "m1"})
             cm = w.clean(a, m)
@@ -543,7 +543,7 @@ class NamedTestsSection11Test(unittest.TestCase):
             b = w.change(cm, "B", {"g": "v2"})
             w.review(b, start=cm)
             w.publish(b)
-            w.withdraw(b, ra)
+            w.withdraw(b)
 
         w0 = _run_world(flow, seed=7)
         # Replay with every reader shifted to another family/model.

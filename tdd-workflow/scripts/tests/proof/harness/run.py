@@ -19,6 +19,7 @@ from cases import CASES
 from generator import RANGE, generate
 from mutations import MUTATIONS, RULE, WITNESSES, DoesNotApply, load, source
 from server import REFUSALS
+from oracle import Red
 from world import CureMade, World
 
 HERE = Path(__file__).resolve().parent
@@ -162,13 +163,13 @@ class Report:
             self.errors += 1
             self.failures.append(f"- {name} ERROR `{replay}`\n\n```\n{error}\n```")
         elif world.problems:
-            status = "exceptional red" if all(apart for apart, _, _ in world.problems) else "red"
+            status = "exceptional red" if all(red.apart for red in world.problems) else "red"
             if status == "red":
                 self.first.setdefault(label, str(name))
                 if comparison == "green":
                     self.witnesses[label].append(str(name))
                     self.caught.append(str(name))
-            reasons = list(dict.fromkeys(f"[{prop}] {msg}" for _, prop, msg in world.problems))
+            reasons = list(dict.fromkeys(f"[{red.prop}] {red.why}" for red in world.problems))
             trace = " → ".join(world.events)
             paired = f" (rule {comparison})" if comparison else ""
             self.failures.append(f"- {name} {status}{paired} `{replay}` " + " / ".join(reasons)
@@ -314,8 +315,8 @@ def judge(name, build, rule, *, rename, report=None):
         common = next((i for i, (a, b) in enumerate(zip(world.events, other.events)) if a != b),
                       min(len(world.events), len(other.events)))
         trail = " | then " + " → ".join(other.events[common:]) if other.events[common:] else ""
-        for apart, prop, why in other.problems:
-            world.problems.append((apart, prop, f"{label}: {why}{trail}"))
+        for red in other.problems:
+            world.problems.append(Red(red.apart, red.prop, f"{label}: {red.why}{trail}"))
         # After a refusal the rerun is refused again: the report is judged, not the end.
         if world.compare and mode not in REFUSALS:
             for found in differences(world.final, other.final):
@@ -328,8 +329,9 @@ def judge(name, build, rule, *, rename, report=None):
         # Section 1, The cure holds: the same world, its refusal numbered so cured.
         other = exercise(name, build, rule, cure=number)
         made = sorted(shape[5:] for shape in other.shapes if shape.startswith("cure-"))
-        for apart, prop, why in other.problems:
-            world.problems.append((apart, prop, f"cure of refusal #{number}: {why}"))
+        for red in other.problems:
+            world.problems.append(Red(red.apart, red.prop,
+                                      f"cure of refusal #{number}: {red.why}"))
         if report:
             report.cures.update(made or ["not made"])
     if world.cures and report:
@@ -344,7 +346,7 @@ def run(args, jobs, rule, digest):
         error = comparison = world = None
         try:
             world = judge(name, build, rule, report=report, rename=not args.mutation)
-            if args.mutation and any(not apart for apart, _, _ in world.problems):
+            if args.mutation and any(not red.apart for red in world.problems):
                 # Only a green run of the identical history on the rule as it is can
                 # witness a mutation.
                 baseline = judge(name, build, real, rename=False)
@@ -410,11 +412,11 @@ def regressions(args, names, witnesses=WITNESSES, resolve=world_of):
                 if witness not in on_rule:
                     on_rule[witness] = judge(world, build, real, rename=False).problems
                 if on_rule[witness]:
-                    faults.append(f"the rule is red on {witness}: [{on_rule[witness][0][1]}] "
-                                  f"{on_rule[witness][0][2]}")
+                    first = on_rule[witness][0]
+                    faults.append(f"the rule is red on {witness}: [{first.prop}] {first.why}")
                     continue
-                found = {prop for apart, prop, _ in
-                         judge(world, build, mutant, rename=False).problems if not apart}
+                found = {red.prop for red in
+                         judge(world, build, mutant, rename=False).problems if not red.apart}
                 if not found:
                     faults.append(f"green on {witness}")
                 elif wanted not in found:

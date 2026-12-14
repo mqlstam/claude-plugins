@@ -396,23 +396,11 @@ MUTATIONS = {
     "withdraw-this-run-only": [
         ('            has_any_marks = reviews_dir.is_dir() and any(reviews_dir.glob("*.withdrawn.json"))\n',
          "            has_any_marks = bool(marked_written)\n"),
-        ("                receipts_unmarked = _load_receipts(\n"
-         "                    common_dir, machine=resolved_machine, include_withdrawn=True\n"
-         "                )\n"
-         "                receipts_current = _load_receipts(\n"
-         "                    common_dir, machine=resolved_machine, include_withdrawn=False\n"
-         "                )\n",
-         "                receipts_current = _load_receipts(\n"
-         "                    common_dir, machine=resolved_machine, include_withdrawn=False\n"
-         "                )\n"
-         "                receipts_unmarked = dict(receipts_current)\n"
-         "                receipts_unmarked.update(\n"
-         "                    (rid, r)\n"
-         "                    for rid, r in _load_receipts(\n"
-         "                        common_dir, machine=resolved_machine, include_withdrawn=True\n"
-         "                    ).items()\n"
-         "                    if rid in marked_written\n"
-         "                )\n"),
+        ("                receipts_unmarked = _as_if_unmarked(receipts_current)\n",
+         "                receipts_unmarked = {\n"
+         "                    rid: replace(r, withdrawn=False) if rid in marked_written else r\n"
+         "                    for rid, r in receipts_current.items()\n"
+         "                }\n"),
     ],
     "publish-newest-only": [
         (FIRST_READ,
@@ -474,7 +462,7 @@ MUTATIONS = {
     ],
     "reread-closes-course": [
         ("            if any(_can_follow(prev, receipts[link]) for link in lineages[rid]):\n",
-         "            settled = len(lineages[rid]) > 1 and nxt.verdict == \"READY\"\n"
+         "            settled = len(lineages[rid]) > 1 and receipts[rid].verdict == \"READY\"\n"
          "            if any(_can_follow(prev, receipts[link]) for link in lineages[rid]) or (\n"
          "                settled and receipts[lineages[rid][0]].base == prev.tree\n"
          "            ):\n"),
@@ -594,6 +582,18 @@ MUTATIONS.update({
         ("        cmp = server.compare(branch, commit)\n",
          '        cmp = server.compare("main", commit)\n'),
     ],
+    "reread-outlives-its-link": [
+        ("    lineages: dict[str, list[str]] = {}\n"
+         "    for rid, r in receipts.items():\n"
+         "        lineage = _reread_lineage(receipts, r)\n"
+         "        if not any(receipts[link].withdrawn for link in lineage):\n"
+         "            lineages[rid] = lineage\n",
+         "    unmarked = {rid: r for rid, r in receipts.items() if not r.withdrawn}\n"
+         "    lineages = {rid: _reread_lineage(unmarked, r) for rid, r in unmarked.items()}\n"),
+    ],
+    "cure-reviews-head": [
+        ('    flag = f" --commit {named_commit}" if named_commit else ""\n', '    flag = ""\n'),
+    ],
 })
 
 
@@ -614,16 +614,15 @@ WITNESSES = {
     "withdraw-by-description": ((4, "withdrawn-b"),),
     "chain-by-pointer": ((0, "claim"),),
     "adjacent-without-continuing": ((1, "claim"),),
-    "receipt-believed-anywhere": tuple((seed, "withdrawn-b" if seed in (101, 257, 296)
-                                        else "claim")
-                                       for seed in (23, 62, 101, 140, 179, 218, 257, 296)),
+    "receipt-believed-anywhere": tuple((seed, "withdrawn-b") for seed in
+                                       (23, 62, 101, 140, 179, 218, 257, 296)),
     "withdraw-needs-receipt": ((303, "withdrawn-a"),),
     "withdraw-own-receipts": tuple((seed, "withdrawn-b") for seed in
                                    (304, 315, 326, 337, 348, 359, 370)),
     "withdraw-reads-back-once": tuple((seed, "withdrawn-a") for seed in
                                       (307, 318, 329, 340, 351, 362, 373)),
     "fork-by-pr-list": ((19, "published-where"),),
-    "withdraw-this-run-only": (("cut-withdraw", "withdrawn-b"),),
+    "withdraw-this-run-only": (("withdraw-opened-later", "withdrawn-b"),),
     "publish-newest-only": ((377, "final"), (378, "final")),
     "publish-leaves-overwritten": (("publish-over-failure", "final"), (422, "final")),
     "publish-reads-marks-once": (("withdraw-inside-publish", "withdrawn-c"),),
@@ -642,6 +641,8 @@ WITNESSES = {
     "several-bases-unchecked": (("several-bases", "claim"),),
     "context-blind": (("other-context-newest", "final"),),
     "default-branch-main": (("withdraw", "what-is-refused"),),
+    "reread-outlives-its-link": (("reread-link-withdrawn", "withdrawn-b"),),
+    "cure-reviews-head": (("A", "cure"), ("reread-labels", "cure")),
 }
 
 _loaded = {}

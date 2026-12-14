@@ -224,7 +224,8 @@ newest `verify/verdict` posts nothing.
 **The server, closer to GitHub.** Before a request that names a commit R holds, another
 system may post a status of another context (`ci/build`, `ci/lint`), drawn per world;
 the default branch's name is drawn per world (`main`, `trunk`, `develop`, `master`,
-`release`); `statuses` of a commit R lacks raises `Unread`; around a refused POST
+`release`), for every named world (an unnamed one, as the plugin's other tests build
+them, is `main` with no other context); `statuses` of a commit R lacks raises `Unread`; around a refused POST
 another caller's post lands as around a recorded one.
 
 **The description, whole.** `<how>; review <root id>; <reader> @ <machine>:<git_dir>`,
@@ -245,7 +246,8 @@ one no review cures (R lacks the commit, it is no branch's head, several merge b
 the clone lacks an object the judgement needs). Each refusal that names a review is
 rebuilt once: the steps it names run in that clone, the review is made there as named
 (`--full`, `--delta <id>`, a re-read when nothing changed since that link, `--delta
---from <c>`, `--integration`) and ended READY, the server's own refusals and other
+--from <c>`, `--integration`, whose diff is Git's own merge computed in R as
+review-start's sandbox computes it, never the clone's configured merge) and ended READY, the server's own refusals and other
 callers are switched off, and the same `publish` must publish.
 
 **Scope.** Mode 1 only: one-token files. Within-file clean merges, rename

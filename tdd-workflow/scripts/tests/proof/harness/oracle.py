@@ -24,6 +24,25 @@ class Review:
         return (self.base, self.tree) == (earlier.base, earlier.tree)
 
 
+class Red(tuple):
+    """A red the oracle found. It reads as the pair (apart, why), the form the plugin's own
+    tests read: `apart` when it is about a success that stood before a move that is not
+    ordinary (section 5). `prop` names the property it is about (PROPERTIES)."""
+
+    def __new__(cls, apart, prop, why):
+        red = super().__new__(cls, (apart, why))
+        red.prop = prop
+        return red
+
+    @property
+    def apart(self):
+        return self[0]
+
+    @property
+    def why(self):
+        return self[1]
+
+
 # The property each red is about, named after the page's terms: every red the oracle
 # finds carries one, and a mutation's pinned world names the one its red must come from
 # (section 6).

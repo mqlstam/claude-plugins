@@ -191,10 +191,11 @@ class Server:
     def tip(self):
         return git(self.repo, "rev-parse", "refs/heads/" + self.branch, env=self.env)
 
-    def add_pull(self, head, *, fork=False, state="open"):
+    def add_pull(self, head, *, fork=False, state="open", base=None):
+        """Open a pull request of `head` into `base` (the default branch unless named)."""
         number = len(self.prs) + 1
         self.prs.append(dict(number=number, state=state, head=head,
-                             head_in_repo=not fork, base=self.branch))
+                             head_in_repo=not fork, base=base or self.branch))
         # R keeps every pull request's head under refs/pull. An open pull request of R
         # itself has a branch of R as its head; a fork's has none (S6), and a landed
         # pull request's branch is gone.
