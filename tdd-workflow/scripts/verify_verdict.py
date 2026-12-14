@@ -1722,8 +1722,10 @@ def _cure(
     """What a refusal of `head` at `base` says to do (§4, "A refusal names the cure"): the
     first of `_cure_candidates` the rule accepts, or why it accepts none.
 
-    The command carries `--commit <named_commit>` when review-start would otherwise read
-    another commit. `git fetch origin` comes first when the merge base review-start asks at
+    The command carries `--commit <named_commit>`: `publish` names H always, since without
+    it review-start reads the working tree, which a changed or untracked file makes another
+    tree than H's; review-start names its own `--commit` again, and none when it was asked
+    about the working tree, which has no commit to name. `git fetch origin` comes first when the merge base review-start asks at
     here (`full_base`) is not `base`, and with `git remote set-head` when the clone tracks
     no main.
     """
@@ -2348,7 +2350,7 @@ def _publish_core(
                 base_res.base,
                 full_base=full_base,
                 tracking_ref=tracking_ref,
-                named_commit=head if commit else None,
+                named_commit=head,
             )
             msg = f"{msg}; {cure}"
             nearest_id, nearest_paths = _nearest_receipt_diff(sandbox, receipts, sandbox.tree_of(head))

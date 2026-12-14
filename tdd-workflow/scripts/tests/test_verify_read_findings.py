@@ -962,6 +962,23 @@ class CureTest(unittest.TestCase):
             with self.subTest(flow.__name__):
                 _run_world(flow)
 
+    def test_the_cure_names_the_commit_on_a_changed_checkout(self):
+        """`publish` without a commit on a checkout with an uncommitted edit: the cure names
+        `--commit <H>`, so the review reads H and not the working tree, and made as named
+        the same `publish` publishes (the read of f98686f, R2; INTERFACE "The cure holds")."""
+
+        def flow(w: World):
+            self._here(w)
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.send(a, branch="feat")
+            w.work_at(a)
+            (w.dev / "f").write_text("edited-not-committed\n")
+            cure = self._refused(w, None)
+            self.assertEqual(cure, f"`review-start --full --commit {a}`")
+            self._follow(w, None, cure)
+
+        _run_world(flow)
+
     def test_refusal_names_the_cure(self):
         """F7: publish's refusal names the review that would be accepted, from what the rule
         found: a delta from the nearest covered commit under the head; else a full review,
@@ -1011,8 +1028,8 @@ class CureTest(unittest.TestCase):
     def test_the_named_review_makes_the_same_publish_publish(self):
         """D2 and D3 of the delta read: the cure is the cheapest review the rule accepts (an
         open NEEDS_FIX's delta, the integration review of an edited merge, a delta from the
-        nearest covered commit, a full review), it names `--commit <H>` when `publish` was
-        given a commit, and following it through the real `review-start` and `review-end`
+        nearest covered commit, a full review), it names `--commit <H>`, and following it
+        through the real `review-start` and `review-end`
         makes the same `publish` publish (§4 "A refusal names the cure", INTERFACE "The cure
         holds")."""
         state, publish, refused, follow, here = (
