@@ -1230,18 +1230,13 @@ def _load_receipts(
     common_dir: Path,
     *,
     machine: str,
-    marked_also: set[str] | None = None,
     skipped_origins: list[str] | None = None,
-    withdrawing: str | None = None,
 ) -> dict[str, _Receipt]:
     """Load ended receipts made in this clone on this machine (§4 belief 2), every one of
-    them: a receipt marked in this clone, or named in `marked_also`, is `withdrawn`. A
-    marker written by the withdrawal of `withdrawing` is read as absent: that `withdraw`
-    computes what to mark with other commits' marks only (§8, "Run again after a cut")."""
+    them: a receipt marked in this clone is `withdrawn`."""
     reviews_dir = common_dir / "verify-reviews"
     if not reviews_dir.is_dir():
         return {}
-    also = marked_also or set()
     common_dir_real = os.path.realpath(str(common_dir))
     loaded: dict[str, _Receipt] = {}
     for receipt_path in sorted(reviews_dir.glob("*.receipt.json")):
@@ -1276,11 +1271,7 @@ def _load_receipts(
             continue
         parsed = _receipt_of(rid, request, receipt)
         if parsed is not None:
-            marker = reviews_dir / f"{rid}.withdrawn.json"
-            withdrawn = rid in also or (
-                marker.exists()
-                and (withdrawing is None or (_read_json(marker) or {}).get("commit") != withdrawing)
-            )
+            withdrawn = (reviews_dir / f"{rid}.withdrawn.json").exists()
             loaded[rid] = replace(parsed, withdrawn=withdrawn)
     return loaded
 
@@ -2681,20 +2672,19 @@ def _collect_receipts_to_mark(
     *,
     machine: str,
 ) -> _MarkCollection:
-    """Identify every receipt `commit`'s coverage rests on in this clone (§8)."""
+    """Identify every receipt `commit`'s coverage rests on in this clone (§8), computed as if
+    no review were marked: no marker counts, this commit's or another's ("Run again after a
+    cut, and in any order"); only the receipts this loop has taken are left out."""
     marked: list[str] = []
     excluded: set[str] = set()
     first_skipped: list[str] = []
 
     while True:
         skipped: list[str] | None = first_skipped if not marked else None
-        receipts = _load_receipts(
-            common_dir,
-            machine=machine,
-            marked_also=excluded,
-            skipped_origins=skipped,
-            withdrawing=commit,
-        )
+        receipts = {
+            rid: replace(r, withdrawn=rid in excluded)
+            for rid, r in _load_receipts(common_dir, machine=machine, skipped_origins=skipped).items()
+        }
         cov = _evaluate_covers(sandbox, receipts, commit, base)
         if not cov.covered:
             if not marked:

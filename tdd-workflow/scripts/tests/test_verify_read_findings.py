@@ -204,10 +204,10 @@ def _markers(w: World) -> dict[str, dict]:
 class RunAgainTest(unittest.TestCase):
     def test_withdraw_run_again_marks_what_one_call_marks(self):
         """A marker names the commit whose withdrawal wrote it, and `withdraw` of a commit
-        computes what to mark with other commits' marks only: run again after its process
-        ended between two mark writes, or run twice, it marks exactly what one uncut call
-        marks; a marker is never written again (landing-v2.md section 8, "Run again after a
-        cut"; INTERFACE section 2, the marker)."""
+        computes what to mark as if no review were marked: run again after its process ended
+        between two mark writes, or run twice, it marks exactly what one uncut call marks; a
+        marker is never written again (landing-v2.md section 8, "Run again after a cut, and
+        in any order"; INTERFACE section 2, the marker)."""
         dev = "desktop"
 
         def course(w: World, two_fulls: bool):
@@ -267,8 +267,8 @@ class RunAgainTest(unittest.TestCase):
 
         def another_commits_mark(w: World):
             # A is read by f1; B by f1 and a delta d continuing it, and by a full review f2 of
-            # its own. The withdrawal of A marks f1; the withdrawal of B then counts that mark,
-            # marks f2 only, and leaves f1's marker naming A.
+            # its own. The withdrawal of A marks f1; the withdrawal of B counts no mark, so it
+            # lists all three, writes d's and f2's markers, and leaves f1's naming A.
             a = w.change(w.base, "A", {"f": "v1"})
             f1 = w.review(a)
             b = w.change(a, "B", {"f": "v2"})
@@ -279,15 +279,52 @@ class RunAgainTest(unittest.TestCase):
             self.assertEqual(w.withdraw(a)["marked"], [f1])
             answer = w.withdraw(b)
             self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
-            self.assertEqual(answer["marked"], [f2])
+            self.assertEqual(set(answer["marked"]), {f1, d, f2})
             markers = _markers(w)
-            self.assertEqual({rid: m["commit"] for rid, m in markers.items()}, {f1: a, f2: b})
-            self.assertNotIn(d, markers)
+            self.assertEqual({rid: m["commit"] for rid, m in markers.items()}, {f1: a, d: b, f2: b})
             self.assertFalse(vs.covers(str(w.dev), b, w.base, machine=dev)["covered"])
 
         for flow in (one_full_review, two_full_reviews, run_twice, another_commits_mark):
             with self.subTest(flow=flow.__name__):
                 w = _run_world(flow, rule=vs)
+                self.assertEqual([why for exc, why in w.problems if not exc], [])
+
+    def test_withdrawals_in_any_order_mark_the_same(self):
+        """What a commit's withdrawal marks does not depend on which withdrawals came before
+        it: A by a full review f1, B by a delta d continuing f1 and by a full review f2 of
+        its own; `withdraw B` marks f1, d and f2 whether or not `withdraw A` ran first, so a
+        later full review of A's tree never joins d to cover B's tree again (the read of
+        f98686f, R4, the reader's history s4; landing-v2.md section 8, "Run again after a
+        cut, and in any order")."""
+
+        def order(first_a: bool):
+            def flow(w: World):
+                a = w.change(w.base, "A", {"f": "v1"})
+                f1 = w.review(a)
+                b = w.change(a, "B", {"f": "v2"})
+                d = w.review(b, after=f1)
+                f2 = w.review(b)
+                w.publish(a)
+                w.publish(b)
+                if first_a:
+                    self.assertEqual(w.withdraw(a)["outcome"], "withdrawn")
+                answer = w.withdraw(b)
+                self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+                self.assertEqual(set(answer["marked"]), {f1, d, f2})
+                markers = _markers(w)
+                self.assertEqual({rid: m["commit"] for rid, m in markers.items()},
+                                 {f1: a if first_a else b, d: b, f2: b})
+                w.review(a)  # a new full review of A's tree, READY
+                again = hcommit(w.dev, "B again", htree(w.dev, b), a)
+                w.send(again, branch="again")
+                answer = vs.publish(str(w.dev), again, w.server, machine="desktop")
+                self.assertEqual(answer["outcome"], "withdrawn", answer)
+
+            return flow
+
+        for first_a in (False, True):
+            with self.subTest(withdraw_a_first=first_a):
+                w = _run_world(order(first_a), rule=vs)
                 self.assertEqual([why for exc, why in w.problems if not exc], [])
 
 
