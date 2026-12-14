@@ -80,7 +80,16 @@ Terms the sentence rests on (the product's, not the rule's):
   server refused a `failure` the call posted over a `success` after its first post (on
   an open head, or posting again at its readback; section 4, `Refused`), so that
   `success` is still the newest. A single `success` posted between the call's post and
-  its readback is not an exception: the call posts again. When the server refuses the
+  its readback is not an exception: the call posts again. On an open head it failed (not
+  the named commit), it judges such a `success` first, as *Afterwards* judges an open
+  head: where the head rests on what this withdrawal takes at the base that judgement
+  gives, it posts again; where not, or where the head cannot be judged, the `success`
+  is another verdict and stays, and the head moves from `failed` to `kept` or to the
+  heads not judged here. So a `success` that lands just after the call's
+  `failure` is answered as one that landed just before the call, and a run after a cut,
+  which reads it before it judges, ends as the uncut call does (the read of `bfca75d`,
+  R1: a `success` naming the head's merge base now was fought by the uncut call and kept
+  by the rerun). When the server refuses the
   call's first post, on the named commit, nothing was written and nothing is marked: the
   answer is `unread`, with the server's reason. (b) Said in the clone where the reviews that commit's verdict rests
   on were made, those reviews are withdrawn, every one its success needs (and with each
@@ -95,7 +104,12 @@ Terms the sentence rests on (the product's, not the rule's):
   each base its success needs every course of reviews of that place
   that ends on the commit's own tree (each one, where there are several) and starts
   where coverage at that base can start: at the base's own tree, or at the tree of a
-  commit between the base and the commit. A course from anywhere else showed another
+  commit above the base, one between the base and the commit whose merge base with the
+  base has the base's tree (where the design's rule 1b starts a chain; a commit that a
+  merge of the default branch into the work left below it is not one: the read of
+  `bfca75d`, S1). Every review of such a course is among them, also a link whose change
+  the commit no longer shows (one that reverted an earlier link: the read of `bfca75d`,
+  S2). A course from anywhere else showed another
   change: a full review made at L showed L..H, not what H shows over A after a merge
   back moved its base to A, while a delta from A's tree, made before that merge back or
   after it, is among them at A. (The read of `2ad6d9e`, F2: an oracle that left out
@@ -189,7 +203,10 @@ Terms the sentence rests on (the product's, not the rule's):
   a partial or shallow clone that lacks an object the judgement needs, a head rebased or
   squashed after its review, a receipt of 1.22.1 without a place, a head with several
   merge bases against the default branch whose count the clone and the server disagree
-  on (S3; the design's `publish` step 2). A refusal of complete
+  on (S3; the design's `publish` step 2), a delta that continues a review from before a
+  merge of the default branch into the work, from a tree that merge left below the base
+  (the design's rule 1b; its cure is a delta from the merge: the read of `bfca75d`, S1).
+  A refusal of complete
   evidence of any other kind is red: it is a reviewed change that cannot land. The kinds
   are a closed list in the oracle; a kind of refusal the rule gains later is red until
   the oracle names it. Evidence made against a main that a later merge commit on the
@@ -321,7 +338,7 @@ Only `compare` and `post_status` raise `NotFound`; a list that cannot be read (a
 | `post_status(commit: str, state: str, description: str, target_url: str \| None = None) -> None`; raises `NotFound` when R lacks `commit` | records a `verify/verdict` status as `identity()` | `POST /repos/R/statuses/<sha>` |
 | `rules(branch: str) -> [{"type", "ruleset_id", "parameters"}]` | the rules active on the branch, from every ruleset | `GET /repos/R/rules/branches/<branch>` |
 | `ruleset(ruleset_id: int) -> {"bypass_actors": [{"actor_id", "actor_type", "bypass_mode"}]}`, the key absent when the token may not see it | one ruleset | `GET /repos/R/rulesets/<id>` |
-| `open_heads() -> [{"number", "head": sha, "commit": sha, "verdict": "success"\|"failure"\|None, "target_url": str\|None}]` | the open pull requests; `commit` is the commit whose newest `verify/verdict` `verdict` is, and `target_url` that status's URL. It is the head when S10 holds; when it is another commit of the pull request, the rule reads the head's own `statuses` and never takes the head as "not green". A green head is judged at the base its `target_url` names (section 1, *Withdrawn*, "Afterwards"); an entry without the field is read from the head's `statuses` | one GraphQL query |
+| `open_heads() -> [{"number", "head": sha, "commit": sha, "verdict": "success"\|"failure"\|None, "target_url": str\|None}]` | the open pull requests; `commit` is the commit whose newest `verify/verdict` `verdict` is, and `target_url` that status's URL. It is the head when S10 holds; when it is another commit of the pull request, the rule reads the head's own `statuses` and never takes the head as "not green". A green head is judged at the base named by the newest `success` on it that names one (section 1, *Withdrawn*, "Afterwards"): its `target_url` when that names a base under the head, otherwise the head's `statuses` are read | one GraphQL query |
 | `identity() -> str` | who this caller posts as | the token's owner |
 
 `post_status` has a third way to fail: `Refused`, the server answered and recorded
@@ -489,6 +506,8 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `withdraw-at-named-bases-only` | `withdraw` judges the commit only at the bases its `success`es name, never at the base GitHub names now. (The read of `2ad6d9e`, F2: with H sent and not published, after a merge back, the delta from the new base stayed unmarked and a second head landed on it.) |
 | `withdraw-newest-success-only` | `withdraw` reads only the commit's newest `success` for the bases to judge at. (The read of `2ad6d9e`, F4: a newer `success` without a URL hid the one that named the old base.) |
 | `open-head-newest-success-only` | `withdraw` judges a green open head at the base its newest `success` names, and at the base GitHub names now when that one names none, passing over no `success`. (The read of `2ad6d9e`, F5: the rule at `817e070`.) |
+| `readback-fights-every-success` | `withdraw`'s readback posts `failure` again over any `success` that lands on an open head it failed, also one judged at a base where nothing withdrawn counts. (The read of `bfca75d`, R1: the rule at `bfca75d`; a run after a cut kept that `success`.) |
+| `open-head-oldest-named-base` | `withdraw` judges a green open head at the oldest `success` on it that names a base. (The read of `bfca75d`, S5: no world gave an open head two `success`es naming two bases.) |
 | `shortcut-before-governance` | `publish` answers `published` from an earlier `success` that names this base before it reads the rules, so a head published while the repository was governed stays `published` after the queue is taken off. (The read of `6292351`, F5: no world changed governance between two publishes.) |
 | `date-limited-walk` | The rule counts and lists the commits between the base and the head with git's limited walk `B..H`, which stops by commit date. (The builder, 2026-12-14: on a history with a commit dated after its descendants it counted 14 for 12 and refused a head with one merge base.) |
 
