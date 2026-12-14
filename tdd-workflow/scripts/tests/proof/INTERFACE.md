@@ -118,8 +118,14 @@ Terms the sentence rests on (the product's, not the rule's):
   every review made before the merge back, by time, passed a rule that left such a
   delta unmarked.) All of it counted as if
   no review were marked (what a withdrawal takes does not depend on the withdrawals made
-  before it), the integration review of the commit, and, for a commit whose evidence starts from a commit
-  under it, that commit's set in turn. A review that showed the same change in a course
+  before it), every integration review of the commit (each is a course of it that
+  starts at the tree of git's merge of its parents, so two of them read the same
+  resolution), and, for a commit whose evidence starts from a commit under it, that
+  commit's set in turn, where what this withdrawal takes leaves that commit uncovered
+  at its own merge base with the base (counted with no marks but these). Its own
+  verdict is then gone, and a twin read of it would give it back by trees. A commit
+  under it that keeps a cover of its own after these marks keeps it (the design's §8,
+  the builder's probes at `8803365`). A review that showed the same change in a course
   ending on another tree is not among them: it was shown and ended READY apart, and a
   head it covers keeps that cover (the design's §8, "What it marks"). The harness
   computes the set from the world, never from the marks the rule wrote or from the
@@ -525,6 +531,8 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `withdraw-newest-success-only` | `withdraw` reads only the commit's newest `success` for the bases to judge at. (The read of `2ad6d9e`, F4: a newer `success` without a URL hid the one that named the old base.) |
 | `open-head-newest-success-only` | `withdraw` judges a green open head at the base its newest `success` names, and at the base GitHub names now when that one names none, passing over no `success`. (The read of `2ad6d9e`, F5: the rule at `817e070`.) |
 | `readback-keeps-a-landed-success` | `withdraw`'s readback judges a `success` that lands over its `failure` on an open head and lets it stand where the head does not rest on what the call took. (The rule at `99b3f0c`; the read of `dd87f70`, F3 and F4.) |
+| `withdraw-takes-every-review-under` | `withdraw` takes every course of a commit under the named one, also where that commit keeps a cover of its own after the withdrawal's marks. (The builder's probe at `8803365`: A reviewed twice, H by a delta from A's tree; the design's §8 keeps the second review of A.) |
+| `withdraw-one-integration-review` | `withdraw` marks only the integration review `covers` used of a merge reviewed twice. (The builder's probe at `8803365`: the other published the same merge again.) |
 | `withdraw-until-uncovered` | `withdraw` marks what `covers` used until the commit is not covered, and no other course that ends on its tree. (The read of `dd87f70`, F2: a twin delta continuing the same review stayed unmarked and later covered the same tree again.) |
 | `no-chain-from-merge` | `covers`' rule 1b does not start a chain at an ancestor that is a merge commit, so a head whose only way on is the cure's delta from a merge of the default branch is refused. (The read of `dd87f70`, S2: refused as `delta-across-merge` where a stray course across the merge was also present.) |
 | `open-head-oldest-named-base` | `withdraw` judges a green open head at the oldest `success` on it that names a base. (The read of `bfca75d`, S5: no world gave an open head two `success`es naming two bases.) |

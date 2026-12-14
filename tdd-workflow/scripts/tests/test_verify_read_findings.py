@@ -540,6 +540,111 @@ class EveryCourseTest(unittest.TestCase):
         self.assertEqual([str(red) for red in w.problems], [])
 
 
+
+class UnderInTurnTest(unittest.TestCase):
+    """A commit under the named one, whose evidence the named one's starts from, is taken in
+    turn (every course ending on its tree) where what the withdrawal takes leaves it
+    uncovered at its own merge base with the base, counted with no marks but these; one
+    that keeps a cover of its own keeps it. Every integration review of a merge is a course
+    of it from git's merge of its parents (landing-v2.md section 8, "What it marks";
+    INTERFACE section 1 (b); the builder's probes at 8803365)."""
+
+    def test_twin_deltas_under_a_clean_merge_are_taken(self):
+        """W by r0; W2 by two deltas both continuing r0; M, a clean merge of main into W2,
+        is published and withdrawn. The loop marks r0 and one delta, which leaves W2
+        uncovered, so W2's every course is taken: the other delta too. After W is reviewed
+        again, the same merge committed again is not published on that delta (probe 1)."""
+
+        def flow(w: World):
+            work = w.change(w.base, "W", {"work": "w1"})
+            r0 = w.review(work)
+            w2 = w.change(work, "W2", {"more": "w2"})
+            first = w.review(w2, after=r0)
+            second = w.review(w2, after=r0)
+            l2 = w.on_main({"later": "l2"})
+            m = w.clean(w2, l2, "merge main")
+            w.publish(m)
+            answer = w.withdraw(m)
+            self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+            self.assertEqual(set(answer["marked"]), {r0, first, second})
+            w.review(work)
+            again = hcommit(w.dev, "M again", htree(w.dev, m), w2, l2)
+            self.assertEqual(w.publish(again)["outcome"], "withdrawn")
+            self.assertNotEqual(w.server.verdict(again), "success")
+
+        w = _run_world(flow, rule=vs)
+        self.assertEqual([str(red) for red in w.problems], [])
+
+    def test_every_integration_review_of_a_merge_is_taken(self):
+        """M, a merge of main into W committed with a resolution of its own, read by two
+        integration reviews: both read one resolution, and both are marked. After W is
+        reviewed again, the same tree committed again as a merge of the same parents is not
+        published on the other (probe 2)."""
+
+        def flow(w: World):
+            work = w.change(w.base, "W", {"work": "w1"})
+            rw = w.review(work)
+            l2 = w.on_main({"later": "l2"})
+            clean = w.clean(work, l2, "clean merge")
+            m = hcommit(w.dev, "M", hedit(w.dev, clean, {"resolution": "x1"}), work, l2)
+            i1 = w.review(m, integration=rw)
+            i2 = w.review(m, integration=rw)
+            w.publish(m)
+            answer = w.withdraw(m)
+            self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+            self.assertEqual(set(answer["marked"]), {rw, i1, i2})
+            w.review(work)
+            again = hcommit(w.dev, "M again", htree(w.dev, m), work, l2)
+            self.assertEqual(w.publish(again)["outcome"], "withdrawn")
+            self.assertNotEqual(w.server.verdict(again), "success")
+
+        w = _run_world(flow, rule=vs)
+        self.assertEqual([str(red) for red in w.problems], [])
+
+    def test_twin_deltas_under_a_course_from_an_ancestor_are_taken(self):
+        """K by rk; A by two deltas both continuing rk; H by a delta from A's tree, which is
+        where H's evidence starts. The loop marks rk, one of A's deltas and H's delta; that
+        leaves A uncovered, so A's every course is taken: the other delta too (probe 3)."""
+
+        def flow(w: World):
+            k = w.change(w.base, "K", {"work": "k1"})
+            rk = w.review(k)
+            a = w.change(k, "A", {"more": "a1"})
+            first = w.review(a, after=rk)
+            second = w.review(a, after=rk)
+            h = w.change(a, "H", {"top": "h1"})
+            dh = w.review(h, start=a)
+            w.publish(h)
+            answer = w.withdraw(h)
+            self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+            self.assertEqual(set(answer["marked"]), {rk, first, second, dh})
+
+        w = _run_world(flow, rule=vs)
+        self.assertEqual([str(red) for red in w.problems], [])
+
+    def test_a_commit_under_it_that_keeps_a_cover_keeps_it(self):
+        """A by two full reviews r0 and r1; H by a delta from A's tree. The loop marks r0
+        and H's delta, and A stays covered by r1, a review of its own shown and ended READY
+        apart: r1 is not taken, and A keeps its cover (probe 4; landing-v2.md section 8)."""
+
+        def flow(w: World):
+            a = w.change(w.base, "A", {"work": "a1"})
+            w.review(a)
+            r1 = w.review(a)
+            h = w.change(a, "H", {"more": "h1"})
+            d = w.review(h, start=a)
+            w.publish(h)
+            answer = w.withdraw(h)
+            self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+            self.assertEqual(len(answer["marked"]), 2)
+            self.assertIn(d, answer["marked"])
+            self.assertNotIn(r1, answer["marked"])
+            cov = vs.covers(str(w.dev), a, w.base, machine="desktop")
+            self.assertTrue(cov["covered"], cov["reason"])
+            self.assertNotIn(cov["receipts"][0], answer["marked"])
+
+        _run_world(flow, rule=vs)
+
 class OpenHeadAtItsNamedBaseTest(unittest.TestCase):
     def test_an_open_head_is_judged_where_its_success_was_judged(self):
         """A `success` is true or false at the base it names: `withdraw` judges a green open

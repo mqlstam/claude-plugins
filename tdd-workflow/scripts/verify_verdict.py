@@ -1456,6 +1456,20 @@ def _not_covered(reason: str, *, hit_depth_limit: bool = False) -> _Coverage:
     )
 
 
+def _integration_reviews(receipts: dict[str, _Receipt], merged_tree: str, commit_tree: str) -> list[str]:
+    """The READY integration reviews, not withdrawn, of a merge whose tree is `commit_tree`,
+    each shown git's merge of its parents (`merged_tree`) against it (§4, rule 3)."""
+    return [
+        rid
+        for rid, r in receipts.items()
+        if r.kind == "integration"
+        and not r.withdrawn
+        and r.verdict == "READY"
+        and r.base == merged_tree
+        and r.tree == commit_tree
+    ]
+
+
 def _covers_at(
     sandbox: _Sandbox,
     receipts: dict[str, _Receipt],
@@ -1610,23 +1624,16 @@ def _covers_at(
                             memo[key] = cov
                             return cov
                         if ok_m and merged_tree is not None:
-                            for rid, r in receipts.items():
-                                if (
-                                    r.kind == "integration"
-                                    and not r.withdrawn
-                                    and r.verdict == "READY"
-                                    and r.base == merged_tree
-                                    and r.tree == commit_tree
-                                ):
-                                    cov = _Coverage(
-                                        covered=True,
-                                        rule=3,
-                                        how="reviewed integration",
-                                        receipts=_dedup_preserve(cov_p1.receipts + [rid]),
-                                        reason=f"integration receipt {rid} covers resolution of {p1[:12]} + {p2[:12]}",
-                                    )
-                                    memo[key] = cov
-                                    return cov
+                            for rid in _integration_reviews(receipts, merged_tree, commit_tree):
+                                cov = _Coverage(
+                                    covered=True,
+                                    rule=3,
+                                    how="reviewed integration",
+                                    receipts=_dedup_preserve(cov_p1.receipts + [rid]),
+                                    reason=f"integration receipt {rid} covers resolution of {p1[:12]} + {p2[:12]}",
+                                )
+                                memo[key] = cov
+                                return cov
                             res = _not_covered(
                                 f"rule 3: merge {commit[:12]} differs from git's clean merge of "
                                 f"{p1[:12]} and {p2[:12]} and has no READY integration receipt",
@@ -2801,17 +2808,28 @@ def _continues(receipts: dict[str, _Receipt], prev: _Receipt, nxt: _Receipt) -> 
     )
 
 
-def _courses_ending_on(
-    sandbox: _Sandbox, receipts: dict[str, _Receipt], commit: str, base: str
-) -> tuple[list[str], str | None]:
-    """Every review of every course that ends READY on `commit`'s tree and starts where
-    coverage at `base` can start (§8, "What it marks"): at the base's tree, or at the tree
-    of a commit above the base, whose merge base with the base has the base's tree (where
-    rule 1b starts a chain). A course is followed by what each review continues, never by
-    trees: a second read of a change, continuing the same review as the first, covers
-    nothing once that review is marked, yet joins a later review by its trees (the read
-    of dd87f70, F2). One that starts on the commit's own tree shows no change. Returns
-    the ids, and why the starts above the base were not judged when they were not."""
+@dataclass(frozen=True)
+class _CommitSet:
+    """Of one commit at one base, what a withdrawal takes besides what `covers` used, and
+    the commits under it its evidence starts from, each at its merge base with the base."""
+
+    ids: tuple[str, ...]
+    under: tuple[tuple[str, str], ...]
+    note: str | None = None
+
+
+def _commit_set(sandbox: _Sandbox, receipts: dict[str, _Receipt], commit: str, base: str) -> _CommitSet:
+    """Every course that ends READY on `commit`'s tree and starts where coverage at `base`
+    can start (§8, "What it marks"): a full review or a delta from the base's tree, or from
+    the tree of a commit above the base, whose merge base with the base has the base's tree
+    (where rule 1b starts a chain); and every integration review of a merge of the default
+    branch, from git's merge of its parents (rule 3). A course is followed by what each
+    review continues, never by trees: a second read of a change, continuing the same review
+    as the first, covers nothing once that review is marked, yet joins a later review by its
+    trees (the read of dd87f70, F2). One that starts on the commit's own tree shows no
+    change. The commits under it are those its evidence starts from: a commit above the
+    base where a course starts or that has its tree (rule 1b), and a merge's first parent
+    (rules 2 and 3)."""
     commit_tree, base_tree = sandbox.tree_of(commit), sandbox.tree_of(base)
     courses: list[list[_Receipt]] = []
     for end in receipts.values():
@@ -2824,29 +2842,81 @@ def _courses_ending_on(
                 break
             course.insert(0, prev)
         courses.append(course)
-    # Where a course could start: a full review or a delta, as a read chain starts.
-    trees = {r.base for course in courses for r in course if r.kind in ("full", "delta")}
-    trees.discard(commit_tree)
-    starts = {base_tree} & trees
+    # Where a course could start: a full review or a delta, as a read chain starts. Each
+    # start above the base, with the commits above the base that have that tree.
+    trees = {r.base for course in courses for r in course if r.kind in ("full", "delta")} | {commit_tree}
+    starts: dict[str | None, list[tuple[str, str]]] = {base_tree: []}
     note = None
-    if trees - starts:
-        ok, ancestors = sandbox.ancestors_between(base, commit)
-        if not ok:
-            note = (
-                f"courses ending on {commit[:12]} that start above base {base[:12]} were not "
-                "judged (failed to walk the commits between them)"
-            )
-        for anc_commit, anc_tree in ancestors:
-            if anc_tree in trees and anc_tree not in starts:
-                anc_mb = sandbox.unique_merge_base(anc_commit, base)
-                if anc_mb is not None and sandbox.tree_of(anc_mb) == base_tree:
-                    starts.add(anc_tree)
+    ok, ancestors = sandbox.ancestors_between(base, commit)
+    if not ok:
+        note = (
+            f"courses ending on {commit[:12]} that start above base {base[:12]} were not "
+            "judged (failed to walk the commits between them)"
+        )
+    for anc_commit, anc_tree in ancestors:
+        if anc_commit != commit and anc_tree != base_tree and anc_tree in trees:
+            anc_mb = sandbox.unique_merge_base(anc_commit, base)
+            if anc_mb is not None and sandbox.tree_of(anc_mb) == base_tree:
+                starts.setdefault(anc_tree, []).append((anc_commit, anc_mb))
     ids: list[str] = []
+    under: list[tuple[str, str]] = list(starts.get(commit_tree, []))
     for course in courses:
-        first = next((i for i, r in enumerate(course) if r.kind in ("full", "delta") and r.base in starts), None)
+        first = next(
+            (i for i, r in enumerate(course)
+             if r.kind in ("full", "delta") and r.base in starts and r.base != commit_tree),
+            None,
+        )
         if first is not None:
             ids.extend(r.id for r in course[first:] if r.id not in ids)
-    return ids, note
+            under.extend(u for u in starts[course[first].base] if u not in under)
+    parents = sandbox.parents_of(commit)
+    if parents is not None and len(parents) == 2 and sandbox.is_ancestor(parents[1], base) == (True, True):
+        p1, p2 = parents
+        ok_m, _clean, merged_tree = sandbox.merge_two_parents(p1, p2)
+        if ok_m and merged_tree is not None and merged_tree != commit_tree:
+            ids.extend(rid for rid in _integration_reviews(receipts, merged_tree, commit_tree) if rid not in ids)
+        p1_mb = sandbox.unique_merge_base(p1, base)
+        if p1_mb is not None and (p1, p1_mb) not in under:
+            under.append((p1, p1_mb))
+    return _CommitSet(ids=tuple(ids), under=tuple(under), note=note)
+
+
+def _every_course(
+    sandbox: _Sandbox, receipts: dict[str, _Receipt], commit: str, bases: list[str], marked: list[str]
+) -> tuple[list[str], list[str]]:
+    """What a withdrawal takes besides `marked`, what `covers` used (§8, "What it marks"):
+    at each base, the commit's set (`_commit_set`); and, in turn, the set of each commit
+    under it its evidence starts from, where what the withdrawal takes leaves that commit
+    uncovered at its own merge base with the base, counted with no marks but these. A
+    commit under it that keeps a cover of its own keeps it. Taking more only uncovers
+    more, so it repeats until nothing more is taken, and the answer depends on no order.
+    `receipts` are read as if no review were marked. Returns the ids and the notes."""
+    sets: dict[tuple[str, str], _CommitSet] = {}
+
+    def set_of(key: tuple[str, str]) -> _CommitSet:
+        if key not in sets:
+            sets[key] = _commit_set(sandbox, receipts, *key)
+        return sets[key]
+
+    taken = list(marked)
+    entered = [(commit, base) for base in bases]
+    for key in entered:
+        taken.extend(rid for rid in set_of(key).ids if rid not in taken)
+    grew = True
+    while grew:
+        grew = False
+        now = {rid: replace(r, withdrawn=rid in taken) for rid, r in receipts.items()}
+        for key in list(entered):
+            for under in set_of(key).under:
+                if under in entered:
+                    continue
+                if _evaluate_covers(sandbox, now, *under).covered:
+                    continue
+                entered.append(under)
+                taken.extend(rid for rid in set_of(under).ids if rid not in taken)
+                grew = True
+    notes = _dedup_preserve([s.note for s in sets.values() if s.note])
+    return [rid for rid in taken if rid not in marked], notes
 
 
 def _named_base(sandbox: _Sandbox, url: object, repo: str, head: str) -> tuple[str | None, str | None]:
@@ -3097,7 +3167,7 @@ def withdraw(
                 to_mark: list[str] = []
                 details: list[str] = []
                 kinds: set[str] = set()
-                unmarked = _as_if_unmarked(_load_receipts(common_dir, machine=resolved_machine))
+                changed_at: list[str] = []  # the bases where it has changes: its courses count there
                 for base in bases:
                     mc = _collect_receipts_to_mark(sandbox, common_dir, commit, base, machine=resolved_machine)
                     if mc.kind == "marked":
@@ -3106,9 +3176,11 @@ def withdraw(
                         kinds.add(mc.kind)
                         details.append(mc.detail if len(bases) == 1 else f"at base {base[:12]}: {mc.detail}")
                     if mc.kind != "no_changes":
-                        courses, note = _courses_ending_on(sandbox, unmarked, commit, base)
-                        to_mark.extend(rid for rid in courses if rid not in to_mark)
-                        base_notes.extend([note] if note else [])
+                        changed_at.append(base)
+                unmarked = _as_if_unmarked(_load_receipts(common_dir, machine=resolved_machine))
+                courses, notes = _every_course(sandbox, unmarked, commit, changed_at, to_mark)
+                to_mark.extend(courses)
+                base_notes.extend(notes)
                 if not to_mark:
                     no_mark_detail = "; ".join([*details, *base_notes]) + ("" if bases else "; review is unmarked")
                     # None is owed only where the commit has no changes from every base it
