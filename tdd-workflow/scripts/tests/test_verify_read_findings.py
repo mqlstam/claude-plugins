@@ -24,7 +24,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from test_verify_publish import (  # noqa: E402
-    ADMIN_THROUGH_A_PR, QUEUE, _FakeHTTPResponse, _govern, _run_world, vs, vv,
+    ADMIN_THROUGH_A_PR, QUEUE, _FakeHTTPResponse, _govern, _merge_back, _run_world, vs, vv,
 )
 import bounded  # noqa: E402  (the scripts directory, put on the path by the line above)
 from server import NotFound as HarnessNotFound, Unread as HarnessUnread  # noqa: E402
@@ -1083,6 +1083,33 @@ class CureTest(unittest.TestCase):
             self._follow(w, head, cure)
 
         _run_world(flow)
+
+    def test_several_merge_bases_name_no_review(self):
+        """A head with several merge bases against the default branch is refused at step 2,
+        before any review is asked about: the refusal carries the clone's count and the
+        server's and names no review, and nothing is posted, whichever base the server names
+        (INTERFACE section 1, no success the gate can never take)."""
+
+        def flow(w: World):
+            x = w.on_main({"x": "x1"})
+            y = w.change(w.base, "Y", {"y": "y1"})
+            w.send(y, branch="y")
+            _merge_back(w, y)  # main takes Y while the topic takes main's X: a criss-cross
+            head = w.clean(y, x, "topic merge")
+            w.send(head, branch="feat")
+            bases = hgit(w.remote, "merge-base", "--all", w.server.tip, head).split()
+            self.assertEqual(sorted(bases), sorted([x, y]))
+            ahead = int(hgit(w.remote, "rev-list", "--count", f"{w.server.tip}..{head}"))
+            local = int(hgit(w.dev, "rev-list", "--count", f"{x}..{head}"))
+            code, lines = self._publish(w, head)
+            self.assertEqual(code, 3, lines)
+            self.assertNotIn("review-start", "\n".join(lines))
+            self.assertEqual(sorted(map(int, re.findall(r"\b\d+\b", lines[0]))), sorted([local, ahead]))
+            self.assertEqual(w.server.newest(head), {})
+
+        for seed in (0, 1):  # the server names either base
+            with self.subTest(seed=seed):
+                _run_world(flow, seed=seed)
 
     def test_refusal_names_the_cure(self):
         """F7: publish's refusal names the review that would be accepted, from what the rule
