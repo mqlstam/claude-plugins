@@ -361,7 +361,10 @@ counts from its earliest link that starts at B's tree or at the tree of a commit
 B and the commit, as `covers` can use it there; a course from anywhere else showed
 another change (a full review made at L showed L..H, not what H shows over A after a
 merge back moved its base to A), while a delta from A's tree counts at A, made before
-the merge back or after it. An integration review counts as it starts. The bases come
+the merge back or after it. An integration review counts as it starts. A commit under
+the head that the counted part of a course starts from, or a merge's first parent, is
+judged in turn at its own merge base with B, as `covers` judges it (a clean merge of
+main rests on the first parent's review where that parent forked). The bases come
 from the server's statuses on the commit, never from the rule's marks. (`off_base`, the
 reviews made before a merge back, by time, is left only where it was before: the
 refusal's shape, *What is refused*.)
@@ -372,10 +375,11 @@ is judged at the base named by the newest `success` on it that names one under i
 base R names now as it lands: `World.judged_open`, read from the statuses as they stood
 before the call (`World.before_call`, taken before `ask`), so the call's own `failure`
 or another poster's `success` landing during it moves no base. One judgment,
-`World.missing_at` (this place's reviews in the courses counted at that base), serves
-the claim after a withdrawal (no open head keeps a success that needs a withdrawn
-review), what a failed head must need, what an open head left out of `kept` keeps, and
-what `kept` holds. `kept` is owed only when the open heads are asked for: when the clone
+`World.missing_at` (the reviews in the courses counted at that base), serves what a
+failed head must need, what an open head left out of `kept` keeps and what `kept` holds,
+by this place's reviews, as the rule can judge them; and the claim after a withdrawal
+(no open head keeps a success that needs a withdrawn review), by every place's: that
+claim is the world's. `kept` is owed only when the open heads are asked for: when the clone
 holds a mark after the call (the design's section 8); in a clone with none it is empty.
 
 `open_heads` gives each entry the URL of the verdict it lists (`target_url`), as the real
