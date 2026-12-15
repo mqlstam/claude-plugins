@@ -103,31 +103,29 @@ Terms the sentence rests on (the product's, not the rule's):
   names nothing), and what it needs is the union over those bases. At the base R names
   now, when this clone can tell that the commit has several merge bases, nothing is
   judged, as `publish` judges nothing there (*No success the gate can never take*). At
-  each base its success needs every course of reviews of that place
-  that ends on the commit's own tree (each one, where there are several) and starts
-  where coverage at that base can start: at the base's own tree, or at the tree of a
-  commit above the base, one between the base and the commit whose merge base with the
-  base has the base's tree (where the design's rule 1b starts a chain; a commit that a
-  merge of the default branch into the work left below it is not one: the read of
-  `bfca75d`, S1). Every review of such a course is among them, also a link whose change
-  the commit no longer shows (one that reverted an earlier link: the read of `bfca75d`,
-  S2). A course from anywhere else showed another
-  change: a full review made at L showed L..H, not what H shows over A after a merge
-  back moved its base to A, while a delta from A's tree, made before that merge back or
-  after it, is among them at A. (The read of `2ad6d9e`, F2: an oracle that left out
-  every review made before the merge back, by time, passed a rule that left such a
-  delta unmarked.) All of it counted as if
-  no review were marked (what a withdrawal takes does not depend on the withdrawals made
-  before it), every integration review of the commit (each is a course of it that
-  starts at the tree of git's merge of its parents, so two of them read the same
-  resolution), and, for a commit whose evidence starts from a commit under it, that
-  commit's set in turn, where what this withdrawal takes leaves that commit uncovered
-  at its own merge base with the base (counted with no marks but these). Its own
-  verdict is then gone, and a twin read of it would give it back by trees. A commit
-  under it that keeps a cover of its own after these marks keeps it (the design's §8,
-  the builder's probes at `8803365`). A review that showed the same change in a course
-  ending on another tree is not among them: it was shown and ended READY apart, and a
-  head it covers keeps that cover (the design's §8, "What it marks"). The harness
+  each base it needs every review of every way the commit is covered there. A **way**
+  is one answer to every "there is" in the design's §4, down to the base: by rule 1,
+  one read chain that ends on the commit's tree, starting at the base's tree or at the
+  tree of a commit rule 1 lets a chain start from, and then one way that commit is
+  covered, at its own merge base with the base; by rule 2, one way the merge's first
+  parent is covered; by rule 3, one integration review of the merge and one way its
+  first parent is covered. The reviews of a way are the links of its chains (a re-read
+  with the review it settled, *Ended*) and its integration reviews. A read chain is
+  §4's and no narrower: links join by their trees, a pointer only selects what answers a
+  NEEDS_FIX, the last link ended READY, and a chain may pass a tree more than once.
+  Between two equal trees the chain is the empty one and has no review. Every review
+  of the clone is read as unmarked while this is computed (what a withdrawal takes does
+  not depend on the withdrawals made before it). The withdrawal takes every review of
+  every way and nothing else: of two reviews either of which a way uses, both; a review
+  no way uses stays, such as a delta from a commit that is not covered, or a review of a
+  commit under it that no chain to the commit's tree joins. Nothing is chosen, so no
+  order of receipts or of `covers`' search changes it. (Until `01973fa` this was a sum
+  of mechanisms: what `covers` used until uncovered, courses by pointer from allowed
+  starts, integration reviews, commits under it in turn. Four reads in a row each found
+  a twin it left live, and the oracle's "course" was not `covers`' chain. The decision
+  is `withdraw-takes-decision.md`. Two reviews of one diff under the named commit are
+  both taken: no reading of a withdrawal makes exactly one of them wrong, and keeping
+  one depended on the receipt ids.) The harness
   computes the set from the world, never from the marks the rule wrote or from the
   reviews the history meant, and judges it both ways: a mark the call writes is a review
   of that set, a commit the call fails is the named one or needs a review withdrawn in
@@ -135,13 +133,14 @@ Terms the sentence rests on (the product's, not the rule's):
   and an open head that keeps its cover without that set is in `kept`, when the open
   heads are asked for: they are asked for only when this clone holds a mark (design §8;
   in a clone with none no head can lose its cover, and `kept` is empty). The harness
-  counts as withdrawn that set, never the marks the rule wrote. Afterwards, when the answer is `withdrawn`, no open pull
+  counts as withdrawn that set, never the marks the rule wrote. Afterwards (each open
+  head as the call last read it: *Cut off, then run again*), when the answer is `withdrawn`, no open pull
   request's head may keep a `success` that needs a withdrawn review to be true. A
   `success` is true or not at the base it names: an open head (other than the named
   commit) is judged at the base named by the newest `success` on it that names one (a
   base not under the head is named by none, as in (b) above; a `success` that names none
   is passed over, being no verdict a gate can take), or at the base R names now when no
-  `success` on it names one; with the courses that count at that base as in (b), both
+  `success` on it names one; with the ways that count at that base as in (b), both
   for what failing it needs and for what keeping it needs, and read from its statuses
   as they stood before the call. (The read of `2ad6d9e`, F5: with only the newest
   `success` counted, another poster's `success` without a URL, landing once over the
@@ -215,7 +214,19 @@ Terms the sentence rests on (the product's, not the rule's):
   follow only where the cut call's `failure` never reached GitHub, and then the world
   is one in which that `success` came before the call. (The read
   of `bfca75d`, R1, for a `success` landing after the call's `failure`; the read of
-  `dd87f70`, F1, for one landing before it, after the list was read.)
+  `dd87f70`, F1, for one landing before it, after the list was read.) A post that
+  lands on a head after the call's last read of that head (its readback for a head it
+  failed; for a head it kept or did not judge, the read it judged it from) is, for the
+  call, a post after it: the call leaves that head as it last read it, and its answer
+  (`withdrawn` means `failure` read back as the newest) speaks of that read. What such
+  a post leaves is not the call's to settle. It is the residue of a gate that takes
+  anyone's status (the design's §3.1 and §14). Pinned, only the protocol posts, and a
+  `publish` in this clone sees the marks at its step 6. A run after a cut that reads
+  such a post judges it as *Afterwards* says, and the harness accepts that difference
+  too: one end is that post standing, the other what *Afterwards* gives for it. (The
+  read of `01973fa`, F2: on a head the call kept, another poster's `success` naming
+  the head's merge base now, where it rests on the withdrawn review, landed after the
+  call's read; the uncut call left it, the rerun failed it.)
 - *What is refused, and nothing else*: a head in R whose change was shown in full by an
   ordinary course of reviews (full, deltas, re-reads, integration reviews on merges of the
   default branch) that ended READY, made in the clone and on the machine that publishes,
@@ -534,9 +545,13 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `withdraw-newest-success-only` | `withdraw` reads only the commit's newest `success` for the bases to judge at. (The read of `2ad6d9e`, F4: a newer `success` without a URL hid the one that named the old base.) |
 | `open-head-newest-success-only` | `withdraw` judges a green open head at the base its newest `success` names, and at the base GitHub names now when that one names none, passing over no `success`. (The read of `2ad6d9e`, F5: the rule at `817e070`.) |
 | `readback-keeps-a-landed-success` | `withdraw`'s readback judges a `success` that lands over its `failure` on an open head and lets it stand where the head does not rest on what the call took. (The rule at `99b3f0c`; the read of `dd87f70`, F3 and F4.) |
-| `withdraw-takes-every-review-under` | `withdraw` takes every course of a commit under the named one, also where that commit keeps a cover of its own after the withdrawal's marks. (The builder's probe at `8803365`: A reviewed twice, H by a delta from A's tree; the design's §8 keeps the second review of A.) |
 | `withdraw-one-integration-review` | `withdraw` marks only the integration review `covers` used of a merge reviewed twice. (The builder's probe at `8803365`: the other published the same merge again.) |
-| `withdraw-until-uncovered` | `withdraw` marks what `covers` used until the commit is not covered, and no other course that ends on its tree. (The read of `dd87f70`, F2: a twin delta continuing the same review stayed unmarked and later covered the same tree again.) |
+| `withdraw-keeps-one-of-two` | Of two ways through a commit under the named one, `withdraw` takes one. (`withdraw-takes-decision.md`: the rule at `01973fa` kept one review of A reviewed twice, which one by the receipt ids.) |
+| `ways-by-pointer` | A link of a way follows only the review it names, never a review whose tree it starts from. (The read of `01973fa`, R1 and S1.) |
+| `ways-first-chain-only` | `withdraw` collects one read chain per pair of trees. (`withdraw-takes-decision.md`: twins under a delta from a commit above the base.) |
+| `ways-first-rule-only` | Where rule 1a holds, `withdraw` does not collect the ways of rules 1b, 2 and 3. (`withdraw-takes-decision.md`.) |
+| `ways-through-uncovered` | A chain from a commit that is not covered counts as a way. (The read of `01973fa`, its first doubt: it over-takes.) |
+| `withdraw-until-uncovered` | `withdraw` takes the first way `covers` finds, then the next, until the commit is not covered at that base, and no other way: the rule at `01973fa` without its courses. (The read of `dd87f70`, F2: a twin delta continuing the same review stayed unmarked and later covered the same tree again.) |
 | `no-chain-from-merge` | `covers`' rule 1b does not start a chain at an ancestor that is a merge commit, so a head whose only way on is the cure's delta from a merge of the default branch is refused. (The read of `dd87f70`, S2: refused as `delta-across-merge` where a stray course across the merge was also present.) |
 | `open-head-oldest-named-base` | `withdraw` judges a green open head at the oldest `success` on it that names a base. (The read of `bfca75d`, S5: no world gave an open head two `success`es naming two bases.) |
 | `shortcut-before-governance` | `publish` answers `published` from an earlier `success` that names this base before it reads the rules, so a head published while the repository was governed stays `published` after the queue is taken off. (The read of `6292351`, F5: no world changed governance between two publishes.) |

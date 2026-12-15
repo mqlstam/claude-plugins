@@ -158,10 +158,12 @@ class RereadTest(unittest.TestCase):
             self.assertFalse(cov["covered"], cov["receipts"])
 
         def withdrawal_of_the_fix(w: World):
-            a, b, full, _reread, delta = course(w)
+            a, b, full, reread, delta = course(w)
             answer = w.withdraw(b)
             self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
-            self.assertEqual(set(answer["marked"]), {full, delta})
+            # [full, delta] by the pointer, and [full + its re-read, delta] by the trees: the
+            # re-read goes with the review it settled (withdraw-takes-decision.md, section 1).
+            self.assertEqual(set(answer["marked"]), {full, reread, delta})
             self.assertEqual(answer["failed"], [b, a])
             self.assertEqual(answer["kept"], [])
             uncovered(w, a)
@@ -413,18 +415,37 @@ class WithdrawAtNamedBasesTest(unittest.TestCase):
         self.assertEqual([str(red) for red in w.problems], [])
 
 
-class EveryCourseTest(unittest.TestCase):
-    """At each base it judges, `withdraw` marks what `covers` used until the commit is not
-    covered, and then every other course of reviews that ends on the commit's own tree and
-    starts where coverage at that base can start (landing-v2.md section 8, "What it marks";
-    INTERFACE section 1 (b)). A course is followed by what each review continues, never by
-    trees."""
+def _one_traversal(test: unittest.TestCase, w: World, machine: str = "desktop") -> None:
+    """`covers` and what a withdrawal takes are one traversal (landing-v2.md section 8, "What
+    it marks"): for every commit of the clone at every commit under it, with the receipts as
+    they are and as if none were marked, `covers` is covered exactly when a way exists, and
+    the receipts it names are among the ways'. `publish` stops at the first way."""
+    common_dir = vv.GitPort.common_git_dir(str(w.dev))
+    commits = hgit(w.dev, "rev-list", "--all").split()
+    loaded = vv._load_receipts(common_dir, machine=machine)
+    with vv._Sandbox(common_dir) as sandbox:
+        for receipts in (loaded, vv._as_if_unmarked(loaded)):
+            for head in commits:
+                for base in commits:
+                    if sandbox.is_ancestor(base, head) != (True, True):
+                        continue
+                    first = vv._evaluate_covers(sandbox, receipts, head, base)
+                    every = vv._covers_at(sandbox, receipts, head, base, vv.MERGE_DEPTH, {}, set(), {}, every=True)
+                    where = f"{head[:12]} at {base[:12]}: {first.reason} / {every.reason}"
+                    test.assertEqual(first.covered, every.covered, where)
+                    test.assertLessEqual(set(first.receipts), set(every.receipts), where)
+
+
+class EveryWayTest(unittest.TestCase):
+    """At each base it judges, `withdraw` takes every review of every way the commit is
+    covered there, each review read as unmarked, and nothing else (landing-v2.md section 8,
+    "What it marks"; INTERFACE section 1 (b); withdraw-takes-decision.md). A read chain joins
+    its links by their trees; a pointer only selects what answers a NEEDS_FIX."""
 
     def test_a_twin_delta_is_marked(self):
-        """Two deltas of A..H both continuing the full review r0 of A: the loop stops once
-        r0 and one of them are marked, and the other is a course of its own from L's tree
-        to H's. `withdraw H` marks all three, whether H was published before the second
-        delta or after it (the read of dd87f70, F2, `rd4-two-deltas`)."""
+        """Two deltas of A..H both continuing the full review r0 of A: each is a chain from
+        L's tree to H's with r0. `withdraw H` marks all three, whether H was published before
+        the second delta or after it (the read of dd87f70, F2, `rd4-two-deltas`)."""
 
         def flow(publish_before_second: bool):
             def run(w: World):
@@ -442,6 +463,7 @@ class EveryCourseTest(unittest.TestCase):
                 self.assertEqual(set(answer["marked"]), {r0, first, second})
                 self.assertEqual({rid: m["commit"] for rid, m in _markers(w).items()},
                                  {r0: h, first: h, second: h})
+                _one_traversal(self, w)
 
             return run
 
@@ -471,14 +493,15 @@ class EveryCourseTest(unittest.TestCase):
             answer = w.publish(h2)
             self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
             self.assertNotEqual(w.server.verdict(h2), "success")
+            _one_traversal(self, w)
 
         w = _run_world(flow, rule=vs)
         self.assertEqual([str(red) for red in w.problems], [])
 
-    def test_a_course_from_a_commit_above_the_base_is_marked(self):
-        """A course starts where coverage at the base can start, also at the tree of a commit
-        above the base: beside r0 and the delta continuing it, a delta from A's tree that
-        continues no review is a course of its own to H's tree, and is marked."""
+    def test_a_chain_from_a_commit_above_the_base_is_marked(self):
+        """A chain may start at the tree of a covered commit above the base (rule 1b): beside
+        r0 and the delta continuing it, a delta from A's tree that continues no review is a
+        way with A's own way, and is marked."""
 
         def flow(w: World):
             a = w.change(w.base, "A", {"work": "a1"})
@@ -490,16 +513,16 @@ class EveryCourseTest(unittest.TestCase):
             answer = w.withdraw(h)
             self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
             self.assertEqual(set(answer["marked"]), {r0, continuing, from_a})
+            _one_traversal(self, w)
 
         w = _run_world(flow, rule=vs)
         self.assertEqual([str(red) for red in w.problems], [])
 
-    def test_a_course_ending_on_another_tree_is_not_marked(self):
-        """What is followed is what each review continues, never trees. A by two full
-        reviews r0 and r1, H by a delta continuing r0: that delta follows r1 by its trees,
-        but r1 is a course of its own ending on A's tree, shown and ended READY apart. It
-        stays unmarked and A stays covered by it (landing-v2.md section 8, "What it
-        marks")."""
+    def test_links_join_by_their_trees(self):
+        """A by two full reviews r0 and r1, H by a delta continuing r0. The delta starts on
+        A's tree, where r1 ended READY, so [r1, delta] is a read chain as much as [r0, delta]:
+        the pointer selects nothing after a READY link. `withdraw H` takes all three, and A
+        is covered by neither afterwards (withdraw-takes-decision.md, section 1)."""
 
         def flow(w: World):
             a = w.change(w.base, "A", {"work": "a1"})
@@ -510,19 +533,20 @@ class EveryCourseTest(unittest.TestCase):
             w.publish(h)
             answer = w.withdraw(h)
             self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
-            self.assertEqual(set(answer["marked"]), {r0, d})
+            self.assertEqual(set(answer["marked"]), {r0, r1, d})
             cov = vs.covers(str(w.dev), a, w.base, machine="desktop")
-            self.assertEqual((cov["covered"], cov["receipts"]), (True, [r1]), cov["reason"])
+            self.assertFalse(cov["covered"], cov["receipts"])
+            _one_traversal(self, w)
 
         w = _run_world(flow, rule=vs)
         self.assertEqual([str(red) for red in w.problems], [])
 
-    def test_a_course_from_below_the_base_is_not_marked(self):
+    def test_a_chain_from_below_the_base_is_not_marked(self):
         """A commit that a merge of the default branch into the work left below the base is
         not above it: W on L by a full review, main moves to L2 and is merged into the work
         (M), and H on M has only a delta from W's tree. H's base is L2, where W's merge base
-        has L's tree, so that delta starts nowhere coverage at L2 can start, as in `covers`'
-        rule 1b: H is uncovered and nothing is marked (the read of bfca75d, S1)."""
+        has L's tree, so that delta starts nowhere rule 1b lets a chain start at L2: H is
+        uncovered and nothing is marked (the read of bfca75d, S1)."""
 
         def flow(w: World):
             work = w.change(w.base, "W", {"work": "w1"})
@@ -535,25 +559,71 @@ class EveryCourseTest(unittest.TestCase):
             self.assertEqual(hgit(w.remote, "merge-base", w.server.tip, h), l2)
             answer = w.withdraw(h)
             self.assertEqual((answer["outcome"], answer["marked"]), ("withdrawn", []), answer["reason"])
+            _one_traversal(self, w)
+
+        w = _run_world(flow, rule=vs)
+        self.assertEqual([str(red) for red in w.problems], [])
+
+    def test_a_squash_of_a_chain_joined_by_trees_is_refused_again(self):
+        """A on L by a full review r0; H on A by a delta from A's tree (d1, which continues no
+        review); S, H's tree committed on L (the branch squashed), is covered by the chain
+        [r0, d1] joined by its trees. `withdraw S` takes both, and S2, H's tree on L again,
+        is not published on them (the read of 01973fa, S1, `rd5-squash-again`)."""
+
+        def flow(w: World):
+            a = w.change(w.base, "A", {"work": "sq-a"})
+            r0 = w.review(a)
+            h = w.change(a, "H", {"more": "sq-h"})
+            d1 = w.review(h, start=a)
+            s = hcommit(w.dev, "S", htree(w.dev, h), w.base)
+            w.publish(s)
+            answer = w.withdraw(s)
+            self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+            self.assertEqual(set(answer["marked"]), {r0, d1})
+            s2 = hcommit(w.dev, "S2", htree(w.dev, h), w.base)
+            self.assertEqual(w.publish(s2)["outcome"], "withdrawn")
+            self.assertNotEqual(w.server.verdict(s2), "success")
+            _one_traversal(self, w)
+
+        _run_world(flow, rule=vs)
+
+    def test_a_reviewed_exact_revert_is_taken_with_its_chain(self):
+        """A by r0; Q on A by x after r0; A2, A's tree again on Q, by y after x; H on A2 by z
+        after y. [r0, z] and [r0, x, y, z] are both read chains to H's tree (a chain may pass
+        a tree more than once), so `withdraw H` takes all four (withdraw-takes-decision.md,
+        `dz-loop-in-course`)."""
+
+        def flow(w: World):
+            a = w.change(w.base, "A", {"work": "lp-a"})
+            r0 = w.review(a)
+            q = w.change(a, "Q", {"tmp": "lp-q"})
+            x = w.review(q, after=r0)
+            a2 = hcommit(w.dev, "A2", htree(w.dev, a), q)
+            y = w.review(a2, after=x)
+            h = w.change(a2, "H", {"more": "lp-h"})
+            z = w.review(h, after=y)
+            w.publish(h)
+            answer = w.withdraw(h)
+            self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+            self.assertEqual(set(answer["marked"]), {r0, x, y, z})
+            _one_traversal(self, w)
 
         w = _run_world(flow, rule=vs)
         self.assertEqual([str(red) for red in w.problems], [])
 
 
-
-class UnderInTurnTest(unittest.TestCase):
-    """A commit under the named one, whose evidence the named one's starts from, is taken in
-    turn (every course ending on its tree) where what the withdrawal takes leaves it
-    uncovered at its own merge base with the base, counted with no marks but these; one
-    that keeps a cover of its own keeps it. Every integration review of a merge is a course
-    of it from git's merge of its parents (landing-v2.md section 8, "What it marks";
-    INTERFACE section 1 (b); the builder's probes at 8803365)."""
+class UnderItTest(unittest.TestCase):
+    """A way goes down through the commits under the named one: a chain from a covered
+    commit above the base (rule 1b), a merge's first parent (rules 2 and 3), each with every
+    way that commit is covered. So a withdrawal takes what any of them used, and a review no
+    way of the named commit uses stays (landing-v2.md section 8, "What it marks"; INTERFACE
+    section 1 (b); withdraw-takes-decision.md; the builder's probes at 8803365)."""
 
     def test_twin_deltas_under_a_clean_merge_are_taken(self):
         """W by r0; W2 by two deltas both continuing r0; M, a clean merge of main into W2,
-        is published and withdrawn. The loop marks r0 and one delta, which leaves W2
-        uncovered, so W2's every course is taken: the other delta too. After W is reviewed
-        again, the same merge committed again is not published on that delta (probe 1)."""
+        is published and withdrawn. Rule 2 goes through W2, which has two ways, so both
+        deltas are taken with r0. After W is reviewed again, the same merge committed again
+        is not published on a delta (probe 1)."""
 
         def flow(w: World):
             work = w.change(w.base, "W", {"work": "w1"})
@@ -571,13 +641,14 @@ class UnderInTurnTest(unittest.TestCase):
             again = hcommit(w.dev, "M again", htree(w.dev, m), w2, l2)
             self.assertEqual(w.publish(again)["outcome"], "withdrawn")
             self.assertNotEqual(w.server.verdict(again), "success")
+            _one_traversal(self, w)
 
         w = _run_world(flow, rule=vs)
         self.assertEqual([str(red) for red in w.problems], [])
 
     def test_every_integration_review_of_a_merge_is_taken(self):
         """M, a merge of main into W committed with a resolution of its own, read by two
-        integration reviews: both read one resolution, and both are marked. After W is
+        integration reviews: each is a way with W's, and both are marked. After W is
         reviewed again, the same tree committed again as a merge of the same parents is not
         published on the other (probe 2)."""
 
@@ -597,14 +668,38 @@ class UnderInTurnTest(unittest.TestCase):
             again = hcommit(w.dev, "M again", htree(w.dev, m), work, l2)
             self.assertEqual(w.publish(again)["outcome"], "withdrawn")
             self.assertNotEqual(w.server.verdict(again), "success")
+            _one_traversal(self, w)
 
         w = _run_world(flow, rule=vs)
         self.assertEqual([str(red) for red in w.problems], [])
 
-    def test_twin_deltas_under_a_course_from_an_ancestor_are_taken(self):
-        """K by rk; A by two deltas both continuing rk; H by a delta from A's tree, which is
-        where H's evidence starts. The loop marks rk, one of A's deltas and H's delta; that
-        leaves A uncovered, so A's every course is taken: the other delta too (probe 3)."""
+    def test_a_full_review_does_not_hide_the_other_ways(self):
+        """W by rw; M, a clean merge of main into W, also reviewed in full at L2 (rm). M is
+        covered by rm (rule 1) and by rule 2 through W: `withdraw M` takes both, and the same
+        merge committed again is not published on W's review (withdraw-takes-decision.md,
+        `ways-first-rule-only`)."""
+
+        def flow(w: World):
+            work = w.change(w.base, "W", {"work": "fr-w"})
+            rw = w.review(work)
+            l2 = w.on_main({"later": "fr-l2"})
+            m = w.clean(work, l2, "merge main")
+            rm = w.review(m)
+            w.publish(m)
+            answer = w.withdraw(m)
+            self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+            self.assertEqual(set(answer["marked"]), {rw, rm})
+            again = hcommit(w.dev, "M again", htree(w.dev, m), work, l2)
+            self.assertEqual(w.publish(again)["outcome"], "withdrawn")
+            self.assertNotEqual(w.server.verdict(again), "success")
+            _one_traversal(self, w)
+
+        w = _run_world(flow, rule=vs)
+        self.assertEqual([str(red) for red in w.problems], [])
+
+    def test_twin_deltas_under_a_chain_from_an_ancestor_are_taken(self):
+        """K by rk; A by two deltas both continuing rk; H by a delta from A's tree, a chain
+        from A, which is covered two ways: all four are taken (probe 3)."""
 
         def flow(w: World):
             k = w.change(w.base, "K", {"work": "k1"})
@@ -618,30 +713,98 @@ class UnderInTurnTest(unittest.TestCase):
             answer = w.withdraw(h)
             self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
             self.assertEqual(set(answer["marked"]), {rk, first, second, dh})
+            _one_traversal(self, w)
 
         w = _run_world(flow, rule=vs)
         self.assertEqual([str(red) for red in w.problems], [])
 
-    def test_a_commit_under_it_that_keeps_a_cover_keeps_it(self):
-        """A by two full reviews r0 and r1; H by a delta from A's tree. The loop marks r0
-        and H's delta, and A stays covered by r1, a review of its own shown and ended READY
-        apart: r1 is not taken, and A keeps its cover (probe 4; landing-v2.md section 8)."""
+    def test_twins_under_a_delta_that_names_one_are_both_taken(self):
+        """K by rk; A by two deltas both continuing rk (dA1, dA2); H by a delta continuing
+        dA2. That delta starts on A's tree, where dA1 ended READY too, so both twins are on
+        a way: all four are taken, and after K is reviewed again, A2, A's tree on K, is not
+        published on dA1 (the read of 01973fa, R1, `rd5-twins-pointer-1-again`)."""
+
+        def flow(w: World):
+            k = w.change(w.base, "K", {"work": "tp-k"})
+            rk = w.review(k)
+            a = w.change(k, "A", {"more": "tp-a"})
+            twins = [w.review(a, after=rk), w.review(a, after=rk)]
+            h = w.change(a, "H", {"top": "tp-h"})
+            dh = w.review(h, after=twins[1])
+            w.publish(h)
+            answer = w.withdraw(h)
+            self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+            self.assertEqual(set(answer["marked"]), {rk, *twins, dh})
+            w.review(k)
+            a2 = hcommit(w.dev, "A2", htree(w.dev, a), k)
+            self.assertEqual(w.publish(a2)["outcome"], "withdrawn")
+            self.assertNotEqual(w.server.verdict(a2), "success")
+            _one_traversal(self, w)
+
+        w = _run_world(flow, rule=vs)
+        self.assertEqual([str(red) for red in w.problems], [])
+
+    def test_a_commit_reviewed_twice_under_it_loses_both_reviews(self):
+        """A by two full reviews r0 and r1; H by a delta from A's tree. [r0, delta] and
+        [r1, delta] are both ways, so all three are taken and A is published on neither: no
+        reading of the withdrawal makes exactly one review of L..A wrong, and keeping one
+        depended on the receipt ids (probe 4, `rd4-reviewed-twice-under`;
+        withdraw-takes-decision.md, section 2)."""
 
         def flow(w: World):
             a = w.change(w.base, "A", {"work": "a1"})
-            w.review(a)
+            r0 = w.review(a)
             r1 = w.review(a)
             h = w.change(a, "H", {"more": "h1"})
             d = w.review(h, start=a)
             w.publish(h)
             answer = w.withdraw(h)
             self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
-            self.assertEqual(len(answer["marked"]), 2)
-            self.assertIn(d, answer["marked"])
-            self.assertNotIn(r1, answer["marked"])
+            self.assertEqual(set(answer["marked"]), {r0, r1, d})
+            self.assertEqual(w.publish(a)["outcome"], "withdrawn")
+            self.assertNotEqual(w.server.verdict(a), "success")
+            _one_traversal(self, w)
+
+        _run_world(flow, rule=vs)
+
+    def test_a_delta_from_a_commit_not_covered_stays(self):
+        """U is not reviewed; H on U by a delta from U's tree and by a full review. The delta
+        starts on a commit that is covered no way, so it is on no way of H: `withdraw H`
+        takes the full review only (withdraw-takes-decision.md, `dz-dangling-own`)."""
+
+        def flow(w: World):
+            u = w.change(w.base, "U", {"work": "dg-u"})
+            h = w.change(u, "H", {"more": "dg-h"})
+            w.review(h, start=u)
+            full = w.review(h)
+            w.publish(h)
+            answer = w.withdraw(h)
+            self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+            self.assertEqual(answer["marked"], [full])
+            _one_traversal(self, w)
+
+        _run_world(flow, rule=vs)
+
+    def test_a_review_no_way_uses_stands_apart(self):
+        """A by a full review, published; H on A by a full review only, from L's tree. No
+        chain to H's tree joins A's review, so `withdraw H` takes H's review alone, and A
+        stays green and covered (withdraw-takes-decision.md, section 2: requirement 2 in the
+        form that holds)."""
+
+        def flow(w: World):
+            a = w.change(w.base, "A", {"work": "sa-a"})
+            ra = w.review(a)
+            w.publish(a)
+            h = w.change(a, "H", {"more": "sa-h"})
+            rh = w.review(h)
+            w.publish(h)
+            answer = w.withdraw(h)
+            self.assertEqual(answer["outcome"], "withdrawn", answer["reason"])
+            self.assertEqual(answer["marked"], [rh])
+            self.assertEqual(w.server.verdict(a), "success")
             cov = vs.covers(str(w.dev), a, w.base, machine="desktop")
-            self.assertTrue(cov["covered"], cov["reason"])
-            self.assertNotIn(cov["receipts"][0], answer["marked"])
+            self.assertEqual((cov["covered"], cov["receipts"]), (True, [ra]), cov["reason"])
+            _one_traversal(self, w)
 
         w = _run_world(flow, rule=vs)
         self.assertEqual([str(red) for red in w.problems], [])
@@ -1953,6 +2116,34 @@ class DepthLimitTest(unittest.TestCase):
             w.review(f, start=m2)
             cov = vs.covers(str(w.dev), f, w.base, machine="desktop")
             self.assertTrue(cov["covered"], cov["reason"])
+
+        _run_world(build)
+
+    def test_a_withdrawal_says_where_ways_went_unjudged(self):
+        """`withdraw` takes every review of every way, and a way below MERGE_DEPTH merges is
+        not judged: H, read in full, sits on MERGE_DEPTH + 1 reviewed integrations of L into
+        R's work. The withdrawal takes H's full review, and its answer says that ways at L
+        were not all judged and why, where a later `publish` could still find one."""
+
+        def build(w: World):
+            r = w.change(w.base, "R", {"R": "depth-r"})
+            covering = w.review(r)
+            below = r
+            for level in range(vv.MERGE_DEPTH + 1):
+                below = w.change(below, f"T{level}", {f"T{level}": f"depth-{level}"}, w.base)
+                w.review(below, integration=covering)
+            h = below
+            full = w.review(h)
+            # The rule's own calls: the harness's judgement of a withdrawal searches every
+            # set of marks, which does not end on a world this deep.
+            w.send(h)
+            w.server.add_pull(h)
+            published = vs.publish(str(w.dev), h, w.server, machine="desktop")
+            self.assertEqual(published["outcome"], "published", published["reason"])
+            answer = vs.withdraw(str(w.dev), h, "the read was wrong", w.server, machine="desktop")
+            self.assertEqual((answer["outcome"], answer["marked"]), ("withdrawn", [full]), answer["reason"])
+            self.assertIn(f"ways at base {w.base[:12]} were not all judged", answer["reason"])
+            self.assertIn(f"merge recursion exceeded MERGE_DEPTH ({vv.MERGE_DEPTH})", answer["reason"])
 
         _run_world(build)
 

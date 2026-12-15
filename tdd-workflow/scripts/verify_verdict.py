@@ -1391,9 +1391,11 @@ def _reread_lineage(receipts: dict[str, _Receipt], r: _Receipt) -> list[str]:
 
 
 def _find_read_chain(
-    receipts: dict[str, _Receipt], start_tree: str, target_tree: str
+    receipts: dict[str, _Receipt], start_tree: str, target_tree: str, *, every: bool = False
 ) -> list[str] | None:
     """Shortest valid read chain of receipt IDs from start_tree to target_tree, or None.
+    With `every`, every link of any such chain: each receipt reached from start_tree that
+    reaches a READY end on target_tree (§8, "What it marks").
 
     Each node is a receipt; a re-read joins where the link it re-reads joins, and the
     chain names both (`_reread_lineage`). The lineages are read over every receipt, the
@@ -1408,6 +1410,7 @@ def _find_read_chain(
             lineages[rid] = lineage
     queue: deque[tuple[str, list[str]]] = deque()
     visited: set[str] = set()
+    follows: dict[str, list[str]] = {}  # each receipt reached, and those it follows (read with `every`)
     for rid in lineages:
         r = receipts[rid]
         if r.kind in ("full", "delta") and r.base == start_tree:
@@ -1416,15 +1419,28 @@ def _find_read_chain(
     while queue:
         prev_id, path = queue.popleft()
         prev = receipts[prev_id]
-        if prev.verdict == "READY" and prev.tree == target_tree:
+        if prev.verdict == "READY" and prev.tree == target_tree and not every:
             return path
         for rid in lineages:
-            if rid in visited:
+            if rid in visited and not every:
                 continue
             if any(_can_follow(prev, receipts[link]) for link in lineages[rid]):
-                visited.add(rid)
-                queue.append((rid, _dedup_preserve(path + lineages[rid])))
-    return None
+                follows.setdefault(rid, []).append(prev_id)
+                if rid not in visited:
+                    visited.add(rid)
+                    queue.append((rid, _dedup_preserve(path + lineages[rid])))
+    if not every:
+        return None
+    on_a_chain: set[str] = set()
+    back = [rid for rid in visited if receipts[rid].verdict == "READY" and receipts[rid].tree == target_tree]
+    while back:
+        rid = back.pop()
+        if rid not in on_a_chain:
+            on_a_chain.add(rid)
+            back.extend(follows.get(rid, []))
+    if not on_a_chain:
+        return None
+    return _dedup_preserve([link for rid in lineages if rid in on_a_chain for link in lineages[rid]])
 
 
 @dataclass(frozen=True)
@@ -1435,6 +1451,7 @@ class _Coverage:
     receipts: list[str]
     reason: str
     hit_depth_limit: bool = False
+    unjudged: tuple[str, ...] = ()  # with `every`: where a way may be missing, and why
 
     def to_public(self) -> dict:
         return {
@@ -1479,8 +1496,13 @@ def _covers_at(
     memo: dict[tuple[str, str], _Coverage],
     in_progress: set[tuple[str, str]],
     chain_cache: dict[tuple[str, str], list[str] | None],
+    *,
+    every: bool = False,
 ) -> _Coverage:
-    """Evaluate landing-v2.md §4 rules 1-3 for (commit, base)."""
+    """Evaluate landing-v2.md §4 rules 1-3 for (commit, base): the first way found answers.
+    With `every`, each "there is" is read as "every": the traversal goes on past the first
+    way, and the answer holds every review of every way, its every chain and integration
+    review (§8, "What it marks"). `publish` stops at the first; `withdraw` takes them all."""
     key = (commit, base)
     if key in memo:
         return memo[key]
@@ -1506,8 +1528,45 @@ def _covers_at(
     def find_chain(start_t: str, target_t: str) -> list[str] | None:
         ckey = (start_t, target_t)
         if ckey not in chain_cache:
-            chain_cache[ckey] = _find_read_chain(receipts, start_t, target_t)
+            chain_cache[ckey] = _find_read_chain(receipts, start_t, target_t, every=every)
         return chain_cache[ckey]
+
+    # With `every`: the ways found so far, every review of them, and what was not judged.
+    ways: list[_Coverage] = []
+    taken: list[str] = []
+    unjudged: list[str] = []
+
+    def found(cov: _Coverage) -> _Coverage | None:
+        """A way: the answer, unless every way is asked for."""
+        if not every:
+            memo[key] = cov
+            return cov
+        ways.append(cov)
+        taken.extend(rid for rid in cov.receipts if rid not in taken)
+        return None
+
+    def under(cov: _Coverage) -> _Coverage:
+        """The answer for a commit under it, whose unjudged parts are this one's too."""
+        unjudged.extend(part for part in cov.unjudged if part not in unjudged)
+        return cov
+
+    def no_further_way(res: _Coverage, *, remember: bool, failed: bool = False) -> _Coverage:
+        """`res`, or with `every` the ways found and every review of them. A way may be
+        missing where the traversal `failed` or hit the depth limit, and the answer says so."""
+        if not every:
+            if remember:
+                memo[key] = res
+            return res
+        if failed:
+            unjudged.append(f"at {commit[:12]}: {res.reason}")
+        if ways:
+            res = replace(
+                ways[0], receipts=list(taken), reason=f"{len(ways)} way(s), the first: {ways[0].reason}"
+            )
+        res = replace(res, unjudged=tuple(unjudged))
+        if remember:
+            memo[key] = res
+        return res
 
     in_progress.add(key)
     try:
@@ -1525,8 +1584,9 @@ def _covers_at(
                     else f"read chain from base: {', '.join(direct_chain)}"
                 ),
             )
-            memo[key] = cov
-            return cov
+            answer = found(cov)
+            if answer is not None:
+                return answer
 
         # Rule 1b: X is a strict ancestor of commit that is covered, with base(X) == base(commit).
         ok_log, ancestors = sandbox.ancestors_between(base, commit)
@@ -1534,7 +1594,7 @@ def _covers_at(
             msg = "failed to walk commits between base and head"
             if sandbox.has_shallow_file():
                 msg = f"shallow clone ({msg})"
-            return _not_covered(msg)
+            return no_further_way(_not_covered(msg), remember=False, failed=True)
 
         empty_fallback: _Coverage | None = None
         any_depth_limit = False
@@ -1549,8 +1609,8 @@ def _covers_at(
                 continue
             if sandbox.tree_of(anc_mb) != base_tree:
                 continue
-            cov_anc = _covers_at(
-                sandbox, receipts, anc_commit, anc_mb, depth, memo, in_progress, chain_cache
+            cov_anc = under(
+                _covers_at(sandbox, receipts, anc_commit, anc_mb, depth, memo, in_progress, chain_cache, every=every)
             )
             if cov_anc.hit_depth_limit:
                 any_depth_limit = True
@@ -1563,16 +1623,21 @@ def _covers_at(
                         receipts=_dedup_preserve(cov_anc.receipts + chain),
                         reason=f"read chain from covered ancestor {anc_commit[:12]}: {', '.join(chain)}",
                     )
-                    memo[key] = cov
-                    return cov
-                if empty_fallback is None:
-                    empty_fallback = _Coverage(
-                        covered=True,
-                        rule=1,
-                        how=cov_anc.how,
-                        receipts=list(cov_anc.receipts),
-                        reason=f"same tree and base as covered ancestor {anc_commit[:12]}",
-                    )
+                    answer = found(cov)
+                    if answer is not None:
+                        return answer
+                    continue
+                same_tree = _Coverage(
+                    covered=True,
+                    rule=1,
+                    how=cov_anc.how,
+                    receipts=list(cov_anc.receipts),
+                    reason=f"same tree and base as covered ancestor {anc_commit[:12]}",
+                )
+                if every:
+                    found(same_tree)
+                elif empty_fallback is None:
+                    empty_fallback = same_tree
 
         if empty_fallback is not None:
             memo[key] = empty_fallback
@@ -1582,9 +1647,13 @@ def _covers_at(
         parents = sandbox.parents_of(commit)
         if parents is not None and len(parents) == 2:
             if depth <= 0:
-                return _not_covered(
-                    f"merge recursion exceeded MERGE_DEPTH ({MERGE_DEPTH})",
-                    hit_depth_limit=True,
+                return no_further_way(
+                    _not_covered(
+                        f"merge recursion exceeded MERGE_DEPTH ({MERGE_DEPTH})",
+                        hit_depth_limit=True,
+                    ),
+                    remember=False,
+                    failed=True,
                 )
             p1, p2 = parents
             ok_p2, p2_on_main = sandbox.is_ancestor(p2, base)
@@ -1593,21 +1662,14 @@ def _covers_at(
                     "failed to check whether second parent is on main",
                     hit_depth_limit=any_depth_limit,
                 )
-                if not any_depth_limit:
-                    memo[key] = res
-                return res
+                return no_further_way(res, remember=not any_depth_limit, failed=True)
             if p2_on_main:
                 p1_mb = sandbox.unique_merge_base(p1, base)
                 if p1_mb is not None:
-                    cov_p1 = _covers_at(
-                        sandbox,
-                        receipts,
-                        p1,
-                        p1_mb,
-                        depth - 1,
-                        memo,
-                        in_progress,
-                        chain_cache,
+                    cov_p1 = under(
+                        _covers_at(
+                            sandbox, receipts, p1, p1_mb, depth - 1, memo, in_progress, chain_cache, every=every
+                        )
                     )
                     if cov_p1.hit_depth_limit:
                         any_depth_limit = True
@@ -1621,9 +1683,10 @@ def _covers_at(
                                 receipts=list(cov_p1.receipts),
                                 reason=f"clean merge of main {p2[:12]} into covered {p1[:12]}",
                             )
-                            memo[key] = cov
-                            return cov
-                        if ok_m and merged_tree is not None:
+                            answer = found(cov)
+                            if answer is not None:
+                                return answer
+                        elif ok_m and merged_tree is not None:
                             for rid in _integration_reviews(receipts, merged_tree, commit_tree):
                                 cov = _Coverage(
                                     covered=True,
@@ -1632,23 +1695,21 @@ def _covers_at(
                                     receipts=_dedup_preserve(cov_p1.receipts + [rid]),
                                     reason=f"integration receipt {rid} covers resolution of {p1[:12]} + {p2[:12]}",
                                 )
-                                memo[key] = cov
-                                return cov
+                                answer = found(cov)
+                                if answer is not None:
+                                    return answer
                             res = _not_covered(
                                 f"rule 3: merge {commit[:12]} differs from git's clean merge of "
                                 f"{p1[:12]} and {p2[:12]} and has no READY integration receipt",
                                 hit_depth_limit=any_depth_limit,
                             )
-                            if not any_depth_limit:
-                                memo[key] = res
-                            return res
-                        res = _not_covered(
-                            "git merge-tree failed (missing object or unrelated histories)",
-                            hit_depth_limit=any_depth_limit,
-                        )
-                        if not any_depth_limit:
-                            memo[key] = res
-                        return res
+                            return no_further_way(res, remember=not any_depth_limit)
+                        else:
+                            res = _not_covered(
+                                "git merge-tree failed (missing object or unrelated histories)",
+                                hit_depth_limit=any_depth_limit,
+                            )
+                            return no_further_way(res, remember=not any_depth_limit, failed=True)
 
         # Helpful diagnostic when a receipt ended on commit_tree from a different base tree.
         for rid, r in receipts.items():
@@ -1664,17 +1725,13 @@ def _covers_at(
                     f"{(r.base or '-')[:12]}, not base {base[:12]} (tree {base_tree[:12]})",
                     hit_depth_limit=any_depth_limit,
                 )
-                if not any_depth_limit:
-                    memo[key] = res
-                return res
+                return no_further_way(res, remember=not any_depth_limit)
 
         res = _not_covered(
             "rule 1: no read chain, clean merge of main, or reviewed integration covers commit",
             hit_depth_limit=any_depth_limit,
         )
-        if not any_depth_limit:
-            memo[key] = res
-        return res
+        return no_further_way(res, remember=not any_depth_limit)
     finally:
         in_progress.discard(key)
 
@@ -2745,6 +2802,7 @@ class _MarkCollection:
     kind: str  # "marked" | "no_changes" | "uncovered"
     receipt_ids: tuple[str, ...] = ()
     detail: str = ""
+    unjudged: tuple[str, ...] = ()  # where a way may be missing, and why
 
 
 @dataclass(frozen=True)
@@ -2755,7 +2813,7 @@ class _ReadbackResult:
     refusals: tuple[str, ...] = ()  # GitHub refused a failure put back over a success
 
 
-def _collect_receipts_to_mark(
+def _receipts_to_mark(
     sandbox: _Sandbox,
     common_dir: Path,
     commit: str,
@@ -2763,160 +2821,24 @@ def _collect_receipts_to_mark(
     *,
     machine: str,
 ) -> _MarkCollection:
-    """Identify every receipt `commit`'s coverage rests on in this clone (§8), computed as if
-    no review were marked: no marker counts, this commit's or another's ("Run again after a
-    cut, and in any order"); only the receipts this loop has taken are left out."""
-    marked: list[str] = []
-    excluded: set[str] = set()
-    first_skipped: list[str] = []
-
-    while True:
-        skipped: list[str] | None = first_skipped if not marked else None
-        receipts = {
-            rid: replace(r, withdrawn=rid in excluded)
-            for rid, r in _load_receipts(common_dir, machine=machine, skipped_origins=skipped).items()
-        }
-        cov = _evaluate_covers(sandbox, receipts, commit, base)
-        if not cov.covered:
-            if not marked:
-                detail = f"commit {commit[:12]} has no covering receipt in this clone ({cov.reason})"
-                if first_skipped:
-                    detail += f"; ignored receipts from other places: {', '.join(first_skipped)}"
-                return _MarkCollection(kind="uncovered", detail=detail)
-            return _MarkCollection(kind="marked", receipt_ids=tuple(marked))
-
-        if not cov.receipts:
-            if not marked:
-                return _MarkCollection(
-                    kind="no_changes",
-                    detail=f"commit {commit[:12]} is covered with no receipts (no changes from base)",
-                )
-            return _MarkCollection(kind="marked", receipt_ids=tuple(marked))
-
-        new_ids = [rid for rid in cov.receipts if rid not in excluded]
-        if not new_ids:
-            return _MarkCollection(kind="marked", receipt_ids=tuple(marked))
-        marked.extend(new_ids)
-        excluded.update(new_ids)
-
-
-def _continues(receipts: dict[str, _Receipt], prev: _Receipt, nxt: _Receipt) -> bool:
-    """Whether `nxt` continues `prev` in a course of reviews: it names `prev` and was
-    shown what changed since (a link of the read chain), or re-reads it (§4)."""
-    return nxt.predecessor == prev.id and (
-        _can_follow(prev, nxt) or _reread_lineage(receipts, nxt)[-2:-1] == [prev.id]
-    )
-
-
-@dataclass(frozen=True)
-class _CommitSet:
-    """Of one commit at one base, what a withdrawal takes besides what `covers` used, and
-    the commits under it its evidence starts from, each at its merge base with the base."""
-
-    ids: tuple[str, ...]
-    under: tuple[tuple[str, str], ...]
-    note: str | None = None
-
-
-def _commit_set(sandbox: _Sandbox, receipts: dict[str, _Receipt], commit: str, base: str) -> _CommitSet:
-    """Every course that ends READY on `commit`'s tree and starts where coverage at `base`
-    can start (§8, "What it marks"): a full review or a delta from the base's tree, or from
-    the tree of a commit above the base, whose merge base with the base has the base's tree
-    (where rule 1b starts a chain); and every integration review of a merge of the default
-    branch, from git's merge of its parents (rule 3). A course is followed by what each
-    review continues, never by trees: a second read of a change, continuing the same review
-    as the first, covers nothing once that review is marked, yet joins a later review by its
-    trees (the read of dd87f70, F2). One that starts on the commit's own tree shows no
-    change. The commits under it are those its evidence starts from: a commit above the
-    base where a course starts or that has its tree (rule 1b), and a merge's first parent
-    (rules 2 and 3)."""
-    commit_tree, base_tree = sandbox.tree_of(commit), sandbox.tree_of(base)
-    courses: list[list[_Receipt]] = []
-    for end in receipts.values():
-        if end.verdict != "READY" or end.tree != commit_tree:
-            continue
-        course = [end]
-        while course[0].predecessor in receipts:
-            prev = receipts[course[0].predecessor]
-            if prev in course or not _continues(receipts, prev, course[0]):
-                break
-            course.insert(0, prev)
-        courses.append(course)
-    # Where a course could start: a full review or a delta, as a read chain starts. Each
-    # start above the base, with the commits above the base that have that tree.
-    trees = {r.base for course in courses for r in course if r.kind in ("full", "delta")} | {commit_tree}
-    starts: dict[str | None, list[tuple[str, str]]] = {base_tree: []}
-    note = None
-    ok, ancestors = sandbox.ancestors_between(base, commit)
-    if not ok:
-        note = (
-            f"courses ending on {commit[:12]} that start above base {base[:12]} were not "
-            "judged (failed to walk the commits between them)"
+    """Every review of every way `commit` is covered at `base` in this clone (§8, "What it
+    marks"): `covers` that does not stop at the first way, with every review read as if
+    unmarked, this commit's or another's ("Run again after a cut, and in any order")."""
+    skipped: list[str] = []
+    receipts = _as_if_unmarked(_load_receipts(common_dir, machine=machine, skipped_origins=skipped))
+    cov = _covers_at(sandbox, receipts, commit, base, MERGE_DEPTH, {}, set(), {}, every=True)
+    if not cov.covered:
+        detail = f"commit {commit[:12]} has no covering receipt in this clone ({cov.reason})"
+        if skipped:
+            detail += f"; ignored receipts from other places: {', '.join(skipped)}"
+        return _MarkCollection(kind="uncovered", detail=detail, unjudged=cov.unjudged)
+    if not cov.receipts:
+        return _MarkCollection(
+            kind="no_changes",
+            detail=f"commit {commit[:12]} is covered with no receipts (no changes from base)",
+            unjudged=cov.unjudged,
         )
-    for anc_commit, anc_tree in ancestors:
-        if anc_commit != commit and anc_tree != base_tree and anc_tree in trees:
-            anc_mb = sandbox.unique_merge_base(anc_commit, base)
-            if anc_mb is not None and sandbox.tree_of(anc_mb) == base_tree:
-                starts.setdefault(anc_tree, []).append((anc_commit, anc_mb))
-    ids: list[str] = []
-    under: list[tuple[str, str]] = list(starts.get(commit_tree, []))
-    for course in courses:
-        first = next(
-            (i for i, r in enumerate(course)
-             if r.kind in ("full", "delta") and r.base in starts and r.base != commit_tree),
-            None,
-        )
-        if first is not None:
-            ids.extend(r.id for r in course[first:] if r.id not in ids)
-            under.extend(u for u in starts[course[first].base] if u not in under)
-    parents = sandbox.parents_of(commit)
-    if parents is not None and len(parents) == 2 and sandbox.is_ancestor(parents[1], base) == (True, True):
-        p1, p2 = parents
-        ok_m, _clean, merged_tree = sandbox.merge_two_parents(p1, p2)
-        if ok_m and merged_tree is not None and merged_tree != commit_tree:
-            ids.extend(rid for rid in _integration_reviews(receipts, merged_tree, commit_tree) if rid not in ids)
-        p1_mb = sandbox.unique_merge_base(p1, base)
-        if p1_mb is not None and (p1, p1_mb) not in under:
-            under.append((p1, p1_mb))
-    return _CommitSet(ids=tuple(ids), under=tuple(under), note=note)
-
-
-def _every_course(
-    sandbox: _Sandbox, receipts: dict[str, _Receipt], commit: str, bases: list[str], marked: list[str]
-) -> tuple[list[str], list[str]]:
-    """What a withdrawal takes besides `marked`, what `covers` used (§8, "What it marks"):
-    at each base, the commit's set (`_commit_set`); and, in turn, the set of each commit
-    under it its evidence starts from, where what the withdrawal takes leaves that commit
-    uncovered at its own merge base with the base, counted with no marks but these. A
-    commit under it that keeps a cover of its own keeps it. Taking more only uncovers
-    more, so it repeats until nothing more is taken, and the answer depends on no order.
-    `receipts` are read as if no review were marked. Returns the ids and the notes."""
-    sets: dict[tuple[str, str], _CommitSet] = {}
-
-    def set_of(key: tuple[str, str]) -> _CommitSet:
-        if key not in sets:
-            sets[key] = _commit_set(sandbox, receipts, *key)
-        return sets[key]
-
-    taken = list(marked)
-    entered = [(commit, base) for base in bases]
-    for key in entered:
-        taken.extend(rid for rid in set_of(key).ids if rid not in taken)
-    grew = True
-    while grew:
-        grew = False
-        now = {rid: replace(r, withdrawn=rid in taken) for rid, r in receipts.items()}
-        for key in list(entered):
-            for under in set_of(key).under:
-                if under in entered:
-                    continue
-                if _evaluate_covers(sandbox, now, *under).covered:
-                    continue
-                entered.append(under)
-                taken.extend(rid for rid in set_of(under).ids if rid not in taken)
-                grew = True
-    notes = _dedup_preserve([s.note for s in sets.values() if s.note])
-    return [rid for rid in taken if rid not in marked], notes
+    return _MarkCollection(kind="marked", receipt_ids=tuple(cov.receipts), unjudged=cov.unjudged)
 
 
 def _named_base(sandbox: _Sandbox, url: object, repo: str, head: str) -> tuple[str | None, str | None]:
@@ -3161,26 +3083,22 @@ def withdraw(
                 bases, base_notes = _bases_judged_at(sandbox, commit, base_res, statuses, repo)
                 if bases:
                     judged_at = _judged_at_line(bases)
-                # The union over those bases of what its coverage rests on and of every other
-                # course that ends on its tree, each computed as if no review were marked;
-                # uncovered only where no base covers it and no course ends on it.
+                # The union over those bases of every review of every way it is covered,
+                # each computed as if no review were marked; uncovered only where no base
+                # covers it.
                 to_mark: list[str] = []
                 details: list[str] = []
                 kinds: set[str] = set()
-                changed_at: list[str] = []  # the bases where it has changes: its courses count there
                 for base in bases:
-                    mc = _collect_receipts_to_mark(sandbox, common_dir, commit, base, machine=resolved_machine)
+                    mc = _receipts_to_mark(sandbox, common_dir, commit, base, machine=resolved_machine)
+                    base_notes.extend(
+                        f"ways at base {base[:12]} were not all judged ({part})" for part in mc.unjudged
+                    )
                     if mc.kind == "marked":
                         to_mark.extend(rid for rid in mc.receipt_ids if rid not in to_mark)
                     else:
                         kinds.add(mc.kind)
                         details.append(mc.detail if len(bases) == 1 else f"at base {base[:12]}: {mc.detail}")
-                    if mc.kind != "no_changes":
-                        changed_at.append(base)
-                unmarked = _as_if_unmarked(_load_receipts(common_dir, machine=resolved_machine))
-                courses, notes = _every_course(sandbox, unmarked, commit, changed_at, to_mark)
-                to_mark.extend(courses)
-                base_notes.extend(notes)
                 if not to_mark:
                     no_mark_detail = "; ".join([*details, *base_notes]) + ("" if bases else "; review is unmarked")
                     # None is owed only where the commit has no changes from every base it
