@@ -667,7 +667,12 @@ are those of the clone's hold files and of every hold the clone owes: a call tha
 there (`incomplete`, or `unread` on a server stop after its first post, in a clone that
 holds a review) owes one listing the receipts there, written or not, until a whole call
 of that commit ends; so a rule that writes no hold is red for the false success itself,
-not only for the missing file (`mo-server-cut` at ce4f598). `held` is an
+not only for the missing file. The owed hold carries the oracle's set for that commit's
+whole call too: a success that needs a review of that set, left before the call is run
+again, is red as Withdrawn (c) in the window (`withdrawn-c`), naming the review and the
+commit, since the hold lists every review of the clone and the false success is one on
+a review the whole call takes (`mo-server-cut` at ce4f598: A2 on A's review, which the
+rerun marks). That red falls inside `held`: the set lies within the hold's list. `held` is an
 answer only where that holds, and `withdrawn` comes first where a failure stands or the
 cover needs a marked review (`report`). After `incomplete` or `unread` with a hold, each
 open head the call read and the clone holds, green as the call read it, is judged at its

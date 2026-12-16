@@ -279,8 +279,9 @@ class World:
         # cut-off class runs with one object of its clone taken out (`withdraw_cut`).
         self.object_cut = None
         # Section 1, Held: the holds a clone owes, by clone and commit: the receipts there
-        # when a call of that commit stopped, whether or not the rule wrote the file, until
-        # a whole call of it ends. `publish` is judged against these as well as the files.
+        # when a call of that commit stopped, whether or not the rule wrote the file, and
+        # the set the whole call of it takes, until a whole call of it ends. `publish` is
+        # judged against these as well as the files.
         self.owed = defaultdict(dict)
         # Section 1, Ended: the harness writes a request's `reread` field wrongly as well as
         # rightly, drawn apart from the history.
@@ -1188,18 +1189,22 @@ class World:
 
     def owed_held(self, repo):
         """Every review a hold this clone owes lists (`owed`)."""
-        return set().union(*self.owed[self.home[repo]].values())
+        return set().union(*(receipts for receipts, _ in self.owed[self.home[repo]].values()))
+
+    def one_base(self, head):
+        """The one merge base of the head with R's default branch, or None where there are
+        several."""
+        bases = git(self.remote, "merge-base", "--all", self.server.tip, head).split()
+        return bases[0] if len(bases) == 1 else None
 
     def needs_held(self, repo, head, base=None, held=None):
         """Section 1, Held: whether the commit's cover here, at `base` (the merge base R
         names, when one), needs a review a standing hold in this clone lists (or `held`):
         covered with the clone's marks, and not with the held reviews as well."""
         held = self.held(repo) if held is None else held
+        base = base or self.one_base(head)
         if base is None:
-            bases = git(self.remote, "merge-base", "--all", self.server.tip, head).split()
-            if len(bases) != 1:
-                return False
-            base = bases[0]
+            return False
         if not held:
             return False
         marks = self.markers(repo)
@@ -1229,6 +1234,17 @@ class World:
                      else "the hold a stopped withdrawal there owes lists, no hold file standing")
             self.red(f"after publish, {head[:10]} keeps success the newest in "
                      f"{self.home[repo].name} on a review {which} ({outcome})", "held")
+        # Withdrawn (c) in the window: the success needs a review the whole call of a
+        # stopped withdrawal takes, before that call is run again (the false success the
+        # hold is there to refuse, whatever the hold lists besides).
+        for commit, (_, takes) in self.owed[self.home[repo]].items():
+            if self.needs_held(repo, head, base, takes):
+                rests = sorted(self.covering(repo, head, base or self.one_base(head),
+                                             self.markers(repo))[1] & takes)
+                self.red(f"after publish, {head[:10]} keeps success the newest in "
+                         f"{self.home[repo].name} on {', '.join(r[:10] for r in rests)}, "
+                         f"which the whole withdraw of {commit[:10]} takes, before that "
+                         f"withdrawal is run again ({outcome})", "withdrawn-c")
 
     def needs_withdrawn(self, repo, head):
         """Whether what the head lands is shown by this place's reviews only with a review
@@ -1933,7 +1949,7 @@ class World:
         if receipts and (stands or outcome == "incomplete" or (
                 outcome == "unread" and not marked
                 and self.stopped_by_server(events, actor, head))):
-            self.owed[self.home[repo]].setdefault(head, set(receipts))
+            self.owed[self.home[repo]].setdefault(head, (set(receipts), frozenset(needed)))
         elif whole:
             self.owed[self.home[repo]].pop(head, None)
         if outcome in ("incomplete", "unread") and after:
