@@ -59,7 +59,7 @@ PROPERTIES = {
                         # names reviews of the ways
     "writes",           # section 4: nothing is written into the clone but withdraw's marks
                         # and holds
-    "escaped",          # section 4: a server exception is answered, never let through
+    "escaped",          # section 4: a server exception or the rule's Unanswered is answered
     "held",             # section 1, Held (i)-(iii) and section 2's hold file: a stopped
                         # withdraw holds every review, nothing stays green on a held one,
                         # and only a whole call of the same commit ends the hold

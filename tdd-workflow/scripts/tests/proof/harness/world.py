@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import threading
+from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -277,6 +278,10 @@ class World:
         # The eleventh block's draw (generator.ELEVENTH): the first `withdraw` outside the
         # cut-off class runs with one object of its clone taken out (`withdraw_cut`).
         self.object_cut = None
+        # Section 1, Held: the holds a clone owes, by clone and commit: the receipts there
+        # when a call of that commit stopped, whether or not the rule wrote the file, until
+        # a whole call of it ends. `publish` is judged against these as well as the files.
+        self.owed = defaultdict(dict)
         # Section 1, Ended: the harness writes a request's `reread` field wrongly as well as
         # rightly, drawn apart from the history.
         self.label_rand = random.Random(f"labels/{self.label}")
@@ -784,15 +789,22 @@ class World:
         return found
 
     def ask(self, command, repo, *args, **kwargs):
-        """Call the rule on a clone. A server error it lets escape is red, answered as
-        `raised`. Section 4: no call writes into the clone but `withdraw`'s marker files."""
+        """Call the rule on a clone. A server error, or the rule's `Unanswered`, it lets
+        escape is red, answered as `raised`. Section 4: no call writes into the clone but `withdraw`'s marker files."""
         before = self.snapshot(repo)
         try:
             with self.caller():
                 answer = getattr(self.rule, command)(str(repo), *args, **kwargs)
-        except (Unread, NotFound, Refused) as exc:
-            self.red(f"{command} let the server's {type(exc).__name__} escape instead of "
-                     "answering", "escaped")
+        except Exception as exc:
+            # The server's errors, and the rule's own `Unanswered` (a question git did not
+            # answer, which section 1 makes a stop or a refusal): never an answer.
+            if isinstance(exc, (Unread, NotFound, Refused)):
+                what = f"the server's {type(exc).__name__}"
+            elif type(exc).__name__ == "Unanswered":
+                what = f"Unanswered ({exc})"
+            else:
+                raise
+            self.red(f"{command} let {what} escape instead of answering", "escaped")
             answer = dict(outcome="raised", posted=None, covered=None, how=None, receipts=[],
                           marked=[], failed=[], kept=[], not_judged=[], pointers={},
                           reason=repr(exc))
@@ -1174,11 +1186,15 @@ class World:
                 yield "what-is-refused", ("answered held, yet no standing hold in this clone "
                                           "lists a review its cover needs")
 
-    def needs_held(self, repo, head, base=None):
+    def owed_held(self, repo):
+        """Every review a hold this clone owes lists (`owed`)."""
+        return set().union(*self.owed[self.home[repo]].values())
+
+    def needs_held(self, repo, head, base=None, held=None):
         """Section 1, Held: whether the commit's cover here, at `base` (the merge base R
-        names, when one), needs a review a standing hold in this clone lists: covered with
-        the clone's marks, and not with the held reviews as well."""
-        held = self.held(repo)
+        names, when one), needs a review a standing hold in this clone lists (or `held`):
+        covered with the clone's marks, and not with the held reviews as well."""
+        held = self.held(repo) if held is None else held
         if base is None:
             bases = git(self.remote, "merge-base", "--all", self.server.tip, head).split()
             if len(bases) != 1:
@@ -1198,7 +1214,9 @@ class World:
         `unconfirmed` or `unread` for a request of the call that failed or was refused."""
         outcome = answer.get("outcome")
         status = self.server.newest(head)
-        if outcome == "raised" or status.get("state") != "success" or not self.held(repo):
+        # The holds that stand and those a stopped call owes though the rule wrote none.
+        held = self.held(repo) | self.owed_held(repo)
+        if outcome == "raised" or status.get("state") != "success" or not held:
             return
         mine = [e for e in events if e.actor == actor]
         if outcome in ("unconfirmed", "unread") and (
@@ -1206,9 +1224,11 @@ class World:
                 or (outcome == "unconfirmed" and unconfirmed_holds(events, actor))):
             return
         base = self.under(head, self.named_base(head, status))
-        if self.needs_held(repo, head, base):
+        if self.needs_held(repo, head, base, held):
+            which = ("a hold there lists" if self.needs_held(repo, head, base)
+                     else "the hold a stopped withdrawal there owes lists, no hold file standing")
             self.red(f"after publish, {head[:10]} keeps success the newest in "
-                     f"{self.home[repo].name} on a review a hold there lists ({outcome})", "held")
+                     f"{self.home[repo].name} on a review {which} ({outcome})", "held")
 
     def needs_withdrawn(self, repo, head):
         """Whether what the head lands is shown by this place's reviews only with a review
@@ -1908,6 +1928,14 @@ class World:
               and self.stopped_by_server(events, actor, head)):
             red("after the server left a read of its bases unanswered past its first post, "
                 "and no hold of it stands")
+        # The hold this call owes, written or not, once, as the file is; a whole call ends
+        # the one it owed.
+        if receipts and (stands or outcome == "incomplete" or (
+                outcome == "unread" and not marked
+                and self.stopped_by_server(events, actor, head))):
+            self.owed[self.home[repo]].setdefault(head, set(receipts))
+        elif whole:
+            self.owed[self.home[repo]].pop(head, None)
         if outcome in ("incomplete", "unread") and after:
             self.held_heads(repo, head, outcome, events, actor, seen, last)
         given = {e.commit for e in answered_posts(events, actor) if e.state == "pending"}

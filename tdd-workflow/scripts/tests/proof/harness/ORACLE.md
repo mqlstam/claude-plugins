@@ -189,7 +189,9 @@ the completion rule above judges it instead of the comparison.
 in the rule's place; the rule has no switch. A replacement whose old text is not
 found exactly once makes that mutation red by its name. A mutation is caught only
 by a world it turns red while the rule as it is keeps that world green; each has
-pinned worlds that must stay so, each naming the property its red must come from.
+pinned worlds that must stay so, each naming the property its red must come from. A
+pinned world is a fixed case, a seed, or, where the oracle cannot judge the world, a unit
+test (`unit:<id>`; see Depth, under the stopped withdrawal).
 `run.py --regressions --mutation all` holds them, in the proof workflow's mutations job
 beside the seed shards: red when a replacement does not apply exactly once, a mutation
 has no pinned world, a mutation is green on one of them or red there only for another
@@ -660,7 +662,12 @@ review. A hold a call made inside this one wrote or removed is that call's.
 
 **While a hold stands (`held`).** `publish` never ends with a success the newest on a
 commit covered here with the marks and not with the held reviews as well, at the base
-that success names, unless the answer is excused as for Withdrawn (c); `held` is an
+that success names, unless the answer is excused as for Withdrawn (c). The held reviews
+are those of the clone's hold files and of every hold the clone owes: a call that stopped
+there (`incomplete`, or `unread` on a server stop after its first post, in a clone that
+holds a review) owes one listing the receipts there, written or not, until a whole call
+of that commit ends; so a rule that writes no hold is red for the false success itself,
+not only for the missing file (`mo-server-cut` at ce4f598). `held` is an
 answer only where that holds, and `withdrawn` comes first where a failure stands or the
 cover needs a marked review (`report`). After `incomplete` or `unread` with a hold, each
 open head the call read and the clone holds, green as the call read it, is judged at its
@@ -708,6 +715,15 @@ all restored and checked byte for byte; a failed restore is an error of the worl
 `covers(X)` at each base the call was judged at is not covered or names only reviews it
 marked; and `publish-named-taken`, a `withdraw X` that ends `withdrawn` right after a
 `publish X` that published, in the same clone, marks every review that `publish` named.
+Section 6's `depth-by-route` and `depth-flag-kept` are pinned on unit tests, not on the
+harness's worlds (`unit:test_proof_witnesses...`, run in a process of their own with the
+mutant in the rule's place; `run.py`, `unit_problems`): the oracle's ways have no bound,
+so it cannot see MERGE_DEPTH, and a world deep enough to cross it (the builder's
+`dp-two-routes` and `dp-shallow-first`, 130 merges) is beyond its search of every set of
+marks. Those tests run the builder's worlds through `publish F` and `withdraw F` and hold
+the two properties above on what the rule answers, and nothing else, so that a mutant red
+there is red for that property; the words of each property in the failed assertion
+(`mutations.UNIT_WORDS`) name it.
 
 **Cut and restore.** `World.cut_history` makes a clone shallow at a main commit (every
 branch that does not reach it set to it, reflogs expired, `gc --prune=now`), and

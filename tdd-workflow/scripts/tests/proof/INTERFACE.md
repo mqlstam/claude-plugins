@@ -640,6 +640,11 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `held-heads-failed` | A stopped call gives `failure` where *Held* gives `pending`. (`mo-sibling-released`: the head could never be published again.) |
 | `publish-rereads-no-hold` | `publish`'s step 6 reads the marks again and not the holds. (`mo-race`.) |
 | `unread-writes-no-hold` | A `withdraw` whose server read of its bases fails after its first post writes no hold. (`mo-server-cut`: a `publish` before the rerun succeeded on a review the whole call takes.) |
+| `tree-by-its-id` | The tree a commit names is read as held whether or not this clone holds it. (`partial`, the `--filter=tree:0` reader: `publish` refused naming a full review that clone cannot make; the builder's work of 12-16, seed 31.) |
+| `stop-names-a-review` | A refusal on a judgement that stopped names the review the cure finds, as an answered "no" does. (`partial`, the same refusal.) |
+| `whole-fails-by-first-way` | A whole withdrawal fails a head another commit's hold holds up, where the first way `covers` finds, as if nothing were marked, needs a marked review. (`mo-shallow-then-whole-dated`: `withdraw X` failed G, which H's hold holds up.) |
+| `judged-nothing-here-withdrawn` | A `withdraw` that judged nothing of a commit this clone holds answers `withdrawn`. (`mo-shallow-then-whole-one-date`.) |
+| `publish-past-server-hold` | `publish` passes over a hold whose questions were all the server's. (`mo-server-cut`: `publish A2` before the rerun.) |
 
 ## 7. Running
 
