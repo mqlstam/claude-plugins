@@ -3,7 +3,7 @@
 import random
 
 from cases import (ADDITIONS, EIGHTH_PASS, FIFTH_PASS, FOURTH_PASS, NINTH_DRAWN, RULES_LOST,
-                   SEVENTH_PASS,
+                   SEVENTH_PASS, TENTH_DRAWN,
                    SIXTH_PASS,
                    THIRD_PASS, compact,
                    conflict, legacy, linear, movement, multi, ours, own_squash, partial,
@@ -245,7 +245,11 @@ FAMILIES = [
 # newest success names none, cut off with that success landing over its failure; the
 # read of bfca75d: a head on two successes naming two bases; the read of dd87f70: the
 # race of a cut-off withdrawal with another caller's success naming the head's merge base
-# now, after its failure and after its list read). Every world from 0 also
+# now, after its failure and after its list read); from 781 eight worlds of each tenth-pass
+# shape (withdraw-takes-decision.md: twin deltas on a commit a later delta continues, a
+# delta from an unreviewed commit, a squash of a chain joined by trees, a reviewed exact
+# revert, each drawing its choices), where a twinned delta's later delta also continues
+# the second read half the time (`World.twin_pointer`). Every world from 0 also
 # draws, apart from its history, its default branch's name, the repository's name, other
 # contexts' statuses and wrong labels; from 491 also the default branch's rules (RULES),
 # a skewed clock (SKEWED) and deltas and full reviews read twice (TWINS). From 741 the
@@ -254,7 +258,11 @@ FAMILIES = [
 SEVENTH = 673
 EIGHTH = SEVENTH + 2 * len(SEVENTH_PASS)
 NINTH = EIGHTH + 2 * len(EIGHTH_PASS)
-RANGE = range(0, NINTH + 2 * len(NINTH_DRAWN))
+TENTH = NINTH + 2 * len(NINTH_DRAWN)
+# Eight worlds of each tenth-pass shape: each draws two or three choices, and eight gave
+# every choice of every shape at least one world (named in SUITE-NOTES).
+TENTH_WORLDS = 8
+RANGE = range(0, TENTH + TENTH_WORLDS * len(TENTH_DRAWN))
 
 # Section 2: how often a world draws each kind of rules. Most are governed. Seeds before
 # 491 keep the governed repository the earlier runs built: the page and the mutations pin
@@ -334,9 +342,13 @@ def generate(w):
         w.open_doors()
         eighth = list(EIGHTH_PASS.values())
         family = eighth[(w.seed - EIGHTH) % len(eighth)]
-    else:
+    elif w.seed < TENTH:
         w.open_doors()
         family = NINTH_DRAWN[(w.seed - NINTH) % len(NINTH_DRAWN)]
+    else:
+        w.open_doors()
+        family = TENTH_DRAWN[(w.seed - TENTH) % len(TENTH_DRAWN)]
+        w.twin_pointer = random.Random(f"twin-pointer/{w.seed}")
     if w.seed >= RULES:
         kinds = GOVERNANCE
         if w.seed >= NINTH and family not in RULES_LOST:

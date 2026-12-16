@@ -1,7 +1,8 @@
 """The property suite (proof/) inside the unit run.
 
-Every fixed case is judged on verify_verdict.py as it is, with its renamed replay and, for
-the cut-off class, every cut of it, on both systems. The seed range and every mutation's
+Every fixed case is judged on verify_verdict.py as it is, with its renamed replay, its
+replay with other receipt ids and, for the cut-off class, every cut of it: on Linux every
+case, on macOS the cases whose behaviour the system decides (cases.SYSTEM). The seed range and every mutation's
 pinned worlds run in .github/workflows/tdd-workflow-proof.yml, the range in shards the
 runner plans; what those jobs' verdicts rest on, when their workflow runs them, its one
 verdict, and that section 6's list is the harness's, is held here."""
@@ -27,7 +28,7 @@ import generator  # noqa: E402
 import mutations  # noqa: E402
 import run  # noqa: E402
 import trigger  # noqa: E402
-from cases import CASES  # noqa: E402
+from cases import CASES, SYSTEM  # noqa: E402
 from oracle import PROPERTIES  # noqa: E402
 
 
@@ -43,8 +44,13 @@ class ProofSuiteTest(unittest.TestCase):
         run.isolate()
 
     def test_fixed_cases_hold_on_the_rule(self):
+        """Every fixed case on Linux; on macOS those whose behaviour the system decides
+        (cases.SYSTEM, each with its reason): the rest is the same Python on the same git
+        histories, judged on Linux."""
         rule = mutations.load(None)
         for name, build in CASES.items():
+            if sys.platform == "darwin" and name not in SYSTEM:
+                continue
             with self.subTest(case=name):
                 world = run.judge(name, build, rule, rename=True)
                 self.assertEqual([str(red) for red in world.problems], [])

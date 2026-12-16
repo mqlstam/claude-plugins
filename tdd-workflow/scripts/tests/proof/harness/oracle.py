@@ -4,7 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Optional
 
-from server import blobs, merge, tree
+from server import between, blobs, git, invoke, merge, tree
 
 
 @dataclass
@@ -54,6 +54,9 @@ PROPERTIES = {
     "what-is-refused",  # section 1, What is refused, and nothing else: answers by meaning
     "report",           # section 4: the answer says what the call wrote
     "renamed",          # section 2, Receipts: renaming the readers changes no answer
+    "order",            # section 1, Withdrawn (b): no order of receipt ids changes an answer
+    "one-traversal",    # section 1, Withdrawn (b): `covers` is covered only by a way, and
+                        # names reviews of the ways
     "writes",           # section 4: nothing is written into the clone but withdraw's marks
     "escaped",          # section 4: a server exception is answered, never let through
 }
@@ -163,6 +166,230 @@ def landing(repo, tip, head):
         p: (before.get(p), after.get(p)) for p in sorted(before.keys() | after.keys())
         if before.get(p) != after.get(p)
     })
+
+
+# The design's section 4: the recursion over first parents in rules 2 and 3 is bounded at
+# 64 merges (the unmerged branch's MERGE_DEPTH).
+MERGE_DEPTH = 64
+
+
+class Facts:
+    """What git says of the remote's commits, each asked once: a commit's tree, parents and
+    ancestry, the commits between a base and a commit, a unique merge base, and git's own
+    merge of two parents (conflict markers included). Commits never change, so neither do
+    the answers."""
+
+    def __init__(self, repo):
+        self.repo = repo
+        self.cache = {}
+
+    def ask(self, key, compute):
+        if key not in self.cache:
+            self.cache[key] = compute()
+        return self.cache[key]
+
+    def tree(self, commit):
+        return self.ask(("tree", commit), lambda: tree(self.repo, commit))
+
+    def parents(self, commit):
+        return self.ask(("parents", commit), lambda: git(
+            self.repo, "rev-list", "--parents", "-1", commit).split()[1:])
+
+    def is_ancestor(self, older, commit):
+        return self.ask(("ancestor", older, commit), lambda: invoke(
+            self.repo, "merge-base", "--is-ancestor", older, commit,
+            codes=(0, 1)).returncode == 0)
+
+    def between(self, base, commit):
+        return self.ask(("between", base, commit), lambda: between(self.repo, base, commit))
+
+    def merge_base(self, a, b):
+        """Their merge base when there is exactly one, else None."""
+        def compute():
+            bases = git(self.repo, "merge-base", "--all", a, b).split()
+            return bases[0] if len(bases) == 1 else None
+        return self.ask(("merge-base", a, b), compute)
+
+    def merged(self, left, right):
+        """The tree of git's own merge of two parents, and whether it was clean."""
+        def compute():
+            oid, conflicts = merge(self.repo, left, right)
+            return oid, not conflicts
+        return self.ask(("merged", left, right), compute)
+
+
+class Ways:
+    """Section 1, Withdrawn (b), and the design's section 4, written from the page: every
+    way a commit is covered at a base by one place's reviews, for any set of marks.
+
+    A read chain from tree a to tree b is a sequence of full or delta reviews, each starting
+    from the tree the one before it ended on, the first from a, the last ending READY on b;
+    after a link that ended NEEDS_FIX only a review that continued it follows (the pointer
+    selects, the trees decide), and a re-read (the same diff again, continuing a NEEDS_FIX)
+    stands in that link's own place, with it as its lineage: a lineage that holds a marked
+    review joins no chain. A chain may pass a tree more than once; between two equal trees
+    it is the empty one, with no review. A way at a base: by rule 1, one chain to the
+    commit's tree from the base's tree, or from the tree of a commit between the base and
+    the commit whose merge base with the base has the base's tree, with one way that commit
+    is covered there; by rule 2, a merge of two parents, the second under the base, whose
+    tree is git's own clean merge of them, with one way its first parent is covered at its
+    merge base with the base; by rule 3, as 2 where the tree is not that merge, with one
+    READY integration review from that merge's tree to the commit's. The reviews of a way
+    are the lineages of its chains' links and its integration reviews.
+
+    Built once for a pool of reviews (in the order made) and asked with a set of marks as
+    a bit mask of the pool (`live`, the reviews not marked)."""
+
+    def __init__(self, reviews, kinds, facts):
+        self.reviews = list(reviews)
+        self.facts = facts
+        self.bit = {r.id: 1 << i for i, r in enumerate(self.reviews)}
+        known = {r.id: r for r in self.reviews}
+        count = len(self.reviews)
+        self.all = (1 << count) - 1
+        # Each review's lineage (itself and, re-read by re-read, the link it stands in for,
+        # over every review of the place, marked or not), and that link.
+        self.lineage, self.root = [], []
+        for r in self.reviews:
+            mask, link = self.bit[r.id], r
+            while True:
+                earlier = known.get(link.continued)
+                if not (earlier and earlier.verdict == "NEEDS_FIX" and link.rereads(earlier)
+                        and not mask & self.bit[earlier.id]):
+                    break
+                mask |= self.bit[earlier.id]
+                link = earlier
+            self.lineage.append(mask)
+            self.root.append(link)
+        chainable = [kinds.get(r.id) in ("full", "delta") for r in self.reviews]
+        self.starting, self.ending = {}, {}
+        self.chainable = 0
+        for i, r in enumerate(self.reviews):
+            if not chainable[i]:
+                continue
+            self.chainable |= 1 << i
+            self.starting[r.base] = self.starting.get(r.base, 0) | 1 << i
+            if r.verdict == "READY":
+                self.ending[r.tree] = self.ending.get(r.tree, 0) | 1 << i
+        self.next, self.prev = [0] * count, [0] * count
+        for i, p in enumerate(self.reviews):
+            for j, q in enumerate(self.reviews):
+                if not (chainable[i] and chainable[j]) or q.base != p.tree:
+                    continue
+                if self.lineage[j] & 1 << i:
+                    continue  # a re-read of p stands in p's place, it does not follow it
+                if p.verdict == "NEEDS_FIX" and self.root[j].continued != p.id:
+                    continue  # after a NEEDS_FIX only a review that continued it
+                self.next[i] |= 1 << j
+                self.prev[j] |= 1 << i
+        self.integrations = [(1 << i, r.base, r.tree) for i, r in enumerate(self.reviews)
+                             if kinds.get(r.id) == "integration" and r.verdict == "READY"]
+
+    def mask(self, marks):
+        """The reviews not marked, as a bit mask."""
+        return self.all & ~sum(self.bit.get(rid, 0) for rid in set(marks))
+
+    def ids(self, mask):
+        return {r.id for i, r in enumerate(self.reviews) if mask & 1 << i}
+
+    @staticmethod
+    def closure(mask, edges, within):
+        reached, frontier = mask & within, mask & within
+        while frontier:
+            low = frontier & -frontier
+            frontier ^= low
+            new = edges[low.bit_length() - 1] & within & ~reached
+            reached |= new
+            frontier |= new
+        return reached
+
+    def chains(self, start, target, usable):
+        """Every review of every read chain from tree `start` to tree `target` (0 for the
+        empty chain between equal trees), or None when there is none."""
+        if start == target:
+            return 0
+        forward = self.closure(self.starting.get(start, 0), self.next, usable)
+        ends = forward & self.ending.get(target, 0)
+        if not ends:
+            return None
+        both = self.closure(ends, self.prev, forward)
+        mask = 0
+        while both:
+            low = both & -both
+            both ^= low
+            mask |= self.lineage[low.bit_length() - 1]
+        return mask
+
+    def usable(self, live):
+        """The reviews that can be links with the reviews of `live` unmarked: full and delta
+        reviews whose lineage holds no marked review."""
+        return sum(1 << i for i in range(len(self.reviews))
+                   if self.chainable & 1 << i and not self.lineage[i] & ~live)
+
+    def links(self, start, target, marks=()):
+        """The reviews of every read chain from tree `start` to tree `target` with `marks`
+        marked, or None when there is none."""
+        mask = self.chains(start, target, self.usable(self.mask(marks)))
+        return None if mask is None else self.ids(mask)
+
+    def at(self, commit, base, live):
+        """(covered, the reviews of every way) of `commit` at `base` with the reviews of
+        `live` unmarked."""
+        usable = self.usable(live)
+        memo, links = {}, {}
+
+        def chains(start, target):
+            if (start, target) not in links:
+                links[start, target] = self.chains(start, target, usable)
+            return links[start, target]
+
+        facts = self.facts
+
+        def ways(commit, base, depth):
+            key = (commit, base)
+            if key in memo:
+                return memo[key]
+            memo[key] = (False, 0)
+            if not facts.is_ancestor(base, commit):
+                return memo[key]
+            mine, origin = facts.tree(commit), facts.tree(base)
+            covered, mask = False, 0
+            # Rule 1, from the base's tree.
+            direct = chains(origin, mine)
+            if direct is not None:
+                covered, mask = True, mask | direct
+            # Rule 1, from a commit between the base and the commit that is covered at its
+            # merge base with the base, where that has the base's tree.
+            for under in facts.between(base, commit):
+                if under == commit:
+                    continue
+                chain = chains(facts.tree(under), mine)
+                if chain is None:
+                    continue
+                forked = facts.merge_base(under, base)
+                if forked is None or facts.tree(forked) != origin:
+                    continue
+                held, below = ways(under, forked, depth)
+                if held:
+                    covered, mask = True, mask | below | chain
+            # Rules 2 and 3: a merge of the default branch.
+            parents = facts.parents(commit)
+            if len(parents) == 2 and depth > 0 and facts.is_ancestor(parents[1], base):
+                forked = facts.merge_base(parents[0], base)
+                held, below = ways(parents[0], forked, depth - 1) if forked else (False, 0)
+                if held:
+                    merged, clean = facts.merged(*parents)
+                    if clean and merged == mine:
+                        covered, mask = True, mask | below
+                    else:
+                        read = sum(bit for bit, start, end in self.integrations
+                                   if bit & live and start == merged and end == mine)
+                        if read:
+                            covered, mask = True, mask | below | read
+            memo[key] = (covered, mask)
+            return memo[key]
+
+        return ways(commit, base, MERGE_DEPTH)
 
 
 def explain(missing):

@@ -211,14 +211,11 @@ showed that post); `withdrawn` only when a failure stands on the commit or its c
 needs a review withdrawn in that clone. Withdrawn (c) excuses a success left standing
 with `unconfirmed` or `unread` only when that meaning holds.
 
-**What a withdrawal withdraws** ((b)), from the world: the courses of reviews of that
-place that end on the tree of the commit or of a commit under it (links joined by
-their trees), and of those every review some evidence for what the commit shows over
-the merge base R names uses, round after round, with each re-read of a NEEDS_FIX among
-them. A course that ends on another tree was shown and ended READY apart: a head it
-covers keeps that cover. (b) judges open heads only; an earlier success a withdrawal
-took the evidence from is not red at a later publication. Since the eighth pass (b) is
-judged both ways; see there.
+**What a withdrawal withdraws** ((b)), from the world: every review of every way the
+commit is covered, with each re-read of a NEEDS_FIX among them (since the decision on
+what a withdrawal takes; see "One set of ways" below). (b) judges open heads only; an
+earlier success a withdrawal took the evidence from is not red at a later publication.
+Since the eighth pass (b) is judged both ways; see there.
 
 **Final, at the first read.** A `publish` whose first read shows a `failure` as the
 newest `verify/verdict` posts nothing.
@@ -301,16 +298,9 @@ covered with `needed` gone too. An open green head covered without `needed`, and
 named, failed or kept, is red ("left out of kept"). The oracle's withdrawn set after a
 `withdrawn` answer is `needed`, never only the reviews made in that call's place.
 
-`needed` is the commit's set as INTERFACE section 1 (b) words it, and it replaces "the
-courses that end on the tree of the commit or of a commit under it" above: every course
-of the place that ends on the commit's own tree, its integration review, and, where its
-evidence starts from a commit under it, that commit's set in turn. A commit under it
-counts when a root review of one of those courses starts from its tree; where the
-commit has no course of its own, when it has the commit's tree (nothing changed since);
-and where the commit has no course of its own or one of them is an integration review,
-when it is a parent of a merge between the base and the commit. A course on a tree under the commit
-that its evidence does not start from was shown apart and keeps its cover. Coverage the
-oracle tests a failed or kept head with is the same set (`rests_on`).
+`needed` is the commit's set as INTERFACE section 1 (b) words it (`World.takes`: every
+review of every way, "One set of ways" below). Coverage the oracle tests a failed or kept
+head with is the same ways with the marks (`World.covering`).
 
 **No success the gate can never take.** A head with several merge bases never lands
 through the gate, so where the clone can tell (its count from the base the server names
@@ -356,23 +346,12 @@ R names now (unless this clone can tell that the commit has several merge bases,
 `publish` judges nothing either) and at each base a `success` on it names (any poster's,
 read by the rule's own `verdict_base`; a named base that is not under the commit names
 nothing). `needed` is the union over those bases (`World.judged_at`). At each base B,
-what counts is structural (`World.counted_courses`): a course that ends on the commit's
-tree counts from its earliest link that starts at B's tree or at the tree of a commit
-above B (between B and the commit, with B's tree at its own merge base with B: where
-`covers`' rule 1b starts a chain; a commit a merge of main into the work left below B is
-not one), as `covers` can use it there; a course from anywhere else showed
-another change (a full review made at L showed L..H, not what H shows over A after a
-merge back moved its base to A), while a delta from A's tree counts at A, made before
-the merge back or after it. An integration review counts as it starts. A commit under
-the head that the counted part of a course starts from, or a merge's first parent, is
-judged in turn at its own merge base with B, as `covers` judges it (a clean merge of
-main rests on the first parent's review where that parent forked). The bases come
-from the server's statuses on the commit, never from the rule's marks. Of the courses
-counted at a base, each that some evidence for what the commit shows uses is taken
-whole: also a link whose change the commit no longer shows (one that reverted an earlier
-link), as `covers` used every link of it. (`off_base`, the
-reviews made before a merge back, by time, is left only where it was before: the
-refusal's shape, *What is refused*.)
+every review of every way the commit is covered there (`World.covering`, "One set of
+ways" below): a full review made at L showed L..H, not what H shows over A after a merge
+back moved its base to A, and is on no way at A, while a delta from A's tree is, made
+before the merge back or after it. The bases come from the server's statuses on the
+commit, never from the rule's marks. (`off_base`, the reviews made before a merge back,
+by time, is left only where it was before: the refusal's shape, *What is refused*.)
 
 **Afterwards, at the base a success names.** An open head other than the named commit
 is judged at the base named by the newest `success` on it that names one under it (a
@@ -380,7 +359,7 @@ is judged at the base named by the newest `success` on it that names one under i
 base R names now as it lands: `World.judged_open`, read from the statuses as they stood
 before the call (`World.before_call`, taken before `ask`), so the call's own `failure`
 or another poster's `success` landing during it moves no base. One judgment,
-`World.missing_at` (the reviews in the courses counted at that base), serves what a
+`World.covering` (whether the ways at that base hold with the marks), serves what a
 failed head must need, what an open head left out of `kept` keeps and what `kept` holds,
 by this place's reviews, as the rule can judge them; and the claim after a withdrawal
 (no open head keeps a success that needs a withdrawn review), by every place's: that
@@ -443,7 +422,7 @@ not drawn.
 L reviewed in full; main moves; M, a clean merge of main into P1; H on M reviewed as a
 delta from M's tree and as a delta continuing P1's review across the merge, in either
 order; published and withdrawn. P1 is below the base (its merge base with it is L), so
-the stray delta counts for nothing there and is not taken. `rd3-delta-across-merge`: the
+no way starts from the stray delta there and it is not taken. `rd3-delta-across-merge`: the
 stray delta is H's only review after P1's; `publish` refuses it, the named kind
 `delta-across-merge` (KINDS; `World.across_merge`: a link of a course ending on the
 head's tree starts at the tree of a commit between the base and the head that is below
@@ -510,42 +489,148 @@ it where the call reads the target's statuses after). Reached, by run: after the
 `rd4-after-list-L` (the success names the merge base now, where this clone's reviews do
 not cover G, and the call leaves it).
 
-**Every course on the commit's tree (F2).** `rd4-two-deltas`: two READY deltas of A..H
-continuing r0 (VERIFY's read run again); H's withdrawal takes both courses.
+**Every chain on the commit's tree (F2).** `rd4-two-deltas`: two READY deltas of A..H
+continuing r0 (VERIFY's read run again); H's withdrawal takes both chains.
 `rd4-two-deltas-stacked`: the same in a stack, then H's tree committed again on A
 reviewed in full again is refused, its twin delta withdrawn too. Drawn from 491 (TWINS,
 `World.twins`): a quarter of the READY deltas that continue a review are read twice.
 
-**What a withdrawal takes, one way (INTERFACE §1 (b) after the builder's probes at
-8803365).** `World.takes` gives every set a withdrawal may take. At each judged base
-(`used_at`): the loop of `covers`, one way at a time and every way it may go (a least set
-of unmarked parts of the counted courses whose evidence shows what the commit shows; a
-part runs from a link that starts where coverage can start to the course's end), until
-the commit is shown no more; the bases apart, then joined. To that (`in_turn`): every
-course that ends READY on the commit's own tree at each base where it has changes,
-integration reviews among them; then, again and again until nothing more is taken, every
-course of each commit under one taken that its evidence starts from (a commit above the
-base a part starts from or that has its tree, the first parent of a merge of the default
-branch), where what the withdrawal takes leaves it uncovered at its own merge base,
-counted with no marks but these. A commit under it that keeps a cover of its own keeps
-it, so where it is covered two ways the call may take either and never both. `chosen` is
-the set the call took, judged by what it wrote and answered and counted as withdrawn. A
-course that ended NEEDS_FIX on a tree counts nowhere (its re-read is a course of its
-own). Fixed cases: `rd4-twins-under-merge`, `rd4-twin-integrations`,
-`rd4-twins-under-course-from-above`, `rd4-reviewed-twice-under` (the builder's four
-probes) and `rd4-under-kept-cover`, `rd4-under-marked-earlier`, where what a mutant leaves
-out is on no course ending on the commit's tree (they kill `withdraw-undermarks` and
-`withdraw-counts-other-marks`, which the courses put back at the worlds they were pinned
-on before). Drawn from 491 (`World.full_twins`, its own stream): a quarter of the READY
-full reviews are made twice, so a commit under a withdrawn one can be covered two ways.
-A `withdraw` killed between two of its mark writes owes the next one only the marks it
-left: the markers taken off again leave what is pending (seed 568, a set of two twin full
-reviews, killed after the first: the head over the second stays covered, and the next
-`withdrawn` call keeps it).
+**A withdraw killed between its mark writes.** A `withdraw` killed between two of its
+mark writes owes the next one only the marks it left: the markers taken off again leave
+what is pending (seed 568, a set of two twin full reviews, killed after the first: the
+head over the second stays covered, and the next `withdrawn` call keeps it).
 
 **The refusal shape across a merge, and no wider (S2).** `rd4-stray-publish-only` and
 `rd4-nostray-publish-only`: H on M with the cure's delta from M, with and without the
 stray course; both published.
+
+## Added for the read of 01973fa (F2)
+
+**A post after the call's last read of a head (INTERFACE, Cut off, then run again).**
+`World.last_at`: where the call last read a head: on a head it posted on, its readback
+(its last read of the head's statuses after its first post there, or the call's end
+where a cut stopped it before that); on any other, the later of its last read of the
+head's statuses and of the list. A post at or after it came, for the call, after it: the
+call left the head as it last read it (`as_last_read`). Afterwards, `kept`, `left out of
+kept` and the `pointers` of a head not judged take each open head as the call last read
+it (a head it read nothing of as it stands now, judged from the statuses before the
+call; a head a `withdraw` made inside this one failed is that call's). The `report`
+check for `withdrawn` reads the call's last read of every commit it failed: `failure`
+the newest there, whatever lands after. `raced` records another caller's `success`
+after that read with what *Afterwards* gives for it (judged from the statuses as the
+call read them with it the newest); `standing` gives such a head's end as `("late",
+that)` where the `success` is the newest, and `differences` accepts exactly that: one
+end that `success` standing, the other what *Afterwards* gives for it. `contest` gains
+window "readback" (just after the caller's first read of the target that shows a
+`failure` the newest). Fixed cases `rd5-kept-race`, `rd5-kept-race-uncut` (on a head the
+call keeps, a colleague's success naming A, where G rests on the withdrawn delta, lands
+just after the list read) and `rd5-after-readback`, `rd5-after-readback-uncut` (just
+after the readback of H2's failure, a colleague's success naming L).
+
+## Added for the decision on what a withdrawal takes (withdraw-takes-decision.md)
+
+**One set of ways (INTERFACE §1 (b)).** `oracle.Ways`, built once over one place's
+reviews in the order made, answers for any marks (a bit mask of the reviews left live)
+whether a commit is covered at a base and the reviews of every way it is, written from
+the design's §4 and INTERFACE §1 (b), not from the rule. A read chain is a run of full
+and delta reviews joined by their trees, the first from the start tree, the last READY on
+the target: after a NEEDS_FIX link only a review that continued it follows; a re-read (the
+same trees, continuing a NEEDS_FIX) stands in that link's place with it as its lineage, and
+a lineage holding a marked review joins nothing; a chain may pass a tree twice; equal
+trees give the empty chain. The reviews of every chain between two trees are the
+lineages of the links reachable forward from the start and backward from a READY end.
+A way at a base: rule 1 from the base's tree, or from the tree of a commit between the
+base and the commit whose merge base with the base has the base's tree, with every way
+that commit is covered there; rule 2, a merge whose second parent is under the base and
+whose tree is git's clean merge, with every way its first parent is covered at its merge
+base with the base; rule 3, the same with a READY integration review from the merge's
+tree (conflict markers and all) to the commit's. The recursion through rules 2 and 3 is
+bounded at 64 merges (`MERGE_DEPTH`). `oracle.Facts` asks git each fact of the remote's
+commits once. `World.covering` is the one judgment: with no marks, what a withdrawal takes
+(`World.takes`, the union over the judged bases, with each re-read of a taken NEEDS_FIX);
+with marks, whether an open head or a failed one is covered without what was withdrawn.
+It replaces `counted_courses`, `course_list`, `course_level`, `used_at`, `in_turn`,
+`chosen`, `missing_at` and `rests_on`: nothing is chosen, so `takes` is one set.
+
+**The set.** A `withdrawn` answer marks exactly that set, and nothing outside it is ever
+marked (`nothing_more`).
+
+**Depends (the decision's property 2).** `World.depends`, by brute force over the place's
+reviews and the oracle's covered-or-not alone: a review the cover at a judged base
+depends on is one with which, in some state of the others (each marked or not), the
+commit is covered and without which it is not. `World.depended` reds a `withdrawn`
+answer that leaves one unmarked (`withdrawn-b`). It runs in the world as made (uncut, no
+cure, readers and ids as made) where the place holds at most 12 reviews (`DEPENDS`, 4096
+states); shapes `depends-judged`, `depends-too-many-reviews`. It needs no model of ways:
+the set's check and this one agree but in the decision's two corners (a reviewed exact
+revert, a re-read beside a delta continuing the same NEEDS_FIX), where the set is wider.
+
+**Order (property 3).** Every world without a mutation is also built with every receipt
+id's hex digits complemented (`World.reorder`, `COMPLEMENT`), which reverses the order of
+all of them. Its answers, with each receipt id read as the order it was made in
+(`run.by_review`), equal the world's: the outcomes of `covers`, `publish` and `withdraw`,
+`marked` review for review; which receipts `covers` and `publish` say they used is left
+out, as it names one way of several (property `order`). The replay is judged as a world
+of its own and its reds join the world's ("with other receipt ids"). On the rule at
+`01973fa` it is red where the twin kept depends on the ids (`rd5-twins-pointer-0`,
+`dz-twice-under-shift0-after1`), with no world pinned for it.
+
+**One traversal (property 4).** After every `publish`, where the head has one merge base
+with the tip, `covers` is asked there; where it answers covered, the oracle's ways with
+the clone's marks hold there too and every receipt it names is a review of them
+(`one-traversal`). Only that direction: a way the rule does not find is *What is
+refused*'s to judge, in the shapes the rule may refuse.
+
+**The fixed cases.** `FIX6_PASS`: the read of 01973fa's S1 (`rd5-squash-from`, `-twin`,
+`-twin-stacked`, `rd5-squash-again`: a squash covered by a chain joined by trees) and R1
+(`rd5-twins-pointer-0`/`-1`, `-again`: twins of A, H's delta continuing either); the
+decision's appendix (`dz-never-covered-under-merge`, `dz-dangling-own`, `-again`: a delta
+from an unreviewed commit stays, and covers H's tree on U once U is reviewed;
+`dz-loop-in-course`, `-from`: the reviewed revert's links are taken; `dz-twice-under-*`:
+A reviewed twice, with 0 to 3 reviews first shifting the ids and H's delta from A's tree
+or continuing either review; `dz-twice-under-fix`; `dz-twice-under-merge`);
+`dz-stands-apart` (A reviewed in full and published, H on A reviewed in full only:
+`withdraw H` takes H's review and A stays green); `dz-full-and-from-merge` (H read in full
+at main and as a delta from M, a clean merge covered by rule 2: rule 1 from the base
+holds, and the way from M is taken too). `rd4-reviewed-twice-under` and
+`rd4-under-kept-cover` now expect every review of A, of Y and X taken, and A and X refused.
+`reread-link-cut-then-publish`: `reread-link-withdrawn` with the commit under it published
+after each cut instead of the withdrawal run again; killed between its marker writes, the
+call leaves the link marked and the re-read not, and the re-read covers nothing alone
+(the pinned world of `reread-outlives-its-link`, now that a withdrawal takes the two
+together).
+
+**The mutations at ce4f598.** 64: `withdraw-takes-every-review-under` is gone; the
+builder's anchors bring `withdraw-keeps-one-of-two` (pinned on `rd4-twins-under-merge` and
+`dz-twice-under-merge`), `ways-by-pointer` (`rd5-squash-again`), `ways-first-chain-only`
+(`rd4-twins-under-course-from-above`, `rd4-two-deltas`), `ways-first-rule-only`
+(`dz-full-and-from-merge`) and `ways-through-uncovered` (`dz-dangling-own`,
+`dz-never-covered-under-merge`), and move the anchors of `withdraw-until-uncovered`
+(now also `rd4-two-deltas-stacked`), `withdraw-one-integration-review`,
+`withdraw-own-receipts`, `withdraw-undermarks`, `withdraw-counts-other-marks`,
+`withdraw-overmarks`, `withdraw-needs-receipt`, `integration-in-chain` and
+`rule3-no-base`. Rule 1a's every chain takes both reviews of A in
+`rd4-reviewed-twice-under`, and rule 1b through A takes both twins in
+`rd5-twins-pointer-1-again`, so neither world tells the decision's first two new forms
+apart (the builder's corrections).
+
+**Ways the rule did not judge.** Where `withdraw` could not judge every way at a base
+(past `MERGE_DEPTH`, or a walk, a second-parent check or a merge that failed), it takes
+what it judged and its reason says so; a world that reaches it has the shape
+`withdraw-ways-unjudged`.
+
+**Drawn (the tenth block, from 781).** Eight worlds of each of four shapes
+(`TENTH_DRAWN`), each drawing its choices: twins under a later delta (which twin H's delta
+continues, whether K is reviewed again and A2 published), a delta from an unreviewed
+commit (under a merge, or H's own, with or without U reviewed later), a squash of a chain
+joined by trees (twin reads, stacked, published again), a reviewed exact revert (H's
+delta continuing the revert's or from A2's tree). From 781 a twinned delta returns its
+second read half the time (`World.twin_pointer`, its own stream), so a later delta of the
+history continues it (shapes `twin-pointer-second`, `later-delta-on-twin`). Seeds before
+781 draw as before.
+
+**macOS.** The unit run judges every fixed case on Linux; on macOS only `cases.SYSTEM`,
+the cases whose behaviour the system decides, each with its reason.
 
 **Scope.** Mode 1 only: one-token files. Within-file clean merges, rename
 detection, submodules and multi-slot conflict regions are not modelled. Mode 2 is

@@ -259,13 +259,13 @@ class Report:
         return "\n".join(lines) + "\n"
 
 
-def exercise(name, build, rule, reader_shift=0, cut=None, cure=None):
+def exercise(name, build, rule, reader_shift=0, cut=None, cure=None, reorder=False):
     with tempfile.TemporaryDirectory(prefix="review-world-", dir="/tmp") as root:
         # Keep host-level attributes and configuration out of every baseline world.
         os.environ.update(HOME=root, XDG_CONFIG_HOME=str(Path(root) / ".config"))
         seed = name if isinstance(name, int) else 0
         world = World(Path(root), seed, rule, reader_shift=reader_shift, cut=cut, label=name,
-                      cure=cure)
+                      cure=cure, reorder=reorder)
         try:
             build(world)
         except CureMade:
@@ -275,15 +275,23 @@ def exercise(name, build, rule, reader_shift=0, cut=None, cure=None):
 
 def differences(uncut, cut):
     """Section 1, Cut off, then run again: what the rerun left that the uncut call did not.
-    Its one exception, the race the statuses cannot settle: on an open head another
-    caller's `success` raced the call, one end is the call's `failure` and the other that
-    `success` the newest, where *Afterwards* lets it stand (`World.standing`'s ends)."""
+    Its two exceptions, on an open head another caller's `success` landed on while a call
+    ran (`World.standing`'s ends): it raced the call, and one end is the call's `failure`,
+    the other that `success` the newest, where *Afterwards* lets it stand; or it landed
+    after the call's last read of the head, and one end is that `success` standing, the
+    other what *Afterwards* gives for it (a run that read it judged it so)."""
     (first, (verdicts, marks, ends)), (again, (verdicts2, marks2, ends2)) = uncut, cut
     found = []
     if first != again:
         found.append(f"answered {again} where the uncut call answered {first}")
+
+    def after(end, other):
+        return isinstance(end, tuple) and end[1] == other
+
     for commit_id in sorted(verdicts.keys() | verdicts2.keys()):
-        if {ends.get(commit_id), ends2.get(commit_id)} == {"failure", "success"}:
+        end, end2 = ends.get(commit_id), ends2.get(commit_id)
+        if {end, end2} == {"failure", "success"} or after(end, verdicts2.get(commit_id)) or (
+                after(end2, verdicts.get(commit_id))):
             continue
         if verdicts.get(commit_id) != verdicts2.get(commit_id):
             found.append(f"left {verdicts2.get(commit_id)!r} the newest verify/verdict on "
@@ -295,18 +303,46 @@ def differences(uncut, cut):
     return found
 
 
+def by_review(world):
+    """The world's answers with each receipt id read as the order it was made in, for the
+    replay with other ids. Which receipts `covers` and `publish` say they used is left out:
+    of several ways it names one, and which one may follow the ids (section 1, Withdrawn
+    (b): only what a withdrawal takes may not)."""
+    made = {rid: f"#{number}" for number, rid in enumerate(world.reviews)}
+    answers = []
+    for answer in world.outcomes:
+        if answer[0] == "withdraw":
+            marked = tuple(sorted(made.get(rid, rid) for rid in answer[4]))
+            answers.append((*answer[:4], marked, *answer[5:]))
+        else:
+            answers.append(answer[:-1])
+    return answers
+
+
+def changed(first, then):
+    if len(first) != len(then):
+        return f"{len(first)} answers became {len(then)}"
+    return next(f"{a} became {b}" for a, b in zip(first, then) if a != b)
+
+
 def judge(name, build, rule, *, rename, report=None):
-    """One world, its renamed replay, for the cut-off class every cut of it, and for the
-    cure class every refusal of publish that named a review, cured."""
+    """One world, its renamed replay and its replay with other receipt ids, for the cut-off
+    class every cut of it, and for the cure class every refusal of publish that named a
+    review, cured."""
     world = exercise(name, build, rule)
     if rename:
         renamed = exercise(name, build, rule, reader_shift=1)
         if renamed.outcomes != world.outcomes:
-            changed = next(f"{a} became {b}" for a, b in zip(world.outcomes, renamed.outcomes)
-                           if a != b) if len(world.outcomes) == len(renamed.outcomes) else (
-                f"{len(world.outcomes)} answers became {len(renamed.outcomes)}")
-            world.red("renaming readers changed covers/publish/withdraw outcomes: " + changed,
-                      "renamed")
+            world.red("renaming readers changed covers/publish/withdraw outcomes: "
+                      + changed(world.outcomes, renamed.outcomes), "renamed")
+        # Section 1, Withdrawn (b): the same world with every receipt id in the reverse
+        # order answers the same, review for review, and is judged as a world of its own.
+        reordered = exercise(name, build, rule, reorder=True)
+        if by_review(reordered) != by_review(world):
+            world.red("other receipt ids changed covers/publish/withdraw outcomes: "
+                      + changed(by_review(world), by_review(reordered)), "order")
+        for red in reordered.problems:
+            world.problems.append(Red(red.prop, f"with other receipt ids: {red.why}"))
     for cut in world.trace or ():
         method, occurrence, mode = cut
         label = (f"{world.subject}, before its request #{occurrence}" if method == "between"

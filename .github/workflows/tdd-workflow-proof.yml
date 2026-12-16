@@ -104,8 +104,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
-    # 3m50 at bfca75d (run 49252399723): twice that is 8.
-    timeout-minutes: 8
+    # 4m02 at 01973fa (run 49327314386): twice that is 9.
+    timeout-minutes: 9
     steps:
       # GitHub's own checkout, pinned to the commit of v7.0.1.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

@@ -213,9 +213,11 @@ MUTATIONS = {
          '            or prev.id in (nxt.covering_review, nxt.predecessor)\n'
          '            or (len(nxt.parents) == 2 and sandbox.tree_of(nxt.parents[0]) == prev.tree)\n'
          '        )\n'),
-        ('    receipts: dict[str, _Receipt], start_tree: str, target_tree: str\n'
+        ('    receipts: dict[str, _Receipt], start_tree: str, target_tree: str, *, every: bool = '
+         'False\n'
          ') -> list[str] | None:\n',
-         '    receipts: dict[str, _Receipt], start_tree: str, target_tree: str, sandbox=None\n'
+         '    receipts: dict[str, _Receipt], start_tree: str, target_tree: str, sandbox=None, *, '
+         'every: bool = False\n'
          ') -> list[str] | None:\n'),
         ('        if r.kind in ("full", "delta") and r.base == start_tree:\n',
          '        if (r.kind in ("full", "delta") and r.base == start_tree) or (\n'
@@ -225,8 +227,10 @@ MUTATIONS = {
          '        ):\n'),
         ("            if any(_can_follow(prev, receipts[link]) for link in lineages[rid]):\n",
          "            if any(_can_follow(prev, receipts[link], sandbox) for link in lineages[rid]):\n"),
-        ("            chain_cache[ckey] = _find_read_chain(receipts, start_t, target_t)\n",
-         "            chain_cache[ckey] = _find_read_chain(receipts, start_t, target_t, sandbox)\n"),
+        ('            chain_cache[ckey] = _find_read_chain(receipts, start_t, target_t, '
+         'every=every)\n',
+         '            chain_cache[ckey] = _find_read_chain(receipts, start_t, target_t, sandbox, '
+         'every=every)\n'),
     ],
     # Rule 3's match is one helper since e160075, used by `covers` and by `withdraw`: it is
     # handed the merge and its parents, and compares those instead of the tree.
@@ -240,10 +244,6 @@ MUTATIONS = {
          "commit_tree):\n",
          "                            for rid in _integration_reviews(receipts, merged_tree, "
          "commit_tree, commit, [p1, p2]):\n"),
-        ("            ids.extend(rid for rid in _integration_reviews(receipts, merged_tree, "
-         "commit_tree) if rid not in ids)\n",
-         "            ids.extend(rid for rid in _integration_reviews(receipts, merged_tree, "
-         "commit_tree, commit, [p1, p2]) if rid not in ids)\n"),
     ],
     "withdraw-by-ancestry": [
         (JUDGED_BY_COVERAGE,
@@ -312,48 +312,49 @@ MUTATIONS = {
          ""),
     ],
     "withdraw-needs-receipt": [
-        ("    # Step 1 (What it posts first): post failure on the named commit before any mark.\n",
-         "    if resolved_machine is None:\n"
+        ('    # Step 1 (What it posts first): post failure on the named commit before any mark.\n',
+         '    if resolved_machine is None:\n'
          '        return reply("refused", msg="missing machine identifier; no receipt read")\n'
-         "    with _Sandbox(common_dir) as sandbox:\n"
-         "        if not sandbox.is_commit(commit):\n"
+         '    with _Sandbox(common_dir) as sandbox:\n'
+         '        if not sandbox.is_commit(commit):\n'
          '            return reply("refused", msg=f"commit {commit[:12]} is not in this clone")\n'
-         "        try:\n"
-         "            needed_branch = server.default_branch()\n"
-         "        except Exception as exc:\n"
+         '        try:\n'
+         '            needed_branch = server.default_branch()\n'
+         '        except Exception as exc:\n'
          '            if _is_error(exc, "Unread"):\n'
          '                return reply("unread", msg=f"default_branch failed: {exc}")\n'
-         "            raise\n"
-         "        needed_base = _resolve_base_with_server(sandbox, needed_branch, commit, server)\n"
+         '            raise\n'
+         '        needed_base = _resolve_base_with_server(sandbox, needed_branch, commit, '
+         'server)\n'
          '        if needed_base.status == "unread":\n'
          '            return reply("unread", msg=needed_base.reason)\n'
          '        if needed_base.status != "ok" or needed_base.base is None:\n'
          '            return reply("refused", msg=needed_base.reason)\n'
-         "        needed = _collect_receipts_to_mark(\n"
-         "            sandbox, common_dir, commit, needed_base.base, machine=resolved_machine\n"
-         "        )\n"
+         '        needed = _receipts_to_mark(\n'
+         '            sandbox, common_dir, commit, needed_base.base, machine=resolved_machine\n'
+         '        )\n'
          '        if needed.kind != "marked":\n'
          '            return reply("refused", msg=needed.detail)\n'
-         "\n"
-         "    # Step 1 (What it posts first): post failure on the named commit before any mark.\n"),
+         '\n'
+         '    # Step 1 (What it posts first): post failure on the named commit before any mark.\n'),
     ],
     "withdraw-own-receipts": [
-        ("    hit_depth_limit: bool = False\n\n    def to_public(self) -> dict:\n",
-         "    hit_depth_limit: bool = False\n    own_receipts: tuple = ()\n\n"
-         "    def to_public(self) -> dict:\n"),
-        ("                receipts=list(direct_chain),\n",
-         "                receipts=list(direct_chain),\n"
-         "                own_receipts=tuple(direct_chain),\n"),
-        ("                        receipts=_dedup_preserve(cov_anc.receipts + chain),\n",
-         "                        receipts=_dedup_preserve(cov_anc.receipts + chain),\n"
-         "                        own_receipts=tuple(chain),\n"),
-        ("                                    receipts=_dedup_preserve(cov_p1.receipts + [rid]),\n",
-         "                                    receipts=_dedup_preserve(cov_p1.receipts + [rid]),\n"
-         "                                    own_receipts=(rid,),\n"),
-        ("        if not cov.receipts:\n            if not marked:\n",
-         "        if not cov.own_receipts:\n            if not marked:\n"),
-        ("        new_ids = [rid for rid in cov.receipts if rid not in excluded]\n",
-         "        new_ids = [rid for rid in cov.own_receipts if rid not in excluded]\n"),
+        ('    unjudged: tuple[str, ...] = ()  # with `every`: where a way may be missing, and '
+         'why\n',
+         '    unjudged: tuple[str, ...] = ()  # with `every`: where a way may be missing, and '
+         'why\n'
+         '    own_receipts: tuple = ()\n'),
+        ('                receipts=list(direct_chain),\n',
+         '                receipts=list(direct_chain),\n'
+         '                own_receipts=tuple(direct_chain),\n'),
+        ('                        receipts=_dedup_preserve(cov_anc.receipts + chain),\n',
+         '                        receipts=_dedup_preserve(cov_anc.receipts + chain),\n'
+         '                        own_receipts=tuple(chain),\n'),
+        ('                                    receipts=_dedup_preserve(cov_p1.receipts + [rid]),\n',
+         '                                    receipts=_dedup_preserve(cov_p1.receipts + [rid]),\n'
+         '                                    own_receipts=(rid,),\n'),
+        ('        taken.extend(rid for rid in cov.receipts if rid not in taken)\n',
+         '        taken.extend(rid for rid in cov.own_receipts if rid not in taken)\n'),
     ],
     "withdraw-reads-back-once": [
         ("        for attempt in range(1, WITHDRAW_POST_LIMIT + 1):\n",
@@ -540,10 +541,10 @@ def _here_answers(outcome):
 
 MUTATIONS.update({
     "withdraw-undermarks": [
-        ("        new_ids = [rid for rid in cov.receipts if rid not in excluded]\n",
-         "        named = {receipts[x].predecessor for x in cov.receipts if x in receipts}\n"
-         "        new_ids = [rid for rid in cov.receipts if rid not in excluded\n"
-         '                   and not (rid in named and receipts[rid].verdict == "READY")]\n'),
+        ('        taken.extend(rid for rid in cov.receipts if rid not in taken)\n',
+         '        named = {receipts[x].predecessor for x in cov.receipts if x in receipts}\n'
+         '        taken.extend(rid for rid in cov.receipts if rid not in taken\n'
+         '                     and not (rid in named and receipts[rid].verdict == "READY"))\n'),
     ],
     "since-judged-unconfirmed": [
         (_AFTER_POST_MARKED,
@@ -690,15 +691,21 @@ MUTATIONS.update({
     ],
     # Before 6f73626: other commits' marks count; this commit's own (a cut run) do not.
     "withdraw-counts-other-marks": [
-        ("            rid: replace(r, withdrawn=rid in excluded)\n",
-         "            rid: replace(r, withdrawn=rid in excluded or (r.withdrawn and (_read_json(\n"
-         '                common_dir / "verify-reviews" / f"{rid}.withdrawn.json") or {})'
-         '.get("commit") != commit))\n'),
+        ('    receipts = _as_if_unmarked(_load_receipts(common_dir, machine=machine, '
+         'skipped_origins=skipped))\n',
+         '    receipts = {\n'
+         '        rid: replace(r, withdrawn=r.withdrawn and (_read_json(\n'
+         '            common_dir / "verify-reviews" / f"{rid}.withdrawn.json") or '
+         '{}).get("commit") != commit)\n'
+         '        for rid, r in _load_receipts(common_dir, machine=machine, '
+         'skipped_origins=skipped).items()\n'
+         '    }\n'),
     ],
     "withdraw-overmarks": [
-        ("        new_ids = [rid for rid in cov.receipts if rid not in excluded]\n",
-         "        new_ids = [rid for rid in receipts if rid not in excluded\n"
-         "                   and not receipts[rid].withdrawn]\n"),
+        ('    return _MarkCollection(kind="marked", receipt_ids=tuple(cov.receipts), '
+         'unjudged=cov.unjudged)\n',
+         '    return _MarkCollection(kind="marked", receipt_ids=tuple(receipts), '
+         'unjudged=cov.unjudged)\n'),
     ],
     "withdraw-overfails": [
         ("                    if cov_unmarked.covered and not cov_current.covered:\n",
@@ -856,25 +863,70 @@ MUTATIONS.update({
     # The read of dd87f70, F2: `withdraw` marks what `covers` used until the commit is not
     # covered, and no other course that ends on its tree (the marking at dd87f70).
     "withdraw-until-uncovered": [
-        ("                courses, notes = _every_course(sandbox, unmarked, commit, changed_at, "
-         "to_mark)\n"
-         "                to_mark.extend(courses)\n"
-         "                base_notes.extend(notes)\n",
-         ""),
-    ],
-    # The builder's probe at 8803365 (A reviewed twice, H by a delta from A's tree): a commit
-    # under the named one is taken in turn whether or not it keeps a cover of its own.
-    "withdraw-takes-every-review-under": [
-        ("                if _evaluate_covers(sandbox, now, *under).covered:\n"
-         "                    continue\n",
-         ""),
+        ('    cov = _covers_at(sandbox, receipts, commit, base, MERGE_DEPTH, {}, set(), {}, '
+         'every=True)\n',
+         '    cov = _evaluate_covers(sandbox, receipts, commit, base)\n'
+         '    taken: list[str] = []\n'
+         '    while cov.covered and any(rid not in taken for rid in cov.receipts):\n'
+         '        taken.extend(rid for rid in cov.receipts if rid not in taken)\n'
+         '        now = {rid: replace(r, withdrawn=rid in taken) for rid, r in receipts.items()}\n'
+         '        cov = _evaluate_covers(sandbox, now, commit, base)\n'
+         '    if taken:\n'
+         '        cov = replace(cov, covered=True, receipts=taken)\n'),
     ],
     # The builder's probe at 8803365 (a merge reviewed twice as an integration review): only
     # the integration review `covers` used is marked.
     "withdraw-one-integration-review": [
-        ("            ids.extend(rid for rid in _integration_reviews(receipts, merged_tree, "
-         "commit_tree) if rid not in ids)\n",
-         "            pass\n"),
+        ('                            for rid in _integration_reviews(receipts, merged_tree, '
+         'commit_tree):\n',
+         '                            for rid in _integration_reviews(receipts, merged_tree, '
+         'commit_tree)[:1]:\n'),
+    ],
+    # withdraw-takes-decision.md: of two ways through a commit under the named one, one:
+    # the commit under it (the ancestor a rule-1b chain starts from, a merge's first parent)
+    # is judged to its first way only.
+    "withdraw-keeps-one-of-two": [
+        ('_covers_at(sandbox, receipts, anc_commit, anc_mb, depth, memo, in_progress, '
+         'chain_cache, every=every)',
+         '_covers_at(sandbox, receipts, anc_commit, anc_mb, depth, memo, in_progress, '
+         'chain_cache, every=False)'),
+        ('sandbox, receipts, p1, p1_mb, depth - 1, memo, in_progress, chain_cache, every=every',
+         'sandbox, receipts, p1, p1_mb, depth - 1, memo, in_progress, chain_cache, every=False'),
+    ],
+    # The read of 01973fa (R1, S1): a link of a way follows only the review it names; the
+    # walk back from the READY ends goes by pointers, never by trees.
+    "ways-by-pointer": [
+        ('                follows.setdefault(rid, []).append(prev_id)\n',
+         '                if any(receipts[link].predecessor == prev_id for link in '
+         'lineages[rid]):\n'
+         '                    follows.setdefault(rid, []).append(prev_id)\n'),
+    ],
+    # withdraw-takes-decision.md: one read chain per pair of trees, the first (shortest)
+    # the search meets.
+    "ways-first-chain-only": [
+        ('        if prev.verdict == "READY" and prev.tree == target_tree and not every:\n',
+         '        if prev.verdict == "READY" and prev.tree == target_tree:\n'),
+    ],
+    # withdraw-takes-decision.md: rule 1a holding, the ways of rules 1b, 2 and 3 are not
+    # collected.
+    "ways-first-rule-only": [
+        ('            answer = found(cov)\n'
+         '            if answer is not None:\n'
+         '                return answer\n'
+         '\n'
+         '        # Rule 1b:',
+         '            answer = found(cov)\n'
+         '            if answer is not None:\n'
+         '                return answer\n'
+         '            return no_further_way(cov, remember=True)\n'
+         '\n'
+         '        # Rule 1b:'),
+    ],
+    # The read of 01973fa, its first doubt: a chain from a commit that is not covered
+    # counts as a way (it over-takes).
+    "ways-through-uncovered": [
+        ('            if cov_anc.covered:\n',
+         '            if cov_anc.covered or every:\n'),
     ],
     # The read of dd87f70, S2 (the reader's rd4-no-chain-from-merge): `covers`' rule 1b
     # starts no chain at an ancestor that is a merge commit, so a head whose way on is the
@@ -928,8 +980,8 @@ WITNESSES = {
     "reread-closes-course": (("course-left-open", "claim"),),
     "reread-drops-the-rejected": ((8, "ended"),),
     "refused-post-unconfirmed": (("cut-publish", "report"),),
-    # As withdraw-counts-other-marks: the skipped review is on no course ending on the
-    # commit's tree, and the commit under it keeps a cover, so nothing takes it in turn.
+    # Y reviewed twice and X read two ways: the READY link a later link names is on every
+    # way through it, so leaving it out leaves X's other ways' reviews alone too.
     "withdraw-undermarks": (("rd4-under-kept-cover", "withdrawn-b"),),
     "since-judged-unconfirmed": (("withdraw-inside-publish", "withdrawn-c"),),
     "here-leaves-success": (("republish-marked", "withdrawn-c"),),
@@ -942,7 +994,9 @@ WITNESSES = {
     "several-bases-unchecked": (("several-bases", "gate-never-takes"),),
     "context-blind": (("other-context-newest", "final"),),
     "default-branch-main": (("withdraw", "what-is-refused"),),
-    "reread-outlives-its-link": (("reread-link-withdrawn", "withdrawn-b"),),
+    # A withdrawal takes the re-read with its link (withdraw-takes-decision.md, corner 2):
+    # only a kill between the two marker writes leaves the link marked and the re-read not.
+    "reread-outlives-its-link": (("reread-link-cut-then-publish", "ended"),),
     "cure-reviews-head": (("A", "cure"), ("reread-labels", "cure")),
     "success-names-no-base": (("A", "names-a-base"),),
     "names-main-tip": (("published-again-covered", "names-a-base"),),
@@ -953,8 +1007,6 @@ WITNESSES = {
                                       ("cure-settled-reread", "cure")),
     "cure-commit-off-head-only": (("cure-dirty-checkout", "cure"),),
     "cure-off-branch-head": (("cure-not-branch-head", "cure"),),
-    # On 8803365 the courses that end on the commit's tree put back what this mutant leaves
-    # out at withdraw-order; under the commit, on no such course, nothing does (the DA).
     "withdraw-counts-other-marks": (("rd4-under-marked-earlier", "withdrawn-b"),),
     "withdraw-overmarks": (("lane-withdraw", "withdrawn-b"),),
     "withdraw-overfails": (("lane-withdraw", "withdrawn-b"),),
@@ -969,9 +1021,20 @@ WITNESSES = {
     "open-head-oldest-named-base": (("rd3-two-named-bases", "withdrawn-b"),),
     "no-chain-from-merge": (("rd4-stray-publish-only", "what-is-refused"),),
     "readback-keeps-a-landed-success": (("rd3-contest-names-A", "withdrawn-a"),),
-    "withdraw-until-uncovered": (("rd4-two-deltas", "withdrawn-b"),),
-    "withdraw-takes-every-review-under": (("rd4-reviewed-twice-under", "withdrawn-b"),),
+    # withdraw-takes-decision.md, section 5, with the builder's corrections at ce4f598: rule
+    # 1a's every chain takes both reviews of A in rd4-reviewed-twice-under, and rule 1b
+    # through A both twins in rd5-twins-pointer-1-again, so neither tells these apart.
+    "withdraw-until-uncovered": (("rd4-two-deltas", "withdrawn-b"),
+                                 ("rd4-two-deltas-stacked", "withdrawn-b")),
     "withdraw-one-integration-review": (("rd4-twin-integrations", "withdrawn-b"),),
+    "withdraw-keeps-one-of-two": (("rd4-twins-under-merge", "withdrawn-b"),
+                                  ("dz-twice-under-merge", "withdrawn-b")),
+    "ways-by-pointer": (("rd5-squash-again", "withdrawn-b"),),
+    "ways-first-chain-only": (("rd4-twins-under-course-from-above", "withdrawn-b"),
+                              ("rd4-two-deltas", "withdrawn-b")),
+    "ways-first-rule-only": (("dz-full-and-from-merge", "withdrawn-b"),),
+    "ways-through-uncovered": (("dz-dangling-own", "withdrawn-b"),
+                               ("dz-never-covered-under-merge", "withdrawn-b")),
     "withdraw-at-named-bases-only": (("delta-moved", "withdrawn-b"),
                                      ("delta-moved-then-g", "withdrawn-b")),
     "withdraw-newest-success-only": (("older-success", "withdrawn-b"),

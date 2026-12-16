@@ -28,11 +28,13 @@ jobs:
         # witnesses run in tdd-workflow-proof.yml.
         include:
           - os: ubuntu-latest
-            # The slowest measured, 5m29 at dd87f70 (run 49281775573): twice that is 11.
-            timeout: 11
+            # The slowest measured, 6m06 at 01973fa (run 49327314154): twice that is 13.
+            timeout: 13
           - os: macos-latest
-            # 25m23 at dd87f70 (run 49281775573): twice that is 51.
-            timeout: 51
+            # An estimate until GitHub has run it: 7 minutes of the other tests plus the
+            # fixed cases the system decides (cases.SYSTEM; at 01973fa all fixed cases took
+            # 1562 s of 1988, job 151786586738). Set to twice the first measurement.
+            timeout: 30
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout }}
     steps:
