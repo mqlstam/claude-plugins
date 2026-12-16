@@ -270,6 +270,9 @@ class World:
         # commit does), and the last `publish` or `withdraw`, for the decision's property
         # "what `publish` named is taken".
         self.removed = set()
+        # The objects `remove_object` took out of a clone and `put_back` has not restored:
+        # only then can a clone that is neither partial nor shallow lack one (`lacks`).
+        self.taken_out = set()
         self.last_command = None
         # The kill class: the write the next `withdraw` is killed before (attempt), and how
         # many writes of markers and holds the last `withdraw` made.
@@ -388,6 +391,7 @@ class World:
         path = objects / oid[:2] / oid[2:]
         data = path.read_bytes()
         path.unlink()
+        self.taken_out.add(oid)
         assert invoke(clone, "cat-file", "-e", oid, codes=(0, 1, 128)).returncode, oid
         self.mark("object-removed")
         return path, oid, data
@@ -400,6 +404,7 @@ class World:
         if path.read_bytes() != data or invoke(self.home[repo], "cat-file", "-e", oid,
                                                 codes=(0, 1, 128)).returncode:
             raise RuntimeError(f"the object {oid} was not put back")
+        self.taken_out.discard(oid)
         self.mark("object-restored")
 
     def clone(self, *options):
@@ -1290,7 +1295,9 @@ class World:
             else:
                 kinds.add("copy-machine")
         lacking = self.lacks(repo, head)
-        if lacking:
+        if lacking in ("partial", "shallow"):
+            # Section 1, What is refused names these two; a whole clone an object was taken
+            # out of is refused only by what else holds (a hold, as the cut leaves).
             kinds.add(lacking)
         if self.several_bases(repo, head):
             kinds.add("several-bases")
@@ -1415,16 +1422,20 @@ class World:
         return local is None or local != len(between(self.remote, self.server.tip, head))
 
     def lacks(self, repo, head):
-        """`partial` or `shallow` when this clone is one and lacks an object the judgement
-        needs: a commit the head or a merge base reaches (the count is two whole walks, and
-        a walk needs every commit under it), or a tree or blob of a commit from the merge
-        base R names to the head or of a parent of one. None otherwise."""
+        """Whether this clone lacks an object the judgement needs: a commit the head or a
+        merge base reaches (the count is two whole walks, and a walk needs every commit
+        under it), or a tree or blob of a commit from the merge base R names to the head or
+        of a parent of one. `partial` or `shallow` when the clone is one, `whole` when it is
+        neither and an object was taken out of it (the eleventh block's cut,
+        `mo-missing-blob`); None when it lacks none."""
         clone = self.home[repo]
         if invoke(clone, "config", "--get", "remote.origin.promisor",
                   codes=(0, 1)).stdout.strip() == "true":
             kind = "partial"
         elif git(clone, "rev-parse", "--is-shallow-repository") == "true":
             kind = "shallow"
+        elif self.taken_out:
+            kind = "whole"
         else:
             return None
         bases = git(self.remote, "merge-base", "--all", self.server.tip, head).split()

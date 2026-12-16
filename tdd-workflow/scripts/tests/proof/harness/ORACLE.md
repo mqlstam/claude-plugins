@@ -339,7 +339,12 @@ the clone's objects alone, in an empty repository that borrows its object store,
 shallow file ends no walk and a missing parent fails one. A shallow or partial clone
 lacks what the judgement needs when it lacks any commit the head or a merge base reaches
 (two whole walks need every one), or a tree or blob of a commit from the merge base to
-the head or of a parent of one. The cases `shallow-side` and `shallow-side-whole` read
+the head or of a parent of one. A clone that is neither, with an object taken out and
+not yet put back (the eleventh block's cut, `mo-missing-blob`), lacks it the same way: a
+refusal there that names no review is one no review cures, and a withdrawal cannot judge
+a head that needs it; it is no kind of What is refused, where the hold the cut leaves
+refuses (seed 846: `publish` from a worktree of the cut clone refused naming none, the
+oracle having asked only partial and shallow clones). The cases `shallow-side` and `shallow-side-whole` read
 the skewed shape (dates equal) in a clone whose tracking ref was fetched one deep: cloned
 three deep it lacks the run from the tip back to L and its refusal is honest; cloned
 whole it holds every object, and `publish` posts.
