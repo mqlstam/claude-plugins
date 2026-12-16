@@ -30,13 +30,26 @@ import bounded  # noqa: E402  (the scripts directory, put on the path by the lin
 from server import NotFound as HarnessNotFound, Unread as HarnessUnread  # noqa: E402
 from world import World, commit as hcommit, edit as hedit  # noqa: E402
 from server import git as hgit, merge as hmerge, tree as htree  # noqa: E402
+from test_verify_stopped_withdrawal import checked_withdraw  # noqa: E402
 
 
 def _marks(w: World) -> set[str]:
     return {p.name[: -len(".withdrawn.json")] for p in (w.dev / ".git" / "verify-reviews").glob("*.withdrawn.json")}
 
 
-class RereadTest(unittest.TestCase):
+class _TwoProperties:
+    """Every whole `withdraw` of these worlds is held to the two properties of the bound:
+    what `publish` named is taken, and one mark at a time (stopped-withdrawal-decision.md
+    section 5; the oracle cannot see the bound, so a success the route counter gave is true
+    to it)."""
+
+    def setUp(self):
+        patcher = mock.patch.object(World, "withdraw", checked_withdraw(self))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class RereadTest(_TwoProperties, unittest.TestCase):
     def test_reread_settles_a_second_needs_fix(self):
         """F1: a re-read of a NEEDS_FIX joins the chain where that review joined, at any
         place in the course; it is one only by its trees, settles the one review it
@@ -203,7 +216,7 @@ def _markers(w: World) -> dict[str, dict]:
             for p in (w.dev / ".git" / "verify-reviews").glob("*.withdrawn.json")}
 
 
-class RunAgainTest(unittest.TestCase):
+class RunAgainTest(_TwoProperties, unittest.TestCase):
     def test_withdraw_run_again_marks_what_one_call_marks(self):
         """A marker names the commit whose withdrawal wrote it, and `withdraw` of a commit
         computes what to mark as if no review were marked: run again after its process ended
@@ -330,7 +343,7 @@ class RunAgainTest(unittest.TestCase):
                 self.assertEqual([str(red) for red in w.problems], [])
 
 
-class WithdrawAtNamedBasesTest(unittest.TestCase):
+class WithdrawAtNamedBasesTest(_TwoProperties, unittest.TestCase):
     def test_withdraw_judges_at_the_bases_its_successes_name(self):
         """`withdraw` judges the commit at the base GitHub names now and at each base a
         `success` on it names, and marks the union. A on L, H on A, a full review r of H at
@@ -427,16 +440,16 @@ def _one_traversal(test: unittest.TestCase, w: World, machine: str = "desktop") 
         for receipts in (loaded, vv._as_if_unmarked(loaded)):
             for head in commits:
                 for base in commits:
-                    if sandbox.is_ancestor(base, head) != (True, True):
+                    if not sandbox.is_ancestor(base, head):
                         continue
                     first = vv._evaluate_covers(sandbox, receipts, head, base)
-                    every = vv._covers_at(sandbox, receipts, head, base, vv.MERGE_DEPTH, {}, set(), {}, every=True)
+                    every = vv._covers_at(sandbox, receipts, head, base, {}, set(), {}, every=True)
                     where = f"{head[:12]} at {base[:12]}: {first.reason} / {every.reason}"
                     test.assertEqual(first.covered, every.covered, where)
                     test.assertLessEqual(set(first.receipts), set(every.receipts), where)
 
 
-class EveryWayTest(unittest.TestCase):
+class EveryWayTest(_TwoProperties, unittest.TestCase):
     """At each base it judges, `withdraw` takes every review of every way the commit is
     covered there, each review read as unmarked, and nothing else (landing-v2.md section 8,
     "What it marks"; INTERFACE section 1 (b); withdraw-takes-decision.md). A read chain joins
@@ -612,7 +625,7 @@ class EveryWayTest(unittest.TestCase):
         self.assertEqual([str(red) for red in w.problems], [])
 
 
-class UnderItTest(unittest.TestCase):
+class UnderItTest(_TwoProperties, unittest.TestCase):
     """A way goes down through the commits under the named one: a chain from a covered
     commit above the base (rule 1b), a merge's first parent (rules 2 and 3), each with every
     way that commit is covered. So a withdrawal takes what any of them used, and a review no
@@ -810,7 +823,7 @@ class UnderItTest(unittest.TestCase):
         self.assertEqual([str(red) for red in w.problems], [])
 
 
-class OpenHeadAtItsNamedBaseTest(unittest.TestCase):
+class OpenHeadAtItsNamedBaseTest(_TwoProperties, unittest.TestCase):
     def test_an_open_head_is_judged_where_its_success_was_judged(self):
         """A `success` is true or false at the base it names: `withdraw` judges a green open
         head at the base its newest `success` names. G, H's tree committed on the hotfix
@@ -1007,7 +1020,7 @@ class OpenHeadAtItsNamedBaseTest(unittest.TestCase):
         _run_world(flow, rule=vs)
 
 
-class ReadbackFightsEverySuccessTest(unittest.TestCase):
+class ReadbackFightsEverySuccessTest(_TwoProperties, unittest.TestCase):
     def test_a_success_over_the_calls_failure_is_fought(self):
         """Once the call has posted on a commit, no later read decides that a `success` on
         it may stand: the readback posts `failure` again over every `success` it finds on a
@@ -1105,7 +1118,7 @@ class _Between:
         return request
 
 
-class PublishSeesWithdrawalTest(unittest.TestCase):
+class PublishSeesWithdrawalTest(_TwoProperties, unittest.TestCase):
     def test_publish_sees_a_withdrawal_made_in_this_clone(self):
         """F2: a `withdraw` of another commit resting on the same review, run in the same clone
         at each point between two requests of `publish`: when both have ended, the head has no
@@ -2072,80 +2085,6 @@ class LinkedWorktreeTest(unittest.TestCase):
 
         w = None
         _run_world(flow)
-
-
-class DepthLimitTest(unittest.TestCase):
-    def test_depth_limit_on_one_path_leaves_another_open(self):
-        """The reader's doubt on MERGE_DEPTH: a commit first reached at the end of a long run
-        of merges, where its answer depends on the limit, is answered again on a shorter
-        path. Real depth: a run of MERGE_DEPTH - 2 reviewed integrations under A.
-
-        F has two read routes, M (older) and M2. Through M, P sits two merges deeper than
-        through M2; at that depth A is past the limit, so C falls to its rule-3 refusal.
-        Through M2 everything is within the limit and F is covered."""
-
-        def build(w: World):
-            seconds = iter(range(10_000))
-
-            def at_next_second():
-                # The rule reads ancestors oldest first; the dates put M before M2.
-                os.environ["GIT_COMMITTER_DATE"] = f"@{981_173_106 + next(seconds)} +0000"
-
-            def change(parent, subject, *others):
-                at_next_second()
-                return w.change(parent, subject, {subject: f"token-{subject}"}, *others)
-
-            r = change(w.base, "R")
-            covering = w.review(r)
-            below = r
-            for level in range(vv.MERGE_DEPTH - 2):
-                below = change(below, f"T{level}", w.base)
-                w.review(below, integration=covering)
-            a = below
-            q = change(a, "Q")
-            w.review(q)
-            c = change(q, "C", w.base)  # differs from the clean merge, no integration review
-            w.review(c, start=a)
-            p = change(c, "P", w.base)
-            w.review(p, integration=covering)
-            m = change(change(p, "M1", w.base), "M", w.base)
-            m2 = change(p, "M2", w.base)
-            w.review(m2, integration=covering)
-            f = change(m, "F", m2)
-            w.review(f, start=m)
-            w.review(f, start=m2)
-            cov = vs.covers(str(w.dev), f, w.base, machine="desktop")
-            self.assertTrue(cov["covered"], cov["reason"])
-
-        _run_world(build)
-
-    def test_a_withdrawal_says_where_ways_went_unjudged(self):
-        """`withdraw` takes every review of every way, and a way below MERGE_DEPTH merges is
-        not judged: H, read in full, sits on MERGE_DEPTH + 1 reviewed integrations of L into
-        R's work. The withdrawal takes H's full review, and its answer says that ways at L
-        were not all judged and why, where a later `publish` could still find one."""
-
-        def build(w: World):
-            r = w.change(w.base, "R", {"R": "depth-r"})
-            covering = w.review(r)
-            below = r
-            for level in range(vv.MERGE_DEPTH + 1):
-                below = w.change(below, f"T{level}", {f"T{level}": f"depth-{level}"}, w.base)
-                w.review(below, integration=covering)
-            h = below
-            full = w.review(h)
-            # The rule's own calls: the harness's judgement of a withdrawal searches every
-            # set of marks, which does not end on a world this deep.
-            w.send(h)
-            w.server.add_pull(h)
-            published = vs.publish(str(w.dev), h, w.server, machine="desktop")
-            self.assertEqual(published["outcome"], "published", published["reason"])
-            answer = vs.withdraw(str(w.dev), h, "the read was wrong", w.server, machine="desktop")
-            self.assertEqual((answer["outcome"], answer["marked"]), ("withdrawn", [full]), answer["reason"])
-            self.assertIn(f"ways at base {w.base[:12]} were not all judged", answer["reason"])
-            self.assertIn(f"merge recursion exceeded MERGE_DEPTH ({vv.MERGE_DEPTH})", answer["reason"])
-
-        _run_world(build)
 
 
 if __name__ == "__main__":
