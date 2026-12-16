@@ -68,8 +68,9 @@ kinds from the world it built, never from the rule's reason: `copy-review`,
 `copy-clone` or `copy-machine` when the evidence needs reviews made at another place
 (a git-cloned clone holding copied receipts, a directory copy of a clone, the same
 path on another machine label); `receipt-1.22.1` when it needs a receipt written
-without a place; `partial` or `shallow` when the publishing clone is one and lacks
-an object the judgement needs (a commit from the merge base R names to the head, a
+without a place; `partial`, `shallow` or `object-gone` when the publishing clone is
+partial, shallow, or a clone with an object taken out, and lacks an object the judgement
+needs (a commit from the merge base R names to the head, a
 parent of one, or a tree or blob of any of them, read without fetching); `rebase`,
 `soft-reset` or `squash-after-merge` when the generator rebased or squashed the head
 after its review. The list is closed
@@ -341,10 +342,11 @@ lacks what the judgement needs when it lacks any commit the head or a merge base
 (two whole walks need every one), or a tree or blob of a commit from the merge base to
 the head or of a parent of one. A clone that is neither, with an object taken out and
 not yet put back (the eleventh block's cut, `mo-missing-blob`), lacks it the same way: a
-refusal there that names no review is one no review cures, and a withdrawal cannot judge
-a head that needs it; it is no kind of What is refused, where the hold the cut leaves
-refuses (seed 846: `publish` from a worktree of the cut clone refused naming none, the
-oracle having asked only partial and shallow clones). The cases `shallow-side` and `shallow-side-whole` read
+refusal there that names no review is one no review cures, a withdrawal cannot judge a
+head that needs it, and the refusal is of the kind `object-gone`, whether or not a hold
+stands (INTERFACE section 1, What is refused, since the design's edit of 12-16; seed
+846: `publish` from a worktree of the cut clone refused naming none, the oracle having
+asked only partial and shallow clones). The cases `shallow-side` and `shallow-side-whole` read
 the skewed shape (dates equal) in a clone whose tracking ref was fetched one deep: cloned
 three deep it lacks the run from the tip back to L and its refusal is honest; cloned
 whole it holds every object, and `publish` posts.

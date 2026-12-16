@@ -1295,9 +1295,7 @@ class World:
             else:
                 kinds.add("copy-machine")
         lacking = self.lacks(repo, head)
-        if lacking in ("partial", "shallow"):
-            # Section 1, What is refused names these two; a whole clone an object was taken
-            # out of is refused only by what else holds (a hold, as the cut leaves).
+        if lacking:
             kinds.add(lacking)
         if self.several_bases(repo, head):
             kinds.add("several-bases")
@@ -1425,8 +1423,8 @@ class World:
         """Whether this clone lacks an object the judgement needs: a commit the head or a
         merge base reaches (the count is two whole walks, and a walk needs every commit
         under it), or a tree or blob of a commit from the merge base R names to the head or
-        of a parent of one. `partial` or `shallow` when the clone is one, `whole` when it is
-        neither and an object was taken out of it (the eleventh block's cut,
+        of a parent of one. `partial` or `shallow` when the clone is one, `object-gone` when
+        it is neither and an object was taken out of it (the eleventh block's cut,
         `mo-missing-blob`); None when it lacks none."""
         clone = self.home[repo]
         if invoke(clone, "config", "--get", "remote.origin.promisor",
@@ -1435,7 +1433,7 @@ class World:
         elif git(clone, "rev-parse", "--is-shallow-repository") == "true":
             kind = "shallow"
         elif self.taken_out:
-            kind = "whole"
+            kind = "object-gone"
         else:
             return None
         bases = git(self.remote, "merge-base", "--all", self.server.tip, head).split()

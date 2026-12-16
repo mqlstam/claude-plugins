@@ -281,7 +281,8 @@ Terms the sentence rests on (the product's, not the rule's):
   refuses such evidence
   only in shapes this page or the design names, and the harness counts each by its kind:
   a review made elsewhere (a copied review directory, a copied clone, a copied machine),
-  a partial or shallow clone that lacks an object the judgement needs, a head rebased or
+  a clone that lacks an object the judgement needs (partial, shallow, or with an object
+  gone), a head rebased or
   squashed after its review, a receipt of 1.22.1 without a place, a head with several
   merge bases against the default branch whose count the clone and the server disagree
   on (S3; the design's `publish` step 2), a delta that continues a review from before a

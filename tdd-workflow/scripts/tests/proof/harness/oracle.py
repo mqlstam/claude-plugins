@@ -80,6 +80,7 @@ KINDS = {
     "copy-machine",    # made elsewhere: the same path read on another machine
     "partial",         # a partial clone lacking an object the judgement needs
     "shallow",         # a shallow clone lacking an object the judgement needs
+    "object-gone",     # a clone neither, lacking an object taken out of it
     "rebase",              # the head rebased after its review
     "soft-reset",          # the head squashed after its review: reset onto main, recommitted
     "squash-after-merge",  # the head squashed after its review: a clean merge made one commit
