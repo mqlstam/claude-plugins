@@ -1274,31 +1274,28 @@ class World:
 
     def ways_of(self, place):
         """The oracle's ways over one place's reviews (`Ways`): those made in that clone on
-        that machine that state their place."""
+        that machine that state their place; with `place` None, every review of the world,
+        wherever it was made."""
         key = (place, len(self.reviews))
         if key not in self.built:
             self.built[key] = Ways([r for r in self.reviews.values()
-                                    if self.made[r.id] == place and r.id not in self.placeless],
+                                    if place is None or (self.made[r.id] == place
+                                                         and r.id not in self.placeless)],
                                    self.kinds, self.facts)
         return self.built[key]
 
     def covering(self, repo, commit, base, marks=()):
         """Section 1, Withdrawn (b): whether the commit is covered at `base` with `marks`
-        marked, and the reviews of every way, by this place's reviews (`repo`), or by any
-        one place's (`repo` None: the claim is the world's, each place's receipts apart, as
-        `covers` reads them). The one judgment of a commit: for what a withdrawal takes (no
-        marks), and for an open head, which a withdrawal fails where it is covered without
-        what was withdrawn and not with it."""
-        places = ([self.place(repo)] if repo is not None
-                  else sorted(set(self.made.values())))
-        covered, found = False, set()
-        for place in places:
-            ways = self.ways_of(place)
-            held, mask = ways.at(commit, base, ways.mask(marks))
-            if held:
-                covered = True
-                found |= ways.ids(mask)
-        return covered, found
+        marked, and the reviews of every way, by this place's reviews (`repo`), as `covers`
+        reads them; or, with `repo` None, by every review of the world wherever it was made
+        (the claim after a withdrawal is the world's: a success that a chain through a
+        withdrawn review alone made true is red, whichever clones its links were read in).
+        The one judgment of a commit: for what a withdrawal takes (no marks), and for an
+        open head, which a withdrawal fails where it is covered without what was withdrawn
+        and not with it."""
+        ways = self.ways_of(None if repo is None else self.place(repo))
+        held, mask = ways.at(commit, base, ways.mask(marks))
+        return held, ways.ids(mask) if held else set()
 
     def takes(self, repo, head, bases):
         """Section 1, Withdrawn (b), from the world: the one set the commit's withdrawal
