@@ -58,7 +58,17 @@ PROPERTIES = {
     "one-traversal",    # section 1, Withdrawn (b): `covers` is covered only by a way, and
                         # names reviews of the ways
     "writes",           # section 4: nothing is written into the clone but withdraw's marks
+                        # and holds
     "escaped",          # section 4: a server exception is answered, never let through
+    "held",             # section 1, Held (i)-(iii) and section 2's hold file: a stopped
+                        # withdraw holds every review, nothing stays green on a held one,
+                        # and only a whole call of the same commit ends the hold
+    "never-silent",     # section 1, Held (iv): every answer names the clone's standing
+                        # holds, and a hold's `pending` names its withdrawal and the cure
+    "one-mark",         # stopped-withdrawal-decision.md section 5: after `withdraw X`,
+                        # `covers(X)` with one review it took marked names only reviews it took
+    "publish-named-taken",  # the same section: `withdraw X` right after `publish X` marks
+                            # every review `publish` named
 }
 
 
@@ -76,7 +86,21 @@ KINDS = {
     "receipt-1.22.1",  # a receipt of 1.22.1, without a place
     "several-bases",   # several merge bases whose count the clone and the server disagree on
     "delta-across-merge",  # a delta continuing a review from before a merge of main into the work
+    "held",            # a cover that needs a review a standing hold lists (section 1, Held)
 }
+
+
+def hold_cure(commit):
+    """Section 4: a hold's `cure`, exactly, with the hold's full commit id."""
+    return (f"fetch the history (git fetch --unshallow origin, or git fetch origin {commit}), "
+            f"then run withdraw {commit} again and publish again each head it lists")
+
+
+def hold_pending(commit):
+    """Section 4: the description of the `pending` a hold posts, exactly (103 characters)."""
+    short = commit[:12]
+    return (f"withdrawal of {short} incomplete: fetch the history, run withdraw {short} again, "
+            "then publish")
 
 
 def evidence(reviews, withdrawn):

@@ -5,13 +5,15 @@ import json
 import os
 import random
 import re
+import subprocess
+import sys
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from oracle import (KINDS, PROPERTIES, Facts, Red, Review, Ways, answered_posts, contested,
-                    described, explain, final, given_failure, landing, posts_of,
-                    published_where, put_back_refused, refused_first, refused_report,
+                    described, explain, final, given_failure, hold_cure, hold_pending, landing,
+                    posts_of, published_where, put_back_refused, refused_first, refused_report,
                     rejected_left_out, shown, status_key, unconfirmed_holds)
 from server import (REFUSALS, NotFound, Refused, Server, Unread, between, blobs, exists, git,
                     invoke, merge, tree)
@@ -102,6 +104,12 @@ STEPS = {"git fetch origin": ("fetch", "-q", "origin"),
          "git remote set-head origin --auto": ("remote", "set-head", "origin", "--auto")}
 
 
+
+def has_tree(clone, commit):
+    """Whether the clone holds `commit` and its tree, which a review records."""
+    return not invoke(clone, "rev-parse", "--verify", "-q", commit + "^{tree}",
+                      codes=(0, 1, 128)).returncode
+
 # withdraw-takes-decision.md, property 2: the brute force judges every state of a place's
 # reviews, 2 to the count of them; 12 keeps a withdrawal under a second or so where the
 # decision ran it on about 14.
@@ -114,6 +122,75 @@ COMPLEMENT = str.maketrans("0123456789abcdef", "fedcba9876543210")
 class CureMade(BaseException):
     """A rebuild of the cure class ends once the review a refusal named is made and the
     same call judged again. A BaseException, so that no handler of the rule's takes it."""
+
+
+class Killed(BaseException):
+    """Section 1, Cut off, then run again: the process of a `withdraw` killed just before one
+    of its writes. A BaseException, so that no handler of the rule's takes it."""
+
+
+# A withdrawal's writes, as the process makes them: a marker or a hold file put in place
+# under its final name (by link, rename or an open that creates it) or a hold removed, in
+# a clone's `verify-reviews`. The kill class arms `KILL` with the world's root and the
+# number of the write to kill before; from then on every write there is killed too, as
+# nothing runs on in a killed process.
+FINAL = (".withdrawn.json", ".hold.json")
+KILL = {}
+WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+
+
+def _written(event, args):
+    """The path a write of the audit event `event` puts in place or removes, or None."""
+    if event in ("os.link", "os.rename"):
+        target = args[1]
+    elif event == "os.remove":
+        target = args[0]
+    elif event == "open" and (isinstance(args[2], int) and args[2] & WRITE_FLAGS
+                              or any(c in (args[1] or "") for c in "wax+")):
+        target = args[0]
+    else:
+        return None
+    try:
+        return os.fsdecode(os.fspath(target))
+    except TypeError:  # a file descriptor
+        return None
+
+
+def _audit(event, args):
+    if "roots" not in KILL:
+        return
+    path = _written(event, args)
+    if (path is None or not path.startswith(KILL["roots"])
+            or os.path.basename(os.path.dirname(path)) != "verify-reviews"):
+        return
+    seen = KILL["seen"]
+    if seen["tripped"]:
+        raise Killed(path)
+    if not path.endswith(FINAL):
+        return
+    seen["count"] += 1
+    if seen["count"] == KILL["at"]:
+        seen["tripped"] = True
+        raise Killed(path)
+
+
+@contextmanager
+def killed_at(root, number):
+    """Count a call's writes of markers and holds under `root` (`count`), and with `number`
+    kill its process (raise Killed) just before the write so numbered (1 for the first):
+    `tripped`. A call made inside it counts its own."""
+    if not KILL.get("installed"):
+        sys.addaudithook(_audit)
+        KILL["installed"] = True
+    previous = {key: KILL[key] for key in ("roots", "at", "seen") if key in KILL}
+    seen = dict(count=0, tripped=False)
+    KILL.update(roots=(str(root), os.path.realpath(root)), at=number, seen=seen)
+    try:
+        yield seen
+    finally:
+        for key in ("roots", "at", "seen"):
+            KILL.pop(key, None)
+        KILL.update(previous)
 
 
 class World:
@@ -188,6 +265,18 @@ class World:
         # other call writes into a clone).
         self.readers = {}
         self.written = set()
+        # The hold files `withdraw` calls removed (section 2: only a whole call of the same
+        # commit does), and the last `publish` or `withdraw`, for the decision's property
+        # "what `publish` named is taken".
+        self.removed = set()
+        self.last_command = None
+        # The kill class: the write the next `withdraw` is killed before (attempt), and how
+        # many writes of markers and holds the last `withdraw` made.
+        self.kill_next = None
+        self.call_writes = 0
+        # The eleventh block's draw (generator.ELEVENTH): the first `withdraw` outside the
+        # cut-off class runs with one object of its clone taken out (`withdraw_cut`).
+        self.object_cut = None
         # Section 1, Ended: the harness writes a request's `reread` field wrongly as well as
         # rightly, drawn apart from the history.
         self.label_rand = random.Random(f"labels/{self.label}")
@@ -252,6 +341,60 @@ class World:
 
     def mark(self, *names):
         self.shapes.update(names)
+
+    def cut_history(self, repo, at):
+        """stopped-withdrawal-decision.md section 5, a cut: the clone made shallow at `at`, a
+        commit of main, as `git clone --depth` leaves it: `at` read as having no parent and
+        every object that only the commits under it reach gone. A branch of the clone that
+        does not reach `at` is set to it first, and the reflogs are expired, so that nothing
+        keeps them. `restore_history` is its restore."""
+        clone = self.home[repo]
+        for line in git(clone, "for-each-ref", "--format=%(refname) %(objectname) %(objecttype)",
+                        "refs/heads", "refs/remotes").splitlines():
+            ref, oid, kind = line.split()
+            if kind == "commit" and invoke(clone, "merge-base", "--is-ancestor", at, oid,
+                                           codes=(0, 1)).returncode:
+                git(clone, "update-ref", ref, at)
+        (git_dir(clone) / "shallow").write_text(at + "\n")
+        git(clone, "reflog", "expire", "--expire=now", "--all")
+        git(clone, "gc", "-q", "--prune=now")
+        assert git(clone, "rev-parse", "--is-shallow-repository") == "true"
+        assert not exists(clone, self.base), "the clone still holds the first commit"
+        self.mark("history-cut")
+
+    def restore_history(self, repo):
+        """The cut's restore: the history fetched whole again (`git fetch --unshallow`)."""
+        git(self.home[repo], "fetch", "-q", "--unshallow", "origin")
+        self.mark("history-restored")
+
+    def remove_object(self, repo, oid):
+        """stopped-withdrawal-decision.md section 5, a cut: one object taken out of the
+        clone, its packs unpacked first so that it is a file of its own. Returns what
+        `put_back` puts back."""
+        clone = self.home[repo]
+        objects = git_dir(clone) / "objects"
+        for pack in sorted((objects / "pack").glob("*.pack")):
+            data = pack.read_bytes()
+            for sibling in pack.parent.glob(pack.stem + ".*"):
+                sibling.unlink()
+            subprocess.run(["git", "unpack-objects", "-q"], cwd=clone, input=data, check=True,
+                           capture_output=True, timeout=30)
+        path = objects / oid[:2] / oid[2:]
+        data = path.read_bytes()
+        path.unlink()
+        assert invoke(clone, "cat-file", "-e", oid, codes=(0, 1, 128)).returncode, oid
+        self.mark("object-removed")
+        return path, oid, data
+
+    def put_back(self, repo, removed):
+        """The restore of `remove_object`: the object's file as it was, byte for byte."""
+        path, oid, data = removed
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(data)
+        if path.read_bytes() != data or invoke(self.home[repo], "cat-file", "-e", oid,
+                                                codes=(0, 1, 128)).returncode:
+            raise RuntimeError(f"the object {oid} was not put back")
+        self.mark("object-restored")
 
     def clone(self, *options):
         dest = self.root / f"reader{len(self.clones)}"
@@ -500,11 +643,15 @@ class World:
         return self.verdict.verdict_base(status.get("target_url"), self.server.name, head)
 
     def gate(self, head):
-        """Section 1, Gate: why a squash landing of `head` does not happen now, or None. Only
-        a head whose newest verify/verdict is a success is held: the head and the tip must
-        have exactly one merge base (several is its own reason, never a moved base), and the
-        success must name it."""
+        """Section 1, Gate: why a squash landing of `head` does not happen now, or None. A
+        head whose newest verify/verdict is a hold's `pending` never lands (the gate takes
+        only a newest success); one whose newest is a success is held: the head and the tip
+        must have exactly one merge base (several is its own reason, never a moved base),
+        and the success must name it. The rest is main moving by other means."""
         status = self.server.newest(head)
+        if status.get("state") == "pending":
+            # Section 1, Gate: the required check passes only on a success.
+            return "pending"
         if status.get("state") != "success":
             return None
         bases = git(self.remote, "merge-base", "--all", self.server.tip, head).split()
@@ -652,15 +799,21 @@ class World:
         after = self.snapshot(repo)
         root = git_dir(self.home[repo])
         added = after.keys() - before.keys()
-        markers = {path for path in added if os.path.dirname(path) == "verify-reviews"
-                   and path.endswith(".withdrawn.json")}
+        gone = before.keys() - after.keys()
+
+        def own(path):
+            return os.path.dirname(path) == "verify-reviews" and path.endswith(FINAL)
+
         if command == "withdraw":
-            self.written.update(root / path for path in markers)
+            # Its markers and holds, judged by what withdraw() checks of them.
+            self.written.update(root / path for path in added if own(path))
+            self.removed.update(root / path for path in gone
+                                if own(path) and path.endswith(".hold.json"))
         # A withdraw that ran inside this call (between two of its requests) wrote these.
-        allowed = {path for path in markers if root / path in self.written}
+        allowed = {path for path in added if own(path) and root / path in self.written}
         # A loose object is named by its content: git freshens one it computes again (an
         # alternate's file gets a new time), which writes nothing.
-        wrote = sorted((added - allowed) | (before.keys() - after.keys())
+        wrote = sorted((added - allowed) | {path for path in gone if root / path not in self.removed}
                        | {path for path in before.keys() & after.keys()
                           if before[path] != after[path] and not (
                               path.startswith("objects/")
@@ -668,6 +821,10 @@ class World:
         if wrote:
             self.red(f"{command} wrote into {self.home[repo].name}'s git directory: "
                      + ", ".join(wrote[:6]), "writes")
+        if command in ("covers", "publish", "withdraw") and answer.get("outcome") != "raised":
+            why = self.names_holds(repo, answer)
+            if why:
+                self.red(f"{command} in {self.home[repo].name} {why}", "never-silent")
         return answer
 
     def check(self, when, *, withdrawal=False, before=None, last=None, inner=(), fresh=None):
@@ -740,8 +897,11 @@ class World:
         actor = self.server.actor
         branch_head = bool(self.server.branches(head))
         tells = not missing and self.tells_several(repo, head)
+        holds_before = set(self.holds(repo))
         answer = self.ask("publish", repo, head, self.server, machine=machine)
         events = self.server.status_events[start:]
+        self.last_command = ("publish", self.home[repo], head, answer)
+        self.pendings(repo, "publish", head, events, actor, holds_before | set(self.holds(repo)))
         mine = [e for e in events if e.actor == actor]
         self.outcomes.append(("publish", repo.name, head, answer["outcome"],
                               answer.get("posted"), answer.get("how"),
@@ -794,6 +954,9 @@ class World:
             for prop, why in self.meaning(repo, head, answer, events, actor):
                 self.red(f"publish {head[:10]} {why}", prop)
         self.marked_success(repo, head, answer, "publish", events, actor)
+        self.held_success(repo, head, answer, events, actor)
+        if outcome == "held":
+            self.refusals.add("held")
         if outcome != "raised":
             self.based_and_governed(head, answer, events, actor)
         if outcome == "published":
@@ -949,6 +1112,13 @@ class World:
             raise CureMade
         for step in steps:
             git(clone, *STEPS[step])
+        if not has_tree(clone, head):
+            # Section 1, The cure holds: a review records the tree of its commit; a refusal
+            # where the clone lacks it, and the steps named do not bring it, names none.
+            self.red(f"the refusal of {head[:10]} names `{named}`"
+                     + (f" after {' then '.join(steps)}" if steps else "")
+                     + ", a review of a commit whose tree that clone does not hold", "cure")
+            raise CureMade
         if options == ["--full"]:
             self.review(head, repo=repo)
         elif options[:2] == ["--delta", "--from"] and len(options) == 3:
@@ -990,12 +1160,55 @@ class World:
         if outcome == "unconfirmed" and not unconfirmed_holds(events, actor):
             yield "report", ("answered unconfirmed, yet every POST it sent was recorded and "
                              "read back")
-        if outcome == "withdrawn" and not (
-                any(s["context"] == "verify/verdict" and s["state"] == "failure"
-                    for s in self.server.history.get(head, ()))
-                or self.needs_withdrawn(repo, head)):
+        failed = any(s["context"] == "verify/verdict" and s["state"] == "failure"
+                     for s in self.server.history.get(head, ()))
+        if outcome == "withdrawn" and not (failed or self.needs_withdrawn(repo, head)):
             yield "what-is-refused", ("answered withdrawn, yet no failure stands on it and "
                                       "its coverage needs no review withdrawn in this clone")
+        if outcome == "held":
+            # Section 1, What is refused: `held` only when a hold in that clone lists a
+            # review the commit's cover needs; `withdrawn` comes before it where both hold.
+            if failed or self.needs_withdrawn(repo, head):
+                yield "report", "answered held where withdrawn holds, which comes before it"
+            elif not self.needs_held(repo, head):
+                yield "what-is-refused", ("answered held, yet no standing hold in this clone "
+                                          "lists a review its cover needs")
+
+    def needs_held(self, repo, head, base=None):
+        """Section 1, Held: whether the commit's cover here, at `base` (the merge base R
+        names, when one), needs a review a standing hold in this clone lists: covered with
+        the clone's marks, and not with the held reviews as well."""
+        held = self.held(repo)
+        if base is None:
+            bases = git(self.remote, "merge-base", "--all", self.server.tip, head).split()
+            if len(bases) != 1:
+                return False
+            base = bases[0]
+        if not held:
+            return False
+        marks = self.markers(repo)
+        return (self.covering(repo, head, base, marks)[0]
+                and not self.covering(repo, head, base, marks | held)[0])
+
+    def held_success(self, repo, head, answer, events, actor):
+        """Section 1, Held (i): `publish` in a clone where a hold stands never ends with
+        `success` the newest on a commit whose cover needs a held review, at the base that
+        success names; where one was the newest a `pending` is afterwards. The answer
+        excuses it as Withdrawn (c)'s does: `unconfirmed` for a POST not confirmed,
+        `unconfirmed` or `unread` for a request of the call that failed or was refused."""
+        outcome = answer.get("outcome")
+        status = self.server.newest(head)
+        if outcome == "raised" or status.get("state") != "success" or not self.held(repo):
+            return
+        mine = [e for e in events if e.actor == actor]
+        if outcome in ("unconfirmed", "unread") and (
+                any(e.action in ("unread", "refused") for e in mine)
+                or (outcome == "unconfirmed" and unconfirmed_holds(events, actor))):
+            return
+        base = self.under(head, self.named_base(head, status))
+        if self.needs_held(repo, head, base):
+            self.red(f"after publish, {head[:10]} keeps success the newest in "
+                     f"{self.home[repo].name} on a review a hold there lists ({outcome})", "held")
 
     def needs_withdrawn(self, repo, head):
         """Whether what the head lands is shown by this place's reviews only with a review
@@ -1052,6 +1265,8 @@ class World:
             kinds.add("delta-across-merge")
         if head in self.rewritten:
             kinds.add(self.rewritten[head])
+        if self.needs_held(repo, head):
+            kinds.add("held")
         assert kinds <= KINDS, kinds
         return kinds
 
@@ -1222,6 +1437,90 @@ class World:
         return {json.loads(marker.read_text())["id"]
                 for marker in review_dir(self.home[repo]).glob("*.withdrawn.json")}
 
+    def holds(self, repo):
+        """Section 2: the clone's standing holds, its hold files, by commit: what each says
+        (None where the file is not a JSON object)."""
+        found = {}
+        for path in sorted(review_dir(self.home[repo]).glob("*.hold.json")):
+            try:
+                data = json.loads(path.read_text())
+            except ValueError:
+                data = None
+            found[path.name[:-len(".hold.json")]] = data if isinstance(data, dict) else None
+        return found
+
+    def held(self, repo):
+        """Section 1, Held: every review a standing hold in the clone lists."""
+        return {rid for data in self.holds(repo).values() if data
+                for rid in data.get("reviews") or () if isinstance(rid, str)}
+
+    def hold_bytes(self, repo):
+        return {path.name[:-len(".hold.json")]: path.read_bytes()
+                for path in review_dir(self.home[repo]).glob("*.hold.json")}
+
+    def receipt_ids(self, repo):
+        """Section 2: the ids of the receipt files in the clone's review directory."""
+        return {path.name[:-len(".receipt.json")]
+                for path in review_dir(self.home[repo]).glob("*.receipt.json")}
+
+    def in_clone(self, repo, commit_id):
+        return exists(self.home[repo], commit_id)
+
+    def unanswerable(self, repo, head):
+        """Section 1, Held: whether this clone may leave a question of the judgement of
+        `head` unanswered: it lacks the commit or an object R reaches from it. A clone that
+        holds every one answers every question the traversal asks (the decision's section
+        3: an answer git gives is true, whatever the dates)."""
+        oids = sorted({line.split()[0] for line in
+                       git(self.remote, "rev-list", "--objects", head).splitlines() if line})
+        known = git(self.home[repo], "cat-file", "--batch-check",
+                    data="\n".join(oids) + "\n")
+        return any(line.endswith(" missing") for line in known.splitlines())
+
+    def names_holds(self, repo, answer):
+        """Section 1, Held (iv), and section 4: an answer's `holds` are the clone's standing
+        holds when the call ends, oldest first, each with its commit, reason, reviews and
+        the cure; [] when none stands. Why not, or None."""
+        named = answer.get("holds")
+        standing = self.holds(repo)
+        if not isinstance(named, list):
+            return f"answered without a `holds` list, {len(standing)} hold(s) standing"
+        want, at = [], {}
+        for commit_id, data in standing.items():
+            data = data or {}
+            at[commit_id] = str(data.get("at"))
+            want.append((commit_id, data.get("reason"), sorted(data.get("reviews") or ()),
+                         hold_cure(commit_id)))
+        got = []
+        for entry in named:
+            if not isinstance(entry, dict):
+                return f"named {entry!r} among its holds"
+            got.append((entry.get("commit"), entry.get("reason"),
+                        sorted(map(str, entry.get("reviews") or ())), entry.get("cure")))
+        if sorted(map(repr, got)) != sorted(map(repr, want)):
+            return (f"named the holds {[(g[0] or '')[:10] for g in got]} where "
+                    f"{[w[0][:10] for w in want]} stand, or not each with its reason, reviews "
+                    "and the cure")
+        times = [at[g[0]] for g in got]
+        if times != sorted(times):
+            return "named its holds out of the order they were written in"
+        return None
+
+    def pendings(self, repo, command, head, events, actor, commits):
+        """Section 1, Held (iv): a `pending` the call posted is a hold's (`commits`: the
+        clone's holds before or after the call), described as that hold's withdrawal not
+        complete and the cure."""
+        for e in events:
+            if e.actor != actor or e.action != "post" or e.state != "pending":
+                continue
+            if not commits:
+                self.red(f"{command} {head[:10]} posted pending on {e.commit[:10]} with no "
+                         f"hold standing in {self.home[repo].name}", "held")
+            elif e.status["description"] not in {hold_pending(c) for c in commits}:
+                self.red(f"{command} {head[:10]} posted pending on {e.commit[:10]} described "
+                         f"{e.status['description']!r}, not a hold's withdrawal and the cure",
+                         "never-silent")
+
     def judged_at(self, repo, head):
         """Section 1, Withdrawn (b): the bases a commit's success is judged at. The base R
         names now, unless this clone can tell that the commit has several merge bases (as
@@ -1318,9 +1617,47 @@ class World:
                     grew = True
         return frozenset(taken)
 
+    def withdraw_cut(self, head, repo):
+        """stopped-withdrawal-decision.md section 5, the generator's draw: the clone cut
+        before a `withdraw` (one object it holds taken out: the named commit, as one not
+        fetched; a commit of its line; or a tree or blob the line brought), the call, a
+        `publish` of each other open head the clone holds while the cut stands (none may
+        post a success on a held review), the object put back byte for byte, the same call
+        again (its marks the oracle's set) and a `publish` of each head it lists to publish
+        again. Returns the second call's answer."""
+        rand, self.object_cut = self.object_cut, None
+        clone = self.home[repo]
+        oid, kind = None, rand.choice(("commit", "line", "object"))
+        if exists(clone, head):
+            bases = git(self.remote, "merge-base", "--all", self.server.tip, head).split()
+            line = between(self.remote, bases[0], head)[1:] if len(bases) == 1 else []
+            known = set(git(clone, "rev-list", "--objects", "--no-object-names",
+                            *(["--not", bases[0]] if len(bases) == 1 else []),
+                            head).split())
+            objects = sorted(known - set(between(self.remote, bases[0], head))) if (
+                len(bases) == 1) else []
+            oid = (head if kind == "commit" else rand.choice(line) if kind == "line" and line
+                   else rand.choice(objects) if kind == "object" and objects else None)
+        if oid is None:
+            return self.withdraw(head, repo=repo)
+        removed = self.remove_object(repo, oid)
+        self.mark("object-cut-" + kind)
+        self.withdraw(head, repo=repo)
+        for pull in self.server.open():
+            if pull["head"] != head and exists(clone, pull["head"]):
+                self.publish(pull["head"], repo=repo, pull=False)
+        self.put_back(repo, removed)
+        answer = self.withdraw(head, repo=repo)
+        for other in answer.get("republish") or ():
+            self.mark("republished")
+            self.publish(other, repo=repo, pull=False)
+        return answer
+
     def withdraw(self, head, *, repo=None):
         """`withdraw` from a clone, judged: what it must withdraw is computed from the
         world (`takes`), never named by the history."""
+        if self.object_cut and self.subject is None:
+            return self.withdraw_cut(head, repo or self.dev)
         repo = self.door(repo or self.dev)
         place = self.place(repo)
         held = exists(self.remote, head)
@@ -1338,15 +1675,27 @@ class World:
         self.inflight[repo] = takes
         before_call = self.before_call()
         listed = len(self.server.listed)
-        frame = dict(marked=set(), failed=set())
+        frame = dict(marked=set(), failed=set(), holds=set())
         self.calls.append(frame)
+        holds_before = self.hold_bytes(repo)
+        receipts = self.receipt_ids(repo)
+        publish_before, self.last_command = self.last_command, None
+        kill, self.kill_next = self.kill_next, None
         try:
-            answer = self.ask("withdraw", repo, head, "review retracted", self.server,
-                              machine=place[0])
+            with killed_at(self.root, kill) as writes:
+                answer = self.ask("withdraw", repo, head, "review retracted", self.server,
+                                  machine=place[0])
+        except Killed:
+            self.killed(repo, head, before, receipts, takes)
+            raise
         finally:
             del self.inflight[repo]
             self.calls.pop()
+        self.call_writes = writes["count"]
+        self.last_command = ("withdraw", self.home[repo], head, answer)
         events = self.server.status_events[start:]
+        self.pendings(repo, "withdraw", head, events, actor,
+                      set(holds_before) | set(self.holds(repo)))
         # Section 1, Cut off, then run again: a success another caller put on a head before
         # the call read what it judges that head from came, for the call, before it; each
         # open head is judged from its statuses as the call read them (`as_read`). A post
@@ -1375,7 +1724,8 @@ class World:
             if newest != "failure" and head not in interrupted:
                 self.red(f"withdraw {head[:10]} from {repo.name} left newest verify/verdict "
                          f"{newest!r} ({answer['outcome']})", "withdrawn-a")
-            elif not interrupted and answer["outcome"] != "withdrawn":
+            elif not interrupted and answer["outcome"] not in ("withdrawn", "incomplete"):
+                # `incomplete` is judged by its meaning (section 1, Held: `judge_holds`).
                 self.red(f"withdraw {head[:10]} answered {answer['outcome']} instead of "
                          "withdrawn", "withdrawn-a")
         if answer["outcome"] in ("withdrawn", "unconfirmed"):
@@ -1448,9 +1798,20 @@ class World:
             # Made inside another `withdraw` (another session's): what it wrote is its own.
             self.calls[-1]["marked"] |= marked | frame["marked"]
             self.calls[-1]["failed"] |= set(answer["failed"]) | frame["failed"]
+            holds_after = self.hold_bytes(repo)
+            self.calls[-1]["holds"] |= frame["holds"] | {
+                c for c in holds_before.keys() | holds_after.keys()
+                if holds_before.get(c) != holds_after.get(c)}
         if answered:
-            self.nothing_more(repo, head, answer, marked, needed, prior, seen, last)
+            self.nothing_more(repo, head, answer, marked, needed, prior, seen, last,
+                              {e.commit for e in answered_posts(events, actor)
+                               if e.state == "pending"})
             self.depended(repo, head, answer, bases)
+            if held:
+                self.judge_holds(repo, head, answer, events, actor, holds_before, receipts,
+                                 marked, needed, seen, last, frame["holds"])
+            self.one_mark(repo, head, answer, bases)
+            self.publish_named(repo, head, answer, publish_before)
         own = {rid for rid in marked if self.made.get(rid) == place} & needed
         if answer["outcome"] == "withdrawn":
             self.mark("withdrawn")
@@ -1464,15 +1825,255 @@ class World:
                        inner=frame["failed"])
             # A head a `withdraw` made inside this one failed afterwards was kept here.
             self.kept(repo, [h for h in answer["kept"] if h not in frame["failed"]],
-                      seen, last, gone=taken | needed)
-        elif own and answer["outcome"] in ("unread", "unconfirmed"):
+                      seen, last, gone=taken | needed | self.held(repo))
+        elif own and answer["outcome"] in ("unread", "unconfirmed", "incomplete"):
             # Section 1, A withdrawal is completed by the next one: what this call marked of
             # what it takes.
             self.pending.setdefault(place, set()).update(own)
             self.mark("withdrawal-left-marks")
         return answer
 
-    def nothing_more(self, repo, head, answer, marked, needed, prior, before, last):
+    def judge_holds(self, repo, head, answer, events, actor, before, receipts, marked,
+                    needed, seen, last, inner):
+        """Section 1, Held, and section 2's hold file, for one `withdraw` call that R holds
+        the commit of. A hold is written by a stopped call in a clone that holds a review,
+        of the named commit, once, listing every receipt file there; it stands until a whole
+        call of the same commit removes it (`before` and after: each hold's bytes, by
+        commit; `inner`: holds a call made inside this one wrote or removed). `incomplete`
+        only when a question went unanswered; `withdrawn` never from a clone that holds
+        reviews and not the commit; a stop by the server after the first post leaves a hold.
+        Then (ii) on the open heads, and the answer's `pending` and `republish`."""
+        outcome = answer["outcome"]
+        after = self.hold_bytes(repo)
+        name = self.home[repo].name
+
+        def red(why):
+            self.red(f"withdraw {head[:10]} ({outcome}) in {name} {why}", "held")
+
+        whole = outcome != "incomplete" and needed <= self.markers(repo)
+        for commit_id, data in before.items():
+            if commit_id in inner:
+                continue
+            if commit_id in after:
+                if after[commit_id] != data:
+                    red(f"wrote the hold of {commit_id[:10]} again: it is written once")
+            elif not (commit_id == head and whole):
+                # A call that judged the commit whole and wrote every mark of its set removes
+                # its hold, also where a later request of it failed (`unread`, `unconfirmed`).
+                red(f"removed the hold of {commit_id[:10]}: only a whole withdraw of that "
+                    "commit does, after its last mark")
+            else:
+                self.mark("hold-removed")
+        for commit_id in sorted(set(after) - set(before) - inner):
+            self.mark("hold-written")
+            if commit_id != head:
+                red(f"wrote a hold of {commit_id[:10]}, not of the commit it names")
+            elif outcome not in ("incomplete", "unread", "unconfirmed"):
+                # `unread` and `unconfirmed` come before `incomplete` (section 4).
+                red("wrote a hold and did not stop")
+            elif not receipts:
+                red("wrote a hold in a clone that holds no review")
+            else:
+                try:
+                    data = json.loads(after[commit_id])
+                except ValueError:
+                    data = None
+                fields = {"commit", "reason", "at", "reviews", "unanswered"}
+                if not isinstance(data, dict) or not fields <= data.keys():
+                    red(f"wrote a hold without the fields {sorted(fields)}")
+                elif data["commit"] != head or set(data["reviews"] or ()) != receipts:
+                    red(f"wrote a hold of {str(data['commit'])[:10]} listing "
+                        f"{sorted(data['reviews'] or ())}, where the receipts there are "
+                        f"{sorted(receipts)}")
+        stands = head in after
+        failed = any(e.action == "unread" and e.actor == actor for e in events)
+        if outcome == "incomplete":
+            self.mark("withdraw-incomplete")
+            if not failed and not self.unanswerable(repo, head):
+                self.red(f"withdraw {head[:10]} answered incomplete, yet {name} holds every "
+                         "object R reaches from it and every request was answered",
+                         "what-is-refused")
+            if not receipts:
+                red("in a clone that holds no review: nothing there covers anything, so the "
+                    "answer is withdrawn")
+            elif not stands:
+                red("and no hold of it stands")
+        elif outcome == "withdrawn":
+            if receipts and not self.in_clone(repo, head):
+                red("from a clone that holds reviews and not the commit: that call stops")
+            if stands:
+                red("and left its hold standing")
+        elif (outcome == "unread" and receipts and not stands and not marked
+              and self.stopped_by_server(events, actor, head)):
+            red("after the server left a read of its bases unanswered past its first post, "
+                "and no hold of it stands")
+        if outcome in ("incomplete", "unread") and after:
+            self.held_heads(repo, head, outcome, events, actor, seen, last)
+        given = {e.commit for e in answered_posts(events, actor) if e.state == "pending"}
+        listed = answer.get("pending")
+        if not isinstance(listed, list) or not given <= set(listed):
+            self.red(f"withdraw {head[:10]} ({outcome}) gave pending to "
+                     f"{[c[:10] for c in sorted(given)]} and answered pending={listed!r}",
+                     "report")
+        if not isinstance(answer.get("republish"), list):
+            self.red(f"withdraw {head[:10]} ({outcome}) answered without a `republish` list",
+                     "report")
+        elif outcome == "withdrawn":
+            # Held (iii): a whole call lists every open head whose newest is `pending` and
+            # that the clone covers with its marks and the holds still standing.
+            marks, held = self.markers(repo), self.held(repo)
+            due = set()
+            for pull in self.server.open():
+                other = pull["head"]
+                if (newest_verdict(self.left(other, last)).get("state") != "pending"
+                        or not self.in_clone(repo, other)):
+                    continue
+                judged = self.judged_open(other, seen)
+                if (judged and not judged[1].conflict
+                        and self.covering(repo, other, judged[0], marks | held)[0]):
+                    due.add(other)
+            if set(answer["republish"]) != due:
+                self.red(f"withdraw {head[:10]} answered republish="
+                         f"{[c[:10] for c in answer['republish']]}, where the open heads "
+                         f"pending and covered here are {[c[:10] for c in sorted(due)]}",
+                         "report")
+
+    def stopped_by_server(self, events, actor, head):
+        """Section 1, Held: the call's first request that failed was a read of what names
+        its bases, after its first post: the base R names now (the default branch, its
+        `compare`) or the statuses that name the others (the commit's, read by R's name)."""
+        posted = False
+        for e in events:
+            if e.actor != actor:
+                continue
+            if e.action in ("post", "refused"):
+                posted = True
+            elif e.action == "unread":
+                return posted and (e.state in ("default_branch", "full_name") or (
+                    e.state in ("compare", "statuses") and e.commit == head))
+        return False
+
+    def held_heads(self, repo, head, outcome, events, actor, seen, last):
+        """Section 1, Held (ii): after `incomplete` or `unread` with a hold standing, no open
+        head the clone holds, green as the call read it, keeps a `success` that needs a held
+        review: `failure` where it needs a marked one, `pending` where it needs a held one,
+        and success kept where neither (judged at the base it is judged at: `judged_open`).
+        A head whose objects the clone lacks may also be given `pending`: it cannot be
+        judged. A head the call read nothing of (cut before it listed the open heads), or
+        whose post of this call failed or was refused (the answer's `unread` holds there), is
+        the next call's; a head another caller posted on during the call is the race's."""
+        marks, held = self.markers(repo), self.held(repo)
+        for pull in self.server.open():
+            other = pull["head"]
+            if (other == head or other in self.rewritten or other not in last
+                    or newest_verdict(seen.get(other, [])).get("state") != "success"
+                    or not self.in_clone(repo, other)
+                    or any(e.commit == other and e.actor != actor and e.action == "post"
+                           for e in events)
+                    or any(e.commit == other and e.actor == actor and (
+                        e.action == "refused" or (e.action, e.state) == ("unread",
+                                                                         "post_status"))
+                           for e in events)):
+                continue
+            judged = self.judged_open(other, seen)
+            if judged is None or judged[1].conflict:
+                continue
+            base = judged[0]
+            if not self.covering(repo, other, base)[0]:
+                expected = "success"
+            elif not self.covering(repo, other, base, marks)[0]:
+                expected = "failure"
+            elif not self.covering(repo, other, base, marks | held)[0]:
+                expected = "pending"
+            else:
+                expected = "success"
+            now = newest_verdict(self.left(other, last)).get("state")
+            if now != expected and not (now == "pending" and self.unanswerable(repo, other)):
+                self.red(f"withdraw {head[:10]} ({outcome}) left {now!r} the newest on "
+                         f"{other[:10]}, where a hold gives it {expected!r}", "held")
+
+    def killed(self, repo, head, before, receipts, takes):
+        """Section 1, Cut off, then run again, at a kill of the call's process before one of
+        its writes (the kill class, `attempt`): a stopped call writes its hold before any
+        mark, and a whole call removes a hold only after its last mark, so at every point the
+        hold or the marks are in the way of every review the call could take."""
+        mode = self.cut[2] if self.cut and self.cut[0] == "kill" else None
+        marks, holds = self.markers(repo), self.holds(repo)
+        # What the killed call marked of its set is taken, as a call cut off after its marks
+        # (section 1, A withdrawal is completed by the next one).
+        place = self.place(repo)
+        own = {rid for rid in marks - before if self.made.get(rid) == place} & takes
+        if own:
+            self.pending.setdefault(place, set()).update(own)
+        if mode == "stopped" and marks - before and head not in holds:
+            self.red(f"withdraw {head[:10]} killed with {sorted(marks - before)} marked and no "
+                     "hold of it standing: the reviews it would hold are free", "held")
+        if mode == "completing" and head not in holds and not takes <= marks:
+            self.red(f"withdraw {head[:10]} killed with its hold removed and "
+                     f"{sorted(takes - marks)} of its set not marked", "held")
+
+    def one_mark(self, repo, head, answer, bases):
+        """stopped-withdrawal-decision.md section 5, one mark at a time: after `withdraw X`,
+        for each review r it took, `covers(X)` with only r marked, at each base the call was
+        judged at, is not covered or names only reviews it took. Every marker of the clone is
+        moved aside and r's put back, then all of them, byte for byte; only where no hold
+        stands, in the world as made (as `depended`). A restore that fails is an error of
+        the world."""
+        if (answer["outcome"] != "withdrawn" or self.cut or self.cure is not None
+                or self.reader_shift or self.reorder or self.holds(repo)):
+            return
+        took = set(answer["marked"])
+        directory = review_dir(self.home[repo])
+        files = {path: path.read_bytes() for path in directory.glob("*.withdrawn.json")}
+        aside = self.root / "markers-aside"
+        aside.mkdir(exist_ok=True)
+        moved = {}
+        try:
+            for path in files:
+                moved[path] = aside / path.name
+                os.rename(path, moved[path])
+            for rid in sorted(took):
+                path = directory / f"{rid}.withdrawn.json"
+                if path not in moved:
+                    continue
+                os.rename(moved[path], path)
+                try:
+                    for base in bases:
+                        cov = self.ask("covers", repo, head, base, machine=self.place(repo)[0])
+                        named = set(cov.get("receipts") or ())
+                        self.mark("one-mark-judged")
+                        if cov["covered"] and not named <= took:
+                            self.red(f"after withdraw {head[:10]}, covers at {base[:10]} with "
+                                     f"only {rid} marked is covered by "
+                                     f"{', '.join(sorted(named - took))}, which it did not "
+                                     "take", "one-mark")
+                finally:
+                    os.rename(path, moved[path])
+        finally:
+            for path, target in moved.items():
+                if target.exists():
+                    os.rename(target, path)
+            for path, data in files.items():
+                if not path.exists() or path.read_bytes() != data:
+                    raise RuntimeError(f"the marker {path.name} was not restored byte for byte")
+
+    def publish_named(self, repo, head, answer, previous):
+        """stopped-withdrawal-decision.md section 5, what `publish` named is taken: a
+        `withdraw X` right after a `publish X` in the same clone marks at least the reviews
+        that `publish` named, when it published and the withdrawal ended whole."""
+        if (answer["outcome"] != "withdrawn" or not previous
+                or previous[:3] != ("publish", self.home[repo], head)
+                or previous[3].get("outcome") != "published"):
+            return
+        self.mark("withdraw-after-publish")
+        left = set(previous[3].get("receipts") or ()) - set(answer["marked"])
+        if left:
+            self.red(f"withdraw {head[:10]} right after its publish left "
+                     f"{', '.join(sorted(left))} unmarked, which that publish named",
+                     "publish-named-taken")
+
+    def nothing_more(self, repo, head, answer, marked, needed, prior, before, last,
+                     pending=()):
         """Section 1, Withdrawn (b), judged both ways: a mark the call writes is a review of
         the one set the commit's withdrawal takes (`needed`, `takes`), and `marked` names
         exactly that set when the call ended `withdrawn`; a commit it fails is the named one or needs a review withdrawn here (of that set, or of
@@ -1503,9 +2104,37 @@ class World:
                              prior | needed)[0]:
                 self.red(f"withdraw {head[:10]} failed {other[:10]}, which needs no review "
                          "withdrawn here", "withdrawn-b")
-        if not self.markers(repo):
-            # No mark in this clone: the open pull requests are not asked for, and `kept`
-            # is empty.
+        held = self.held(repo)
+        for pull in self.server.open():
+            # Held (iii): a whole call judges an open head whose newest is a hold's `pending`
+            # as a green one: `failure` where it needs a withdrawn review (it stays
+            # `pending` where a standing hold holds it up, and `republish` lists it where it
+            # is covered: `judge_holds`).
+            other = pull["head"]
+            if (other == head or other in answer["failed"]
+                    or newest_verdict(before.get(other, [])).get("state") != "pending"
+                    or newest_verdict(self.left(other, last)).get("state") != "pending"
+                    or not judgeable(other)):
+                continue
+            if not self.covering(repo, other, self.judged_open(other, before)[0],
+                                 prior | needed)[0]:
+                self.red(f"withdraw {head[:10]} left pending on {other[:10]}, which needs a "
+                         "withdrawn review: failure", "held")
+        for other in sorted(pending):
+            # The design's section 8, What it reaches: `pending` for a head covered with the
+            # marks and not with the holds, `failure` where the marks take its cover.
+            if other == head or not judgeable(other):
+                continue
+            base = self.judged_open(other, before)[0]
+            if not self.covering(repo, other, base, prior | needed)[0]:
+                self.red(f"withdraw {head[:10]} gave pending to {other[:10]}, which needs a "
+                         "withdrawn review: failure", "held")
+            elif self.covering(repo, other, base, prior | needed | held)[0]:
+                self.red(f"withdraw {head[:10]} gave pending to {other[:10]}, which keeps its "
+                         "cover here with every hold", "held")
+        if not self.markers(repo) and not held:
+            # No mark and no hold in this clone: the open pull requests are not asked for,
+            # and `kept` is empty.
             return
         for pull in self.server.open():
             other = pull["head"]
@@ -1513,8 +2142,13 @@ class World:
                     or newest_verdict(self.left(other, last)).get("state") != "success"
                     or not judgeable(other)):
                 continue
-            if self.covering(repo, other, self.judged_open(other, before)[0],
-                             prior | needed)[0]:
+            base = self.judged_open(other, before)[0]
+            if not self.covering(repo, other, base, prior | needed)[0]:
+                continue
+            if held and not self.covering(repo, other, base, prior | needed | held)[0]:
+                self.red(f"withdraw {head[:10]} left {other[:10]} green, which needs a review "
+                         "a hold lists: pending", "held")
+            else:
                 self.red(f"withdraw {head[:10]} left {other[:10]} out of kept, which keeps "
                          "its cover here without what the withdrawal takes", "withdrawn-b")
 
@@ -1700,6 +2334,7 @@ class World:
                 # off again, as a kill before the k+1st write leaves them.
                 self.server.arm("open_heads", 1)
                 markers = self.marker_files()
+                holds = self.hold_files()
                 cut = run()
                 written = {path.name[:-len(".withdrawn.json")]: path
                            for path in self.marker_files() - markers}
@@ -1711,6 +2346,31 @@ class World:
                         # withdrawal is completed by the next one): never owed later.
                         for own in self.pending.values():
                             own.discard(rid)
+                # A kill between two mark writes comes before a whole call removes its hold
+                # (section 1, Held (iii)): the hold it removed is put back as it was.
+                for path, data in holds.items():
+                    if not path.exists():
+                        path.write_bytes(data)
+                        self.removed.discard(path)
+            elif self.cut[0] == "kill":
+                # Section 1, Cut off, then run again: the call's process killed just before
+                # its write numbered k of a marker or a hold (`killed_at`).
+                self.kill_next = self.cut[1]
+                partials = self.partial_files()
+                try:
+                    run()
+                    reached = False
+                except Killed:
+                    reached = True
+                self.kill_next = None
+                if not reached:
+                    raise RuntimeError(f"the kill before write #{self.cut[1]} was never "
+                                       "reached")
+                # A killed process leaves its half-written file under its own process id,
+                # which no later call uses; here every call shares one, so the file is
+                # renamed to one no call writes.
+                for path in self.partial_files() - partials:
+                    path.rename(path.with_name(path.name + ".killed"))
             else:
                 self.server.arm(*self.cut)
                 run()
@@ -1721,13 +2381,29 @@ class World:
             # A refusal holds for the rerun, not for the world after it.
             self.server.refusing = {(who, on) for who, on in self.server.refusing
                                     if who != actor}
+            if command == "withdraw" and after is None and answer.get("republish"):
+                # Section 1, Held (iii): a head a hold gave `pending` that needs no
+                # withdrawn review is green again after one `publish` of it; the rerun is
+                # compared with the uncut call once each head it lists is published.
+                clone = self.last_command[1]
+                for other in answer["republish"]:
+                    self.mark("republished")
+                    self.publish(other, repo=clone, pull=False)
         else:
+            holds = self.hold_files()
             answer = run()
             self.trace = cuts([method for who, method in self.server.requests[asked:]
                                if who == actor], self.seed)
             if command == "withdraw" and "open_heads" in self.trace_methods():
                 self.trace += [("marks", k, "prefix")
                                for k in range(1, len(answer.get("marked") or ()))]
+            if command == "withdraw":
+                # The kill class, where the call wrote or removed a hold: killed before
+                # each of its writes of a marker or a hold.
+                now = self.hold_files()
+                if now.keys() != holds.keys() and self.call_writes:
+                    mode = "stopped" if now.keys() - holds.keys() else "completing"
+                    self.trace += [("kill", k, mode) for k in range(1, self.call_writes + 1)]
             if after:
                 after()
         self.compare = after is None
@@ -1743,6 +2419,14 @@ class World:
     def marker_files(self):
         return {path for clone in self.clones
                 for path in review_dir(clone).glob("*.withdrawn.json")}
+
+    def partial_files(self):
+        return {path for clone in self.clones
+                for path in review_dir(clone).glob("*.partial")}
+
+    def hold_files(self):
+        return {path: path.read_bytes() for clone in self.clones
+                for path in review_dir(clone).glob("*.hold.json")}
 
     def between(self, label, run, inner):
         """Section 1, Withdrawn (c): one whole command of another caller (`inner`) runs
@@ -1792,7 +2476,8 @@ class World:
         return done[0][1]
 
     def standing(self):
-        """The newest verify/verdict on every commit, the marks in every clone, and on each
+        """The newest verify/verdict on every commit, the marks and the holds in every
+        clone, and on each
         open head a race landed on (`races`) how it ended: the `failure` of the call it
         raced, that `success` the newest where *Afterwards* lets it stand, or, where it
         landed after the call's last read of the head and is the newest, `("late", what
@@ -1800,6 +2485,8 @@ class World:
         verdicts = {c: self.server.verdict(c) for c in self.server.history}
         marks = {repo.name: sorted(self.markers(repo)) for repo in self.clones
                  if review_dir(repo).is_dir()}
+        holds = {repo.name: sorted(path.name for path in review_dir(repo).glob("*.hold.json"))
+                 for repo in self.clones if review_dir(repo).is_dir()}
         ends = {}
         for commit_id, race in self.races.items():
             newest = self.server.newest(commit_id)
@@ -1809,4 +2496,4 @@ class World:
                 ends[commit_id] = "success"
             elif newest.get("state") == "success" and status_key(newest) in race["late"]:
                 ends[commit_id] = ("late", race["late"][status_key(newest)])
-        return verdicts, marks, ends
+        return verdicts, marks, ends, holds

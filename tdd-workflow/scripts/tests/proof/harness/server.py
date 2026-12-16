@@ -208,7 +208,10 @@ class Server:
                     self.refuse_on.remove(entry)
                     self.refusing.add((self.actor, commit if entry[3] == REFUSALS[1] else None))
                     return "refused"
-        if self.cut and self.cut[:2] == [self.actor, name]:
+        if self.cut and self.cut[4] and self.cut[0] == self.actor and name == "post_status":
+            # Armed after the actor's next POST: its requests count from then on.
+            self.cut[4] = False
+        elif self.cut and not self.cut[4] and self.cut[:2] == [self.actor, name]:
             self.cut[2] -= 1
             if not self.cut[2]:
                 mode, self.cut = self.cut[3], None
@@ -222,11 +225,12 @@ class Server:
                 raise Unread(name)
         return False
 
-    def arm(self, method, occurrence, mode="unanswered"):
-        """Make the given occurrence (1 for the first) of a method fail for this actor."""
+    def arm(self, method, occurrence, mode="unanswered", *, after_post=False):
+        """Make the given occurrence (1 for the first) of a method fail for this actor,
+        counted from now, or with `after_post` from its next POST on."""
         assert (mode in ("unrecorded", "lost", *REFUSALS)) == (method == "post_status"), (
             method, mode)
-        self.cut = [self.actor, method, occurrence, mode]
+        self.cut = [self.actor, method, occurrence, mode, after_post]
 
     def hold(self, index, callback):
         """Run callback, one whole command, just before this actor's request number index

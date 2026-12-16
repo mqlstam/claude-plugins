@@ -248,7 +248,10 @@ rebuilt once: the steps it names run in that clone, the review is made there as 
 --from <c>`, `--integration`, whose diff is Git's own merge computed in R as
 review-start's sandbox computes it, never the clone's configured merge) and ended READY, the server's own refusals and other
 callers are switched off, and the same `publish` must publish. Since the eighth pass the
-cure is also judged as named; see there.
+cure is also judged as named; see there. A review records its commit's tree: a refusal
+that names one where that clone lacks the tree, and the steps it names do not bring it
+(a `--filter=tree:0` clone), is red, never an error of the world (seed 31 on the
+builder's work of 12-16).
 
 ## Added for the eighth pass (the base a success names; the read of f98686f)
 
@@ -614,10 +617,10 @@ builder's anchors bring `withdraw-keeps-one-of-two` (pinned on `rd4-twins-under-
 `rd5-twins-pointer-1-again`, so neither world tells the decision's first two new forms
 apart (the builder's corrections).
 
-**Ways the rule did not judge.** Where `withdraw` could not judge every way at a base
-(past `MERGE_DEPTH`, or a walk, a second-parent check or a merge that failed), it takes
-what it judged and its reason says so; a world that reaches it has the shape
-`withdraw-ways-unjudged`.
+**Ways the rule did not judge.** At `ce4f598`, where `withdraw` could not judge every way
+at a base (past `MERGE_DEPTH`, or a walk, a second-parent check or a merge that failed),
+it took what it judged and its reason said so; a world that reaches it has the shape
+`withdraw-ways-unjudged`. The stopped withdrawal below replaces it.
 
 **Drawn (the tenth block, from 781).** Eight worlds of each of four shapes
 (`TENTH_DRAWN`), each drawing its choices: twins under a later delta (which twin H's delta
@@ -632,7 +635,108 @@ history continues it (shapes `twin-pointer-second`, `later-delta-on-twin`). Seed
 **macOS.** The unit run judges every fixed case on Linux; on macOS only `cases.SYSTEM`,
 the cases whose behaviour the system decides, each with its reason.
 
-**Scope.** Mode 1 only: one-token files. Within-file clean merges, rename
-detection, submodules and multi-slot conflict regions are not modelled. Mode 2 is
+## Added for the stopped withdrawal (stopped-withdrawal-decision.md)
+
+**The contract.** INTERFACE *Held*, section 2's hold file, section 4's `held`,
+`incomplete`, `holds`, `pending` and `republish`, the server's `pending`, and 13 more
+rows of section 6. The oracle holds each from the world, never from the rule's notes.
+
+**When a call may stop.** A clone may leave a question unanswered only where it lacks the
+named commit or an object R reaches from it (`World.unanswerable`): a clone that holds
+every one answers every question the traversal asks, whatever the dates. `incomplete`
+anywhere else, with every request answered, is red (`what-is-refused`). A call in a clone
+that holds the commit's objects is whole, and its marks are the oracle's set as before. A
+call that answered `withdrawn` while the clone lacked something is judged as a whole one:
+its marks must be the set the oracle computes from R's whole history.
+
+**The hold (`held`).** Written only by a call that stopped (`incomplete`, or `unread`
+where the server did not answer), only of the named commit, only in a clone that holds a
+review, listing exactly the receipt files there, with `{commit, reason, at, reviews,
+unanswered}`; never written again; removed only by a whole `withdraw` of the same commit
+(`withdrawn`). A clone that holds reviews and not the commit stops: `withdrawn` there is
+red. A call whose first request that failed was a read of the commit's statuses or of
+`compare` after its first post, before any mark, leaves a hold where the clone holds a
+review. A hold a call made inside this one wrote or removed is that call's.
+
+**While a hold stands (`held`).** `publish` never ends with a success the newest on a
+commit covered here with the marks and not with the held reviews as well, at the base
+that success names, unless the answer is excused as for Withdrawn (c); `held` is an
+answer only where that holds, and `withdrawn` comes first where a failure stands or the
+cover needs a marked review (`report`). After `incomplete` or `unread` with a hold, each
+open head the call read and the clone holds, green as the call read it, is judged at its
+base by the oracle's ways over R's whole history: not covered here, kept; not covered
+with the marks, `failure`; not covered with the holds too, `pending`; else kept. Where the
+clone lacks an object R reaches from that head, `pending` is allowed too (the call cannot
+judge it); a head still covered with the marks by a way through what the call could not
+walk is held up, never failed. A whole call while another commit's hold stands gives
+`pending`, never a success kept and never `failure`, to a head that needs a held review
+only, and `kept` needs the holds too; it judges a head whose newest is `pending` as a
+green one: `failure` where it needs a withdrawn review, left `pending` where a standing
+hold holds it up, and listed in `republish` where the clone covers it with the marks and
+the holds still standing, exactly those. Section 4's `pending` lists every head the call
+gave it. The Gate takes only a
+newest success: a head whose newest is a hold's `pending` never lands (`World.gate`).
+
+**Never silent (`never-silent`).** Every answer of `covers`, `publish` and `withdraw` has
+`holds`: the clone's hold files when the call ends, oldest first by `at`, each with its
+commit, reason, reviews and the cure, the exact sentence of section 4 with the full
+commit id. Every `pending` a call posts is a hold's (a `pending` where no hold stood
+before or after the call is `held`'s red), described exactly as section 4 says, with the
+first 12 hex digits of a standing hold's commit.
+
+**The kill class.** Where the uncut call wrote or removed a hold, the call is rebuilt and
+its process killed before each of its writes of a marker or a hold, in turn (a Python
+audit hook on the link, rename, open and remove under `verify-reviews`; from the kill on
+every write there is killed too, as nothing runs on in a killed process). At the kill, a
+stopped call that has written a mark has its hold standing, and a call completing a hold
+that has removed it has written every mark of its set. Then the call runs again (or the
+case's `after`), and the world is compared with the uncut one. The deletion form of a kill
+between two marks (`marks`) puts back the hold a whole call removed after its marks.
+
+**Run again after a hold.** Before the comparison, each head the rerun lists in
+`republish` is published once (Held (iii), the cure's last step); holds are part of what
+is compared, and no other difference is accepted.
+
+**Depth.** Two properties for every world, since the oracle's ways have no bound:
+`one-mark`, after `withdraw X` ends `withdrawn` in a world as made with no hold standing,
+each review r it marked alone (every marker of the clone moved aside, r's put back, then
+all restored and checked byte for byte; a failed restore is an error of the world),
+`covers(X)` at each base the call was judged at is not covered or names only reviews it
+marked; and `publish-named-taken`, a `withdraw X` that ends `withdrawn` right after a
+`publish X` that published, in the same clone, marks every review that `publish` named.
+
+**Cut and restore.** `World.cut_history` makes a clone shallow at a main commit (every
+branch that does not reach it set to it, reflogs expired, `gc --prune=now`), and
+`restore_history` fetches it whole; `remove_object` takes one object out (the clone's
+packs unpacked first) and `put_back` writes it back byte for byte; a commit not fetched
+comes in by `git fetch origin <commit>`, the cure's own command.
+
+**The fixed cases.** `HOLD_PASS`, all in `SYSTEM` (what the clone's git answers decides
+whether a call stops): `mo-shallow-then-whole-dated` and `-one-date` (the decision's
+`mo-shallow-then-whole` and `mo-nothing-judged`: the builder's shallow world with G, H's
+tree on A, published; `withdraw H` stops twice, the history comes back, a whole
+withdrawal of X leaves H's hold, H2 and W2 are published while it stands, `withdraw H`
+completes it, both are published again); `mo-server-cut` (A's statuses read fails after
+the first post; A2 published before the rerun); `mo-sibling-released` (X, green on a held
+review, is published once after completion); `mo-sibling-taken` (A, the merge under H,
+cannot be walked; after completion `publish A`); `mo-not-fetched` (X, A's tree on L made
+in another clone, withdrawn from the clone that read A; fetched by id; and from a clone
+with no review); `mo-missing-blob` (S1's `doc`, which only git's content merge for A
+reads, taken out and put back); `mo-cut-stopped`, `mo-cut-whole` and their `-publish`
+forms (the kill class on the stopped call, H read twice in full, and on the call that
+completes it, with H2 published after each kill); `mo-race` (a second session's stopped
+`withdraw` between two requests of `publish A2`).
+
+**Drawn (the eleventh block, from 813).** Two worlds of each history of the ninth and
+tenth blocks; the first `withdraw` outside the cut-off class runs with one object of its
+clone taken out (the named commit, a commit of its line, or a tree or blob the line
+brought, drawn by its own stream), then each other open head the clone holds is
+published, the object is put back, the same call runs again and each head it lists in
+`republish` is published (`World.withdraw_cut`). Shapes `object-cut-*`, `hold-written`,
+`withdraw-incomplete`, `hold-removed` and `republished` say what a run reached.
+
+**Scope.** Mode 1 only: one-token files. Within-file clean merges (but
+`mo-missing-blob`'s one file, which git merges and the oracle reads as tokens all the
+same), rename detection, submodules and multi-slot conflict regions are not modelled. Mode 2 is
 left out because a marker region need not identify a single slot. The runner
 prints; nothing in the tree records a run.

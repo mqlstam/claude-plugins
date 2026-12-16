@@ -299,12 +299,21 @@ class SectionSixTest(unittest.TestCase):
         self.assertEqual(sorted(mutations.WITNESSES), sorted(names))
 
     def test_each_pinned_world_names_a_property(self):
+        """A pinned world is a fixed case, a seed, or a unit test of the plugin's own that
+        exists, with the words of its property (run.py, `unit_problems`)."""
         for name, pinned in mutations.WITNESSES.items():
             with self.subTest(mutation=name):
                 self.assertTrue(pinned)
                 for world, prop in pinned:
                     self.assertIn(prop, PROPERTIES)
-                    self.assertTrue(world in CASES or isinstance(world, int))
+                    if isinstance(world, str) and world.startswith(mutations.UNIT):
+                        self.assertIn(prop, mutations.UNIT_WORDS)
+                        found = unittest.defaultTestLoader.loadTestsFromName(
+                            world.removeprefix(mutations.UNIT))
+                        self.assertEqual(found.countTestCases(), 1, world)
+                        self.assertNotIn("_FailedTest", repr(found), world)
+                    else:
+                        self.assertTrue(world in CASES or isinstance(world, int))
 
 
 class TriggerTest(unittest.TestCase):

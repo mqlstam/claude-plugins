@@ -951,6 +951,15 @@ MUTATIONS.update({
     ],
 })
 
+# A pinned world named `unit:<module.Class.test>` is a unit test of the plugin's own, run with
+# the mutant in the rule's place (run.py, `unit_problems`); the words of each property in
+# the assertion that failed name the property it is red for.
+UNIT = "unit:"
+UNIT_WORDS = {
+    "one-mark": "marked is covered on reviews not taken",
+    "publish-named-taken": "what publish named is taken",
+}
+
 WITNESSES = {
     "tree-binds": ((0, "claim"),),
     # The stale base is the base the success names: the gate would refuse its landing,

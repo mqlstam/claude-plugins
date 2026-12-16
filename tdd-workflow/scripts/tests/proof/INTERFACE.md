@@ -100,7 +100,8 @@ Terms the sentence rests on (the product's, not the rule's):
   the commit it merged onto). Its success is judged at the base R names now and at each
   base a `success` on it names (read by `verdict_base`, the one parser, whoever posted
   it, since an unpinned gate takes anyone's; a named base that is not under the commit
-  names nothing), and what it needs is the union over those bases. At the base R names
+  names nothing), and what it needs is the union over those bases (a base that cannot
+  be judged for want of an answer stops the call: *Held*). At the base R names
   now, when this clone can tell that the commit has several merge bases, nothing is
   judged, as `publish` judges nothing there (*No success the gate can never take*). At
   each base it needs every review of every way the commit is covered there. A **way**
@@ -156,6 +157,43 @@ Terms the sentence rests on (the product's, not the rule's):
   `success`. Wherever this page lets `unconfirmed` or `unread` stand for a `success` left
   standing, the answer excuses it only when its meaning holds in that call: a POST of the
   call not confirmed, a request of the call failed or refused.
+- *Held*: a `withdraw` **stops** when a question the judgement of the named commit needs
+  goes unanswered after its first post: by this machine (its identifier), by this clone
+  (the commit, a base checked against the commit, any answer git owes the traversal), or
+  by the server (the base R names now, the statuses that name the others). Which one does
+  not matter. "Several merge bases", and a named base that git shows is not under the
+  commit, are answers. A stopped `withdraw` in a clone that holds a review writes a
+  **hold** before any mark: the commit, and every review the clone holds then. Its answer
+  is `incomplete` (`unread` where the server did not answer), never `withdrawn`, and names
+  what was not answered and one cure. While a hold stands, a held review is read as a
+  marked one is, with `pending` where a mark has `failure`:
+  (i) `publish` in that clone never ends with `success` the newest on a commit whose cover
+  needs a held review. It answers `held`, and where a `success` was the newest a `pending`
+  is afterwards (or the answer is `unconfirmed`). That holds also when the stopped
+  `withdraw` ran between two requests of that `publish`.
+  (ii) When the answer is `incomplete` or `unread` after a hold, no open head, as the call
+  last read it, keeps a `success` that needs a held review, or whose commit the clone holds
+  and cannot judge: it has `pending` (`failure` where it needs a withdrawn one: not
+  covered with the marks, the holds left out). A head still covered with the marks by a
+  way through what the call could not walk is held up, never failed. (ii) speaks of the
+  heads the call read: a call cut before it read the list leaves them to its next run.
+  (iii) A hold ends only when a `withdraw` of the same commit in that clone judges it
+  whole: it writes its marks, then removes the hold. The marks are then a whole call's. A
+  whole `withdraw` judges an open head whose newest is `pending` as it judges a green one,
+  against its marks and the holds still standing: one that needs a withdrawn review gets
+  `failure`, one a standing hold still holds up stays `pending`, and one covered is listed
+  in `republish`. A head given `pending` that needs no withdrawn review is green again
+  after one `publish` of it, with no new commit and no review. `pending` is never final.
+  (iv) A hold is never silent. While it stands, every answer of the plugin's commands in
+  that clone names it: the commit, the held reviews and the cure. A `pending` a hold puts
+  on a head says in its description which withdrawal is not complete and the cure. No
+  time ends a hold: one that expired would be the false success again.
+  In a clone that holds no review a stopped `withdraw` writes no hold and answers
+  `withdrawn`: nothing there can cover anything. A review made after the stop is not held:
+  no verdict posted before the withdrawal rested on it. The bound of the design's §4 is no
+  stop: over it, rules 2 and 3 are tried for no one. (The orchestrator, 2026-12-16: a note
+  saying where the call stopped left ways a later `publish` used. The decision is
+  `stopped-withdrawal-decision.md`.)
 - *Final*: a `failure` on a commit is final for that commit. `publish` never leaves a
   `success` as the newest `verify/verdict` on a commit that has a `failure` among its
   statuses when the call's reads could see it: a `publish` whose first read of the
@@ -191,7 +229,10 @@ Terms the sentence rests on (the product's, not the rule's):
   server fails (`Unread` at that request, whichever request it is; for a POST, with the
   status recorded or not, both), or a `withdraw` whose process ends between two of its
   mark writes (the marks it wrote are then the first of the call's, in the order it writes
-  them), and that is then run again with the same arguments leaves
+  them), between its hold and its marks, or, in a whole call, between its last mark and
+  the removal of the hold (a call cut where it leaves a hold is compared after each head
+  its rerun lists in `republish` is published once: the cure's last step), and that is
+  then run again with the same arguments leaves
   the world as the same call leaves it when no request fails: the same newest
   `verify/verdict` on every commit, the same marks in the clone, the same class of answer.
   This holds also when another caller's post lands between two requests of the call that
@@ -234,7 +275,9 @@ Terms the sentence rests on (the product's, not the rule's):
   evidence is judged by its meaning (section 4) against the world, never taken at its
   word: `unread` only when a request of that call failed or the server refused its POST,
   `withdrawn` only when a `failure` stands on the commit or its coverage needs a withdrawn
-  review, `unconfirmed` only when a POST of that call was sent and not confirmed. The rule
+  review, `unconfirmed` only when a POST of that call was sent and not confirmed, `held`
+  only when a hold in that clone lists a review the commit's cover needs, `incomplete`
+  only when a question of that call went unanswered (*Held*). The rule
   refuses such evidence
   only in shapes this page or the design names, and the harness counts each by its kind:
   a review made elsewhere (a copied review directory, a copied clone, a copied machine),
@@ -243,7 +286,8 @@ Terms the sentence rests on (the product's, not the rule's):
   merge bases against the default branch whose count the clone and the server disagree
   on (S3; the design's `publish` step 2), a delta that continues a review from before a
   merge of the default branch into the work, from a tree that merge left below the base
-  (the design's rule 1b; its cure is a delta from the merge: the read of `bfca75d`, S1).
+  (the design's rule 1b; its cure is a delta from the merge: the read of `bfca75d`, S1),
+  a cover that needs a review held by a withdrawal not yet completed (*Held*).
   A refusal of complete
   evidence of any other kind is red: it is a reviewed change that cannot land. The kinds
   are a closed list in the oracle; a kind of refusal the rule gains later is red until
@@ -308,9 +352,16 @@ Terms the sentence rests on (the product's, not the rule's):
     gets the same outcomes from `covers`, `publish` and `withdraw`.
   - `<id>.withdrawn.json`: written by `withdraw`; `{id, reason, at, commit}`, `commit`
     the commit whose withdrawal wrote it. A `withdraw` of a commit computes what to mark
-    with the marks of other commits' withdrawals only (the design's §8, "Run again after a
-    cut"), so it marks the same set however often it runs and wherever an earlier run of
-    it ended.
+    as if no review were marked, this commit's or another's (the design's §8, "Run again
+    after a cut, and in any order"), so it marks the same set however often it runs,
+    wherever an earlier run of it ended, and whichever withdrawals came before it.
+  - `<commit>.hold.json`: written by a stopped `withdraw` (section 1, *Held*), in the same
+    directory, before its first mark; `{commit, reason, at, reviews, unanswered}`:
+    `reviews` the ids of every receipt file in the directory when it was written,
+    `unanswered` what the call could not get answered. Written once, as a marker is: a
+    later stopped call of the same commit leaves it as it is. Removed only by a whole
+    `withdraw` of the same commit in that clone, after that call's last mark. The clone's
+    standing holds are the hold files in it.
   A request's two trees are what **that clone's own git** would have shown the reviewer at
   that moment: the tree of the merge base of the work and the clone's own
   `refs/remotes/origin/<default>` for a full review; git's merge of the two parents as
@@ -372,11 +423,11 @@ Only `compare` and `post_status` raise `NotFound`; a list that cannot be read (a
 | `compare(branch: str, head: str) -> {"merge_base": sha, "ahead_by": int}`; raises `NotFound` when R lacks `head` | a merge base of the branch's tip and `head`, and the number of commits `head` has that the tip lacks | `GET /repos/R/compare/<branch>...<head>` |
 | `pulls(commit: str) -> [{"number", "state": "open"\|"closed", "head": sha, "head_in_repo": bool, "base": str}]` | every pull request that contains the commit, as head or not | `GET /repos/R/commits/<sha>/pulls` |
 | `branch_heads(commit: str) -> [branch names]` | the branches of R whose head is the commit; empty for a commit that lives only in a fork | `GET /repos/R/commits/<sha>/branches-where-head` |
-| `statuses(commit: str) -> [{"context", "state", "description", "target_url", "creator"}]` | newest first; `target_url` may be `None` | `GET /repos/R/commits/<sha>/statuses` |
-| `post_status(commit: str, state: str, description: str, target_url: str \| None = None) -> None`; raises `NotFound` when R lacks `commit` | records a `verify/verdict` status as `identity()` | `POST /repos/R/statuses/<sha>` |
+| `statuses(commit: str) -> [{"context", "state", "description", "target_url", "creator"}]` | newest first; `target_url` may be `None`; `state` is `success`, `failure` or `pending` | `GET /repos/R/commits/<sha>/statuses` |
+| `post_status(commit: str, state: str, description: str, target_url: str \| None = None) -> None`; raises `NotFound` when R lacks `commit` | records a `verify/verdict` status as `identity()`; `state` is `success`, `failure` or `pending` (only a hold posts `pending`) | `POST /repos/R/statuses/<sha>` |
 | `rules(branch: str) -> [{"type", "ruleset_id", "parameters"}]` | the rules active on the branch, from every ruleset | `GET /repos/R/rules/branches/<branch>` |
 | `ruleset(ruleset_id: int) -> {"bypass_actors": [{"actor_id", "actor_type", "bypass_mode"}]}`, the key absent when the token may not see it | one ruleset | `GET /repos/R/rulesets/<id>` |
-| `open_heads() -> [{"number", "head": sha, "commit": sha, "verdict": "success"\|"failure"\|None, "target_url": str\|None}]` | the open pull requests; `commit` is the commit whose newest `verify/verdict` `verdict` is, and `target_url` that status's URL. It is the head when S10 holds; when it is another commit of the pull request, the rule reads the head's own `statuses` and never takes the head as "not green". A green head is judged at the base named by the newest `success` on it that names one (section 1, *Withdrawn*, "Afterwards"): its `target_url` when that names a base under the head, otherwise the head's `statuses` are read | one GraphQL query |
+| `open_heads() -> [{"number", "head": sha, "commit": sha, "verdict": "success"\|"failure"\|"pending"\|None, "target_url": str\|None}]` | the open pull requests; `commit` is the commit whose newest `verify/verdict` `verdict` is, and `target_url` that status's URL. It is the head when S10 holds; when it is another commit of the pull request, the rule reads the head's own `statuses` and never takes the head as "not green". A green head is judged at the base named by the newest `success` on it that names one (section 1, *Withdrawn*, "Afterwards"): its `target_url` when that names a base under the head, otherwise the head's `statuses` are read | one GraphQL query |
 | `identity() -> str` | who this caller posts as | the token's owner |
 
 `post_status` has a third way to fail: `Refused`, the server answered and recorded
@@ -403,19 +454,34 @@ Answers:
 
 ```python
 covers   -> {"covered": bool, "how": "reviewed" | "clean merge of main" | "reviewed integration" | None,
-             "receipts": [ids the judgement used], "reason": str}
-publish  -> {"outcome": "published" | "ungoverned" | "refused" | "withdrawn" | "unconfirmed" | "unread",
+             "receipts": [ids the judgement used], "reason": str, "holds": [...]}
+publish  -> {"outcome": "published" | "ungoverned" | "refused" | "withdrawn" | "held" | "unconfirmed"
+                        | "unread",
              "posted": bool,            # a POST was sent in this call
              "base": sha | None,        # the base its success names (published), else None
              "bypass": "read" | "unread" | None,  # whether the bypass list was read; None before that read
-             "how": ..., "receipts": [...], "reason": str}
-withdraw -> {"outcome": "withdrawn" | "unconfirmed" | "refused" | "unread",
+             "how": ..., "receipts": [...], "reason": str, "holds": [...]}
+withdraw -> {"outcome": "withdrawn" | "incomplete" | "unconfirmed" | "refused" | "unread",
              "marked": [receipt ids], "failed": [commits given failure, the named one first],
+             "pending": [green heads given pending by a hold],
              "kept": [green heads still covered], "not_judged": [green heads not judged here],
+             "republish": [open heads whose newest is pending and that this clone covers],
              "pointers": {head: the description of its newest verify/verdict, verbatim},
-             "reason": str}
+             "reason": str, "holds": [...]}
+# every answer: "holds" lists the clone's standing holds when the call ends, oldest first,
+# each {"commit": sha, "reason": str, "reviews": [ids], "cure": str}; [] when none stands
 ```
 
+`held` (section 1, *Held*): no `success` was posted, because the commit's cover needs a
+review a standing hold lists and is not covered without it; where a `success` was the
+newest, a `pending` was put over it. `withdrawn` comes before it where both hold. A hold's
+`cure` is exactly `fetch the history (git fetch --unshallow origin, or git fetch origin
+<commit>), then run withdraw <commit> again and publish again each head it lists`, with
+the hold's full commit id. The `pending` a hold posts has the description
+`withdrawal of <c12> incomplete: fetch the history, run withdraw <c12> again, then
+publish`, `<c12>` the first 12 hex digits of the hold's commit (103 characters). Its
+readback is a `failure`'s: the newest must be `pending` or `failure`, else it posts
+again, three posts at most, then `unconfirmed`.
 `published`: the status is confirmed on the server, and it names the base of the call.
 `ungoverned`: R is not governed, no `success` was posted, and `reason` says what was read
 (no queue, or which actor may bypass always). `refused`: no POST was sent.
@@ -430,8 +496,12 @@ computed as if no review were marked, those whose markers were written before in
 (by an earlier run of the same withdrawal or by another commit's), so a call run again,
 or after other withdrawals, answers as one uncut call does; it may be empty (the commit has no receipt of its own
 in this clone, and `reason` says where its review is or which commit it rests on).
+`incomplete`: the call stopped (section 1, *Held*); `marked` names what it judged,
+`pending` the heads a hold held up, and `holds` its hold. It comes after `unread` and
+`unconfirmed` where those hold, and before `withdrawn`. `republish`, after a whole call
+that removed a hold: the heads to publish again.
 `unconfirmed`: the readback showed a `success` as the newest status on one of them after
-the call had posted `failure` on it three times. `refused`: R does not hold the commit, and nothing was written, no mark
+the call had posted `failure` (or `pending`) on it three times. `refused`: R does not hold the commit, and nothing was written, no mark
 either. `unread`: a request failed; `failed` and `marked` say what was written before it.
 
 The description `publish` posts is `<how>; review <root id>; <reader> @ <machine>:<git_dir>`
@@ -556,6 +626,19 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `open-head-oldest-named-base` | `withdraw` judges a green open head at the oldest `success` on it that names a base. (The read of `bfca75d`, S5: no world gave an open head two `success`es naming two bases.) |
 | `shortcut-before-governance` | `publish` answers `published` from an earlier `success` that names this base before it reads the rules, so a head published while the repository was governed stays `published` after the queue is taken off. (The read of `6292351`, F5: no world changed governance between two publishes.) |
 | `date-limited-walk` | The rule counts and lists the commits between the base and the head with git's limited walk `B..H`, which stops by commit date. (The builder, 2026-12-14: on a history with a commit dated after its descendants it counted 14 for 12 and refused a head with one merge base.) |
+| `depth-by-route` | The bound of rules 2 and 3 is counted along the route by which `covers` came to a commit, while its answer is remembered per commit. (`stopped-withdrawal-decision.md`, `dp-two-routes`: `withdraw F` left 64 reviews that `covers(F)` can use, and `publish C` succeeded on them; the rule at `ce4f598`.) |
+| `depth-flag-kept` | As `depth-by-route`, with the route's depth flag kept on a covered answer. (`dp-shallow-first`: `withdraw F` marked none of the 68 reviews `publish F` named.) |
+| `stop-says-only` | A stopped `withdraw` writes a note of where it stopped and no hold. (The rule at `ce4f598`: after the history came back, `publish` of H's tree again succeeded on reviews the whole call takes.) |
+| `stop-answers-withdrawn` | A `withdraw` that judged nothing answers `withdrawn`. (`mo-nothing-judged`, with one commit date.) |
+| `unanswered-reads-as-no` | A failed ancestry check reads as "not an ancestor". (`mo-nothing-judged`: the base H's `success` names was left out as not under H.) |
+| `hold-after-marks` | The hold is written after the marks. (`mo-cut`.) |
+| `hold-released-early` | A whole call removes the hold before its marks. (`mo-cut`.) |
+| `hold-released-by-any` | A stopped rerun, or another commit's whole withdrawal, removes the hold. (`mo-shallow-then-whole`, stopped twice.) |
+| `hold-on-the-judged-part` | The hold lists only the reviews that end on the commit's tree. (`mo-shallow-then-whole`: `publish W2` succeeded on `full(W)`.) |
+| `held-heads-kept` | A stopped call gives no `pending` to the heads a hold may hold up. (`mo-sibling-taken`.) |
+| `held-heads-failed` | A stopped call gives `failure` where *Held* gives `pending`. (`mo-sibling-released`: the head could never be published again.) |
+| `publish-rereads-no-hold` | `publish`'s step 6 reads the marks again and not the holds. (`mo-race`.) |
+| `unread-writes-no-hold` | A `withdraw` whose server read of its bases fails after its first post writes no hold. (`mo-server-cut`: a `publish` before the rerun succeeded on a review the whole call takes.) |
 
 ## 7. Running
 

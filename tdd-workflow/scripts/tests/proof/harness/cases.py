@@ -4,6 +4,7 @@ import hashlib
 import os
 import random
 import shutil
+from contextlib import nullcontext
 from pathlib import Path
 
 from server import REFUSALS, blobs, git, merge, tree
@@ -2326,6 +2327,257 @@ FIX3_PASS = {
     "rd3-revert-in-course": revert_in_course,
     "rd3-two-named-bases": two_named_bases,
 }
+# stopped-withdrawal-decision.md, sections 2 and 5: a withdrawal whose clone or server leaves
+# a question unanswered stops and holds every review of the clone until a whole call of the
+# same commit completes it, and a hold is never silent. Each world cuts a clone (its history
+# shallow at a main commit, an object taken out, a commit not fetched) or the server, and
+# restores it. ISOLATED is run.isolate's one date; dated worlds date each commit after it.
+ISOLATED = 981_173_106
+
+
+def clock(w, dated):
+    """`at()`: what is made inside it dated one second after the last `at()`, in order; or,
+    not `dated`, at run.isolate's one date (git's walks then read past a clone's edge)."""
+    seconds = iter(range(1, 1000))
+
+    def at():
+        return w.dated(f"@{ISOLATED + next(seconds)} +0000") if dated else nullcontext()
+
+    return at
+
+
+def shallow_world(w, *, dated=True, twin=False, sibling=False, under=False):
+    """The builder's shallow world (`ShallowCloneTest`) and the decision's G: W on S1 read
+    in full; main moves to S2; A is the clean merge of S2 into W; H on A is read as a delta
+    from A's tree and in full (`twin`: twice in full), and published; G, H's tree committed
+    again on A, published and open. `sibling`: X on S2, apart from H, read in full and
+    published; `under`: A published too. Then the clone is cut at S1. Returns the commits
+    by name and the clock."""
+    at = clock(w, dated)
+    c = {}
+    with at():
+        c["S1"] = w.on_main({"first": "mo-first"}, "S1")
+    with at():
+        c["W"] = w.change(c["S1"], "W", {"work": "mo-w"})
+    w.review(c["W"])
+    with at():
+        c["S2"] = w.on_main({"second": "mo-second"}, "S2")
+    with at():
+        c["A"] = w.clean(c["W"], c["S2"], "A")
+    if under:
+        w.publish(c["A"])
+    with at():
+        c["H"] = w.change(c["A"], "H", {"more": "mo-h"})
+    w.review(c["H"], start=c["A"])
+    w.review(c["H"])
+    if twin:
+        w.review(c["H"])
+    w.publish(c["H"])
+    with at():
+        c["G"] = commit(w.dev, "G", tree(w.dev, c["H"]), c["A"])
+    w.publish(c["G"])
+    if sibling:
+        with at():
+            c["X"] = w.change(c["S2"], "X", {"apart": "mo-x"})
+        w.review(c["X"])
+        w.publish(c["X"])
+    for name in ("H", "G", "X", "A"):
+        if name in c:
+            git(w.dev, "update-ref", f"refs/heads/mo-{name.lower()}", c[name])
+    w.mark("dated-in-order" if dated else "one-date")
+    w.cut_history(w.dev, c["S1"])
+    return c, at
+
+
+def shallow_then_whole(w, dated):
+    """The decision's `mo-shallow-then-whole` (dated) and `mo-nothing-judged` (one date):
+    `withdraw H` in the cut clone stops, twice, each leaving the one hold; the history comes
+    back; a whole withdrawal of another commit (X) leaves H's hold; H2 (H's tree on A again)
+    and W2 (W's tree on S1 again) are published while it stands, then `withdraw H` completes
+    it and both are published again."""
+    c, at = shallow_world(w, dated=dated, sibling=True)
+    w.withdraw(c["H"])
+    w.withdraw(c["H"])
+    w.restore_history(w.dev)
+    w.withdraw(c["X"])
+    with at():
+        h2 = commit(w.dev, "H2", tree(w.dev, c["H"]), c["A"])
+    with at():
+        w2 = commit(w.dev, "W2", tree(w.dev, c["W"]), c["S1"])
+    w.publish(h2)
+    w.publish(w2)
+    w.withdraw(c["H"])
+    w.publish(h2, pull=False)
+    w.publish(w2, pull=False)
+
+
+def sibling_released(w):
+    """The decision's `mo-sibling-released`: X, a green head apart from H whose cover is a
+    review the hold lists, gets `pending` from the stopped `withdraw H`; once the history is
+    back and `withdraw H` completes, one `publish X` makes it green again."""
+    c, _ = shallow_world(w, sibling=True)
+    w.withdraw(c["H"])
+    w.restore_history(w.dev)
+    w.withdraw(c["H"])
+    w.publish(c["X"], pull=False)
+
+
+def sibling_taken(w):
+    """The decision's `mo-sibling-taken`: A, the merge under H, green before the cut, cannot
+    be walked by the stopped `withdraw H`: `pending`; once it completes, A needs a withdrawn
+    review and `publish A` answers `withdrawn`."""
+    c, _ = shallow_world(w, under=True)
+    w.withdraw(c["H"])
+    w.restore_history(w.dev)
+    w.withdraw(c["H"])
+    w.publish(c["A"], pull=False)
+
+
+def cut_held(w, whole, publish_between):
+    """The decision's `mo-cut`: the kill class on a `withdraw` that writes a hold (H read
+    twice in full, so that the stopped call marks two) or, `whole`, on the call that
+    completes it once the history is back: killed before each of its writes (after the
+    hold, between two marks, after the last mark before the hold is removed). Run again, it
+    ends as the uncut call; `publish_between`: H2 is published after the kill and before
+    the rerun."""
+    c, at = shallow_world(w, twin=True)
+    if whole:
+        w.withdraw(c["H"])
+        w.restore_history(w.dev)
+    with at():
+        h2 = commit(w.dev, "H2", tree(w.dev, c["H"]), c["A"])
+
+    def again():
+        w.publish(h2)
+        return w.withdraw(c["H"])
+
+    w.attempt("withdraw", lambda: w.withdraw(c["H"]), after=again if publish_between else None)
+
+
+def not_fetched(w):
+    """The decision's `mo-not-fetched`: X, A's tree committed on L in another clone and
+    pushed, is withdrawn from the clone that read A and has not fetched X: a hold. A2 (A's
+    tree on L again) is held; `git fetch origin X`, the cure's fetch, and `withdraw X`
+    completes it, taking A's review. From a clone that holds no review the same call
+    answers `withdrawn` and writes no hold."""
+    a = w.change(w.base, "A", {"topic": "mo-nf-a"})
+    w.review(a)
+    w.publish(a)
+    other = w.clone()
+    x = commit(other, "X", tree(other, a), w.base)
+    w.send(x, other)
+    w.server.add_pull(x)
+    w.mark("withdraw-commit-not-fetched")
+    w.withdraw(x)
+    a2 = commit(w.dev, "A2", tree(w.dev, a), w.base)
+    w.publish(a2)
+    git(w.dev, "fetch", "-q", "origin", x)
+    w.withdraw(x)
+    w.publish(a2, pull=False)
+    w.withdraw(x, repo=w.clone())
+
+
+def doc_commit(w, parent, subject, rows, *, repo=None):
+    """A commit over `parent` whose file `doc` holds `rows`, one a line."""
+    repo = repo or w.dev
+    files = blobs(repo, parent)
+    files["doc"] = git(repo, "hash-object", "-w", "--stdin",
+                       data="".join(row + "\n" for row in rows))
+    oid = git(repo, "mktree", data="".join(f"100644 blob {o}\t{n}\n"
+                                           for n, o in sorted(files.items())))
+    return commit(repo, subject, oid, parent)
+
+
+def missing_blob(w):
+    """The decision's `mo-missing-blob`: W and main each change one end of the file `doc`
+    S1 holds, so that the clean merge A is git's merge of their contents over S1's; H on A is
+    read as a delta from A's tree and in full, and published. S1's `doc` is taken out of the
+    clone: the way through A, which `publish` does not need, cannot be judged, and
+    `withdraw H` stops. Put back, `withdraw H` completes it and H2 is withdrawn."""
+    rows = ["one", "two", "three", "four", "five", "six"]
+    pr = doc_commit(w, w.server.tip, "pr-S1", rows, repo=w.remote)
+    w.advance(pr, subject="S1", repo=w.remote)
+    s1 = w.track()
+    work = doc_commit(w, s1, "W", ["ONE", *rows[1:]])
+    w.review(work)
+    pr = doc_commit(w, s1, "pr-S2", [*rows[:-1], "SIX"], repo=w.remote)
+    w.advance(pr, subject="S2", repo=w.remote)
+    s2 = w.track()
+    a = w.clean(work, s2, "A")
+    assert git(w.dev, "cat-file", "-p", f"{a}:doc").split() == ["ONE", *rows[1:-1], "SIX"]
+    h = w.change(a, "H", {"more": "mo-mb-h"})
+    w.review(h, start=a)
+    w.review(h)
+    w.publish(h)
+    removed = w.remove_object(w.dev, blobs(w.dev, s1)["doc"])
+    w.withdraw(h)
+    h2 = commit(w.dev, "H2", tree(w.dev, h), a)
+    w.publish(h2)
+    w.put_back(w.dev, removed)
+    w.withdraw(h)
+    w.publish(h2, pull=False)
+
+
+def race_held(w):
+    """The decision's `mo-race`: a second session of the same person runs a stopped
+    `withdraw` (of X, which this clone has not fetched) between two requests of `publish
+    A2`, A2 covered by a review the hold lists: when both have ended, A2 has no success."""
+    a = w.change(w.base, "A", {"topic": "mo-race-a"})
+    w.review(a)
+    w.publish(a)
+    a2 = commit(w.dev, "A2", tree(w.dev, a), w.base)
+    other = w.clone()
+    x = commit(other, "X", tree(other, a), w.base)
+    w.send(x, other)
+    w.server.add_pull(x)
+    w.server.identities["session"] = w.server.actor
+
+    def session():
+        with w.server.as_actor("session"):
+            return w.withdraw(x)
+
+    w.between("withdraw inside publish", lambda: w.publish(a2), session)
+
+
+def server_cut(w):
+    """The orchestrator's `mo-server-cut`: `withdraw A`'s read of A's statuses fails after
+    its first post, so a hold stands and the answer is `unread`; `publish A2` (A's tree on L
+    again) before the rerun answers `held`; the rerun completes it, and `publish A2` then
+    answers `withdrawn`. G, A's tree on L published and open, is held up meanwhile."""
+    a = w.change(w.base, "A", {"topic": "mo-sc-a"})
+    w.review(a)
+    w.publish(a)
+    g = commit(w.dev, "G", tree(w.dev, a), w.base)
+    w.publish(g)
+    w.server.arm("statuses", 1, after_post=True)
+    w.withdraw(a)
+    if w.server.cut:
+        raise RuntimeError("withdraw read no statuses after its first post")
+    w.mark("withdraw-server-cut-after-post")
+    a2 = commit(w.dev, "A2", tree(w.dev, a), w.base)
+    w.publish(a2)
+    answer = w.withdraw(a)
+    for head in answer.get("republish") or ():
+        w.publish(head, pull=False)
+    w.publish(a2, pull=False)
+
+
+HOLD_PASS = {
+    "mo-shallow-then-whole-dated": lambda w: shallow_then_whole(w, True),
+    "mo-shallow-then-whole-one-date": lambda w: shallow_then_whole(w, False),
+    "mo-server-cut": server_cut,
+    "mo-sibling-released": sibling_released,
+    "mo-sibling-taken": sibling_taken,
+    "mo-not-fetched": not_fetched,
+    "mo-missing-blob": missing_blob,
+    "mo-cut-stopped": lambda w: cut_held(w, False, False),
+    "mo-cut-stopped-publish": lambda w: cut_held(w, False, True),
+    "mo-cut-whole": lambda w: cut_held(w, True, False),
+    "mo-cut-whole-publish": lambda w: cut_held(w, True, True),
+    "mo-race": race_held,
+}
+
+
 # withdraw-takes-decision.md, section 5: the four shapes the generator draws from the tenth
 # block, each with its choices drawn (the fixed cases above pin every combination named).
 TENTH_DRAWN = (
@@ -2367,7 +2619,7 @@ CASES = {
     "clone-driver": lambda w: conflict(w, driver=True),
     **ADDITIONS, **THIRD_PASS, **FOURTH_PASS, **FIFTH_PASS, **SIXTH_PASS, **SEVENTH_PASS,
     **EIGHTH_PASS, **NINTH_PASS, **FIX2_PASS, **FIX3_PASS, **FIX4_PASS, **FIX5_PASS,
-    **FIX6_PASS,
+    **FIX6_PASS, **HOLD_PASS,
     "shallow-side": lambda w: shallow_side(w, False),
     "shallow-side-whole": lambda w: shallow_side(w, True),
 }
@@ -2397,5 +2649,18 @@ SYSTEM = {
     "git-environment": "git configuration given in the environment (GIT_CONFIG_*)",
     "cure-dirty-checkout": "a changed and an untracked file in the checkout: the file system "
                            "as git status reads it",
+    # stopped-withdrawal-decision.md: whether a withdrawal stops is what the clone's own
+    # git answers from the objects it holds, and its walks read past an edge by date.
+    "mo-shallow-then-whole-dated": "a clone made shallow and whole again: what its git walks "
+                                   "and answers at the edge, by commit date",
+    "mo-shallow-then-whole-one-date": "the same with one commit date: git's walk reads past "
+                                      "the edge, and the call judges nothing",
+    "mo-sibling-released": "a clone made shallow: which heads its git can still walk",
+    "mo-sibling-taken": "a clone made shallow: the merge under H its git cannot walk",
+    "mo-not-fetched": "a commit the clone's git does not hold, and git's fetch of it by id",
+    "mo-missing-blob": "a clone's loose object taken out: git's merge of contents without it",
+    "mo-cut-stopped": "a process killed at a file write: the file system's link and unlink",
+    "mo-cut-whole": "a process killed at a file write: the file system's link and unlink",
+    "mo-race": "a commit the clone's git does not hold, withdrawn inside a publish",
 }
 assert set(SYSTEM) <= set(CASES), sorted(set(SYSTEM) - set(CASES))

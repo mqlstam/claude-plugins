@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -17,7 +18,8 @@ sys.dont_write_bytecode = True
 
 from cases import CASES
 from generator import RANGE, generate
-from mutations import MUTATIONS, RULE, WITNESSES, DoesNotApply, load, source
+from mutations import (MUTATIONS, RULE, UNIT, UNIT_WORDS, WITNESSES, DoesNotApply, load,
+                       source)
 from server import REFUSALS
 from oracle import Red
 from world import CureMade, World
@@ -280,7 +282,8 @@ def differences(uncut, cut):
     the other that `success` the newest, where *Afterwards* lets it stand; or it landed
     after the call's last read of the head, and one end is that `success` standing, the
     other what *Afterwards* gives for it (a run that read it judged it so)."""
-    (first, (verdicts, marks, ends)), (again, (verdicts2, marks2, ends2)) = uncut, cut
+    (first, (verdicts, marks, ends, holds)), (again, (verdicts2, marks2, ends2, holds2)) = (
+        uncut, cut)
     found = []
     if first != again:
         found.append(f"answered {again} where the uncut call answered {first}")
@@ -300,6 +303,10 @@ def differences(uncut, cut):
         if marks.get(clone, []) != marks2.get(clone, []):
             found.append(f"left marks {marks2.get(clone, [])} in {clone}, the uncut call "
                          f"{marks.get(clone, [])}")
+    for clone in sorted(holds.keys() | holds2.keys()):
+        if holds.get(clone, []) != holds2.get(clone, []):
+            found.append(f"left holds {holds2.get(clone, [])} in {clone}, the uncut call "
+                         f"{holds.get(clone, [])}")
     return found
 
 
@@ -419,6 +426,40 @@ def world_of(name):
     return (name, CASES[name]) if isinstance(name, str) else (name, generate)
 
 
+# A pinned world the harness cannot judge is a unit test of the plugin's own (the builder's
+# deep worlds, where the oracle's search of every set of marks does not end): run in a
+# process of its own with the rule, or the mutant, in verify_verdict's place. Its property
+# is read from the words of the assertion that failed.
+UNIT_RUN = """
+import sys, unittest
+tests, harness, test, name = sys.argv[1:5]
+sys.path[:0] = [harness, tests]
+import mutations
+if name:
+    sys.modules["verify_verdict"] = mutations.load(name)
+result = unittest.TextTestRunner(stream=sys.stderr, verbosity=0).run(
+    unittest.defaultTestLoader.loadTestsFromName(test))
+for _, text in result.failures + result.errors:
+    print(text)
+sys.exit(0 if result.wasSuccessful() and result.testsRun else 1)
+"""
+
+
+def unit_problems(witness, mutation=None):
+    """The reds of a pinned unit test (`unit:<module.Class.test>`), each as (property,
+    text): one per property whose words `UNIT_WORDS` gives in the failure, else `claim`.
+    None when it passes."""
+    test = witness.removeprefix(UNIT)
+    proc = subprocess.run([sys.executable, "-c", UNIT_RUN, str(HERE.parents[1]), str(HERE),
+                           test, mutation or ""], capture_output=True, text=True,
+                          timeout=1800, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    if proc.returncode == 0:
+        return []
+    text = proc.stdout.strip() or proc.stderr.strip()[-2000:]
+    found = [Red(prop, text[-600:]) for prop, words in UNIT_WORDS.items() if words in text]
+    return found or [Red("claim", text[-600:])]
+
+
 def regressions(args, names, witnesses=WITNESSES, resolve=world_of):
     """INTERFACE.md section 6, held: each named mutation is red on every one of its pinned
     worlds for the property that world names, and the rule as it is is green on each. Red
@@ -444,14 +485,19 @@ def regressions(args, names, witnesses=WITNESSES, resolve=world_of):
             faults.append(f"{name} has no pinned world")
         for witness, wanted in pinned if mutant else ():
             try:
-                world, build = resolve(witness)
+                unit = isinstance(witness, str) and witness.startswith(UNIT)
+                if not unit:
+                    world, build = resolve(witness)
                 if witness not in on_rule:
-                    on_rule[witness] = judge(world, build, real, rename=False).problems
+                    on_rule[witness] = (unit_problems(witness) if unit
+                                        else judge(world, build, real, rename=False).problems)
                 if on_rule[witness]:
                     first = on_rule[witness][0]
                     faults.append(f"the rule is red on {witness}: [{first.prop}] {first.why}")
                     continue
-                found = {red.prop for red in judge(world, build, mutant, rename=False).problems}
+                found = {red.prop for red in (
+                    unit_problems(witness, name) if unit
+                    else judge(world, build, mutant, rename=False).problems)}
                 if not found:
                     faults.append(f"green on {witness}")
                 elif wanted not in found:

@@ -262,7 +262,14 @@ TENTH = NINTH + 2 * len(NINTH_DRAWN)
 # Eight worlds of each tenth-pass shape: each draws two or three choices, and eight gave
 # every choice of every shape at least one world (named in SUITE-NOTES).
 TENTH_WORLDS = 8
-RANGE = range(0, TENTH + TENTH_WORLDS * len(TENTH_DRAWN))
+ELEVENTH = TENTH + TENTH_WORLDS * len(TENTH_DRAWN)
+# stopped-withdrawal-decision.md, section 5: the eleventh block cuts the clone before a
+# `withdraw` (one object it holds taken out: the commit, a commit of its line, or a tree or
+# blob of the line), publishes the open heads while it stands, restores it and runs the
+# same call again (`World.object_cut`). Its families are the ninth's and the tenth's, each a
+# history that withdraws, twice in turn.
+ELEVENTH_DRAWN = (*NINTH_DRAWN, *TENTH_DRAWN)
+RANGE = range(0, ELEVENTH + 2 * len(ELEVENTH_DRAWN))
 
 # Section 2: how often a world draws each kind of rules. Most are governed. Seeds before
 # 491 keep the governed repository the earlier runs built: the page and the mutations pin
@@ -345,10 +352,15 @@ def generate(w):
     elif w.seed < TENTH:
         w.open_doors()
         family = NINTH_DRAWN[(w.seed - NINTH) % len(NINTH_DRAWN)]
-    else:
+    elif w.seed < ELEVENTH:
         w.open_doors()
         family = TENTH_DRAWN[(w.seed - TENTH) % len(TENTH_DRAWN)]
         w.twin_pointer = random.Random(f"twin-pointer/{w.seed}")
+    else:
+        w.open_doors()
+        family = ELEVENTH_DRAWN[(w.seed - ELEVENTH) % len(ELEVENTH_DRAWN)]
+        w.twin_pointer = random.Random(f"twin-pointer/{w.seed}")
+        w.object_cut = random.Random(f"object-cut/{w.seed}")
     if w.seed >= RULES:
         kinds = GOVERNANCE
         if w.seed >= NINTH and family not in RULES_LOST:
