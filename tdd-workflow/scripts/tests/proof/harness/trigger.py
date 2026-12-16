@@ -10,7 +10,9 @@ The files a world loads or runs are computed, not listed: from the harness's own
 file in it) and every script of tdd-workflow/scripts it names outside its docstrings (a
 script run as a subprocess is named), then the same for each Python file reached, by AST.
 An import that names no local file and no module of Python's standard library, and an
-import whose name is not written out, stop it: the set would be incomplete.
+import whose name is not written out, stop it: the set would be incomplete. A pinned world
+that is a unit test (`unit:<module...>` in mutations.py) runs its module of the tests
+directory and every module of that directory it imports, which are judged too.
 
     python3 trigger.py BASE HEAD   `run=true` or `run=false`, from the files
                                    `git diff BASE...HEAD` names: printed, and appended to
@@ -164,9 +166,32 @@ def _named(text, word):
     return False
 
 
+def unit_tests(mutations_file=HARNESS / "mutations.py", tests=SCRIPTS / "tests"):
+    """The test modules section 6's unit witnesses run: each `unit:<module...>` that
+    mutations.py writes out, and every module of the tests directory those import, by
+    AST (the harness's own and the scripts are in `reached`)."""
+    todo = [tests / f"{node.value[len('unit:'):].split('.')[0]}.py"
+            for node in ast.walk(ast.parse(mutations_file.read_text(encoding="utf-8")))
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            and node.value.startswith("unit:") and len(node.value) > len("unit:")]
+    found = set()
+    while todo:
+        path = todo.pop()
+        if path in found or not path.is_file():
+            continue
+        found.add(path)
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            names = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
+                     else [node.module] if isinstance(node, ast.ImportFrom) and node.module
+                     else [])
+            for name in names:
+                todo += module_files(name, [tests]) or []
+    return found
+
+
 def judged(paths, reach=None):
     """Whether a change to these repository paths is one the proof workflow judges."""
-    reach = reached() if reach is None else reach
+    reach = (reached() | unit_tests()) if reach is None else reach
     files = {path.relative_to(ROOT).as_posix() for path in reach}
     return any(path in files or path.startswith(ALWAYS[0]) or path in ALWAYS[1:]
                for path in paths)

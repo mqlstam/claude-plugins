@@ -377,7 +377,11 @@ class TriggerTest(unittest.TestCase):
         cases = {
             "README.md": "run=false",
             "tdd-workflow/scripts/agent_app.py": "run=false",
-            "tdd-workflow/scripts/tests/test_verify_publish.py": "run=false",
+            "tdd-workflow/scripts/tests/test_pr_review_flow.py": "run=false",
+            # The unit witnesses of section 6 and the test modules they import.
+            "tdd-workflow/scripts/tests/test_proof_witnesses.py": "run=true",
+            "tdd-workflow/scripts/tests/test_verify_stopped_withdrawal.py": "run=true",
+            "tdd-workflow/scripts/tests/test_verify_publish.py": "run=true",
             "tdd-workflow/scripts/verify_verdict.py": "run=true",
             "tdd-workflow/scripts/bounded.py": "run=true",
             "tdd-workflow/scripts/verify-state.py": "run=true",
