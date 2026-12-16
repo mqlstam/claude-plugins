@@ -28,8 +28,9 @@ jobs:
         # witnesses run in tdd-workflow-proof.yml.
         include:
           - os: ubuntu-latest
-            # The slowest measured, 6m06 at 01973fa (run 49327314154): twice that is 13.
-            timeout: 13
+            # An estimate until GitHub has run it: 963 s on the worker under load at 4a675f9,
+            # of which the fixed cases took 705 s. Set to twice the first GitHub measurement.
+            timeout: 30
           - os: macos-latest
             # An estimate until GitHub has run it: 7 minutes of the other tests plus the
             # fixed cases the system decides (cases.SYSTEM; at 01973fa all fixed cases took
