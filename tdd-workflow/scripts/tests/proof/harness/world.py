@@ -1714,7 +1714,8 @@ class World:
         interrupted = set()
         if answer["outcome"] == "unconfirmed":
             # Section 1, Withdrawn (a): the two exceptions.
-            interrupted = ({h for h in answer["failed"] if contested(events, actor, h)}
+            interrupted = ({h for h in (*answer["failed"], *(answer.get("pending") or ()))
+                            if contested(events, actor, h)}
                            | put_back_refused(events, actor))
             if not interrupted:
                 self.red("unconfirmed without three failures each superseded by another "

@@ -492,10 +492,11 @@ def refused_first(events, actor, head):
 def put_back_refused(events, actor):
     """Section 1, Withdrawn (a), the second exception: the commits on which the server
     refused a `failure` the call posted after its first POST (over a `success` on an open
-    head, or posting again at its readback). That `success` is still the newest, and the
-    answer is `unconfirmed`."""
+    head, or posting again at its readback), or a `pending` a hold posts (Held: a
+    refusal ends nothing else, and the head is the next call's). That `success` is still
+    the newest, and the answer is `unconfirmed`."""
     return {e.commit for e in posts_of(events, actor)[1:]
-            if e.action == "refused" and e.state == "failure"}
+            if e.action == "refused" and e.state in ("failure", "pending")}
 
 
 def answered_posts(events, actor):
@@ -586,7 +587,8 @@ def given_failure(events, actor):
 
 
 def contested(events, actor, head):
-    """Section 1(a). Each failure must have its own reply on the same commit."""
+    """Section 1(a). Each failure must have its own reply on the same commit; a `pending`
+    a hold posts is read back as a failure is (section 4)."""
     failures = 0
     unanswered = False
     read_back = False
@@ -598,7 +600,7 @@ def contested(events, actor, head):
                 read_back = event.state == "success"
             continue
         read_back = False
-        if event.actor == actor and event.state == "failure":
+        if event.actor == actor and event.state in ("failure", "pending"):
             if unanswered:
                 return False
             failures += 1

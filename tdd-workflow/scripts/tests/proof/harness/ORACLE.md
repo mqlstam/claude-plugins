@@ -674,7 +674,11 @@ only, and `kept` needs the holds too; it judges a head whose newest is `pending`
 green one: `failure` where it needs a withdrawn review, left `pending` where a standing
 hold holds it up, and listed in `republish` where the clone covers it with the marks and
 the holds still standing, exactly those. Section 4's `pending` lists every head the call
-gave it. The Gate takes only a
+gave it. Three excuses, the existing contract applied to `pending` (the design's
+ruling of 12-16): a head whose `pending` post failed or was refused is the next call's,
+and a refused or contested `pending` excuses `unconfirmed` as a `failure` does; a
+completing call cut after its last mark and the hold's removal may answer `unread`; a
+new hold stands with `unconfirmed` as with `incomplete` or `unread`. The Gate takes only a
 newest success: a head whose newest is a hold's `pending` never lands (`World.gate`).
 
 **Never silent (`never-silent`).** Every answer of `covers`, `publish` and `withdraw` has
