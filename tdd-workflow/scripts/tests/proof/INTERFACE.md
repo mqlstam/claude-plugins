@@ -465,7 +465,7 @@ withdraw -> {"outcome": "withdrawn" | "incomplete" | "unconfirmed" | "refused" |
              "marked": [receipt ids], "failed": [commits given failure, the named one first],
              "pending": [green heads given pending by a hold],
              "kept": [green heads still covered], "not_judged": [green heads not judged here],
-             "republish": [open heads whose newest is pending and that this clone covers],
+             "republish": [open heads whose newest is pending and that this clone covers],  # a whole call
              "pointers": {head: the description of its newest verify/verdict, verbatim},
              "reason": str, "holds": [...]}
 # every answer: "holds" lists the clone's standing holds when the call ends, oldest first,
@@ -498,8 +498,9 @@ or after other withdrawals, answers as one uncut call does; it may be empty (the
 in this clone, and `reason` says where its review is or which commit it rests on).
 `incomplete`: the call stopped (section 1, *Held*); `marked` names what it judged,
 `pending` the heads a hold held up, and `holds` its hold. It comes after `unread` and
-`unconfirmed` where those hold, and before `withdrawn`. `republish`, after a whole call
-that removed a hold: the heads to publish again.
+`unconfirmed` where those hold, and before `withdrawn`. `republish`, in a whole call (*Held*
+(iii)): the open heads whose newest is `pending` and that this clone covers, to publish
+again.
 `unconfirmed`: the readback showed a `success` as the newest status on one of them after
 the call had posted `failure` (or `pending`) on it three times. `refused`: R does not hold the commit, and nothing was written, no mark
 either. `unread`: a request failed; `failed` and `marked` say what was written before it.
