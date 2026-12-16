@@ -132,9 +132,13 @@ class RealMachineIdTest(unittest.TestCase):
             self.assertEqual(vv.read_machine_id(), mid)
 
     def test_missing_machine_id_refuses_covers_and_publish_but_withdraw_still_posts_failure(self):
+        """Without the identifier no receipt is read, so `withdraw` stops after its first
+        post: it holds every review of the clone and answers `incomplete` (INTERFACE section
+        1, *Held*: a question this machine does not answer)."""
+
         def scenario(w: World):
             a = w.change(w.base, "A", {"f": "v1"})
-            w.review(a)
+            r = w.review(a)
             w.send(a)
             with mock.patch.object(vv, "read_machine_id", return_value=None):
                 cov = vs.covers(str(w.dev), a, w.base, machine=None)
@@ -145,11 +149,12 @@ class RealMachineIdTest(unittest.TestCase):
                 self.assertFalse(pub["posted"])
                 self.assertIn("machine identifier", pub["reason"])
                 wd = vs.withdraw(str(w.dev), a, "bad", w.server, machine=None)
-                self.assertEqual(wd["outcome"], "withdrawn")
+                self.assertEqual(wd["outcome"], "incomplete", wd["reason"])
                 self.assertEqual(wd["failed"], [a])
                 self.assertEqual(wd["marked"], [])
                 self.assertEqual(w.server.verdict(a), "failure")
                 self.assertIn("machine identifier", wd["reason"])
+                self.assertEqual([(h["commit"], h["reviews"]) for h in wd["holds"]], [(a, [r])])
 
         _run_world(scenario)
 

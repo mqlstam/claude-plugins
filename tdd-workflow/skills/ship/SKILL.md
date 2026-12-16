@@ -27,6 +27,10 @@ Exit 6 (`verdict=ungoverned`): the review holds, but nothing gates this reposito
 default branch has no merge queue, or someone may bypass it by pushing directly), so no
 status was posted. Land with the merge line it printed and say in the report that the
 landing was not gated, with the line `publish` printed about it.
+Exit 7 (`verdict=held`): a `withdraw` in this clone stopped before it could judge its
+commit whole, and this commit's cover needs a review it holds. Every answer's first line
+names the hold and its cure: do exactly that (fetch the history, run that `withdraw` again,
+then `publish` each head it lists), then `publish` this commit again.
 
 **Push** always as the commit you checked, never as a branch name:
 `$S/agent-github-token.py run git push origin <SHA>:refs/heads/<branch>`. A push to a PR
@@ -84,9 +88,13 @@ Yours:
 - `landed_elsewhere`, or a `baseRefName` that is not `<base>`: the PR was retargeted and
   merged into that branch. Start the report with it; undo nothing yourself.
 - A verdict that turns out wrong:
-  `$S/verify-state.py withdraw <commit> --reason "<why>"`, and
+  `$S/verify-state.py withdraw <commit> --reason "<why>"`, in a clone that holds the
+  commit (`git fetch origin <commit>` first), and
   `$S/merge-queue.py dequeue <PR> --repo <repo>` when it is queued. `publish` then exits
-  4 for that commit for good: the fix is a new commit and a full review.
+  4 for that commit for good: the fix is a new commit and a full review. `withdraw` exit 7
+  (`withdraw=incomplete`): it could not judge the commit whole here, so it holds every
+  review of this clone until it is run again whole: do what its cure says, then `publish`
+  each head it lists under `publish again`.
 - When the only approval is a GitHub review, a new head needs the owner again.
 - After `merged`: one short report. A landing under the standing approval that is large,
   that the owner did not approve in words, or that is high-risk tells the owner once

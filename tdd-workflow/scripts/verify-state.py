@@ -32,7 +32,12 @@ Landing v2 (plugin 1.23.0):
   6, the review holds and the merge line is printed.
 - `withdraw` posts `failure` on the named commit from any clone, marks every receipt its
   coverage rests on in this clone, fails open green PR heads that lose coverage, and reads
-  every failure back (at most three posts per commit).
+  every failure back (at most three posts per commit). Fetch the commit first: where a
+  question its judgement needs goes unanswered here (a commit or history the clone lacks),
+  it stops (`incomplete`, exit 7) and holds every review of the clone, `publish` answers
+  `held` (exit 7) and held heads get `pending`, until the same `withdraw` runs whole and
+  lists the held heads one `publish` makes green again; every command names the hold and
+  its cure until then.
 - `adopt-squash` prints the `git merge -s ours` command for the agent to run; it runs no
   merge itself.
 """
@@ -360,9 +365,12 @@ def _classify_integration(
             continue
         if exp[0] != act[0]:
             mode_changed.append(path)
+        if GITLINK in (exp[0], act[0]):  # a submodule's commit has no text to hold markers
+            no_markers.append(path)
+            continue
         exp_text = sandbox.blob_text(exp[1])
         act_text = sandbox.blob_text(act[1])
-        if exp_text is None or act_text is None or "\x00" in exp_text or "\x00" in act_text:
+        if "\x00" in exp_text or "\x00" in act_text:
             no_markers.append(path)
             continue
         exp_lines = exp_text.splitlines()
@@ -425,6 +433,138 @@ def _classify_integration(
     }
 
 
+def _question_review(
+    root: Path,
+    common: Path,
+    kind: str,
+    request: dict,
+    head: str,
+    machine_id: str | None,
+    after: str | None,
+    from_commit: str | None,
+    target_commit: str | None,
+) -> str | None:
+    """Fill `request` with the trees the reviewer reads and ask the rule whether a READY end
+    of it would cover the commit (§4): the refusal, or None. A question git does not answer
+    raises `verify_verdict.Unanswered`."""
+    with _Sandbox(common) as sandbox:
+        if kind == "integration":
+            if target_commit is None and not head_is_clean(root):
+                return (
+                    "an integration review reads the merge commit, so the checkout must equal "
+                    "HEAD; commit or remove what differs"
+                )
+            parents = sandbox.parents_of(head)
+            if len(parents) != 2:
+                return "commit is not a merge of two parents; integration review reads a merge of main"
+            ours, theirs = parents
+            ref_name, main_tip, _ = GitPort.tracking_tip(str(root))
+            if main_tip is not None and not sandbox.is_ancestor(theirs, main_tip):
+                return (
+                    f"the merged-in parent {theirs[:12]} is not part of {ref_name}; "
+                    "only an integration of the fetched default branch is accepted"
+                )
+            clean, expected, conflicted = sandbox.merge_two_parents_with_conflicts(ours, theirs)
+            actual = sandbox.tree_of(head)
+            if clean and actual == expected:
+                return "commit is git's clean merge; no integration review needed, run `publish`"
+            edited = set(sandbox.diff_paths(expected, actual))
+            paths = sorted(set(conflicted) | edited) or ["(the merge commit's tree)"]
+            stats = _classify_integration(sandbox, expected, actual, conflicted)
+            request.update(
+                tree=actual,
+                base=expected,
+                paths=paths,
+                merge=head,
+                parents=[ours, theirs],
+                integration=stats,
+            )
+        else:
+            if target_commit is not None:
+                tree = sandbox.tree_of(head)
+                contents = commit_contents(root, head)
+            else:
+                contents = tree_contents(root, write=True)
+                tree = snapshot_tree(root, contents)
+
+            if kind == "full":
+                ref_name, main_tip, _ = GitPort.tracking_tip(str(root))
+                if main_tip is None:
+                    base_tree = None
+                else:
+                    bases = sandbox.merge_bases(head, main_tip)
+                    if not bases:
+                        return f"{head[:12]} and {ref_name} have no merge base"
+                    base_tree = sandbox.tree_of(bases[0])
+                    if sandbox.has_shallow_file():
+                        print(
+                            "note: this clone has a shallow file; `publish` refuses if any needed object is missing",
+                            file=sys.stderr,
+                        )
+            else:  # delta
+                # Determine whether this delta starts from a commit (--from or non-review rev) or a review id.
+                commit_base: str | None = from_commit
+                review_after: str | None = after
+                if commit_base is None and review_after is not None:
+                    # Positional arg: if it's not a known 16-hex review id and resolves as a commit, treat as commit base.
+                    if request_of(root, review_after) is None:
+                        resolved = GitPort.resolve_commit(str(root), review_after)
+                        if resolved is not None:
+                            commit_base = resolved
+                            review_after = None
+
+                if commit_base is not None:
+                    base_oid = GitPort.resolve_commit(str(root), commit_base)
+                    if not base_oid:
+                        return f"base commit {commit_base!r} is not a valid commit"
+                    base_tree = sandbox.tree_of(base_oid)
+                    request["baseCommit"] = base_oid
+                    if tree == base_tree:
+                        return f"nothing changed since commit {base_oid[:12]}; if that commit is covered, run `publish`"
+                else:
+                    common_real = os.path.realpath(str(common))
+                    review_after = review_after or newest_receipt(root, root, machine_id, common_real)
+                    if review_after is None:
+                        return (
+                            "a delta review re-reads changes since an earlier review, and this "
+                            "checkout has none that ended here; start with `review-start --full` or "
+                            "`review-start --delta --from <commit>`"
+                        )
+                    prev_req = request_of(root, review_after)
+                    prev_rec = receipt_of(root, review_after)
+                    if prev_req is None or prev_rec is None:
+                        return f"review {review_after} has no request or no receipt; start with `review-start --full`"
+                    if (reviews_dir(root) / f"{review_after}.withdrawn.json").exists():
+                        return f"review {review_after} was withdrawn; start with `review-start --full`"
+                    origin_err = _origin_mismatch_reason(prev_rec, machine_id, common_real)
+                    if origin_err is not None:
+                        return origin_err
+                    if prev_req.get("kind") == "integration" and prev_rec.get("verdict") != "READY":
+                        return (
+                            f"integration review {review_after} ended {prev_rec.get('verdict')}; "
+                            "fix the merge commit and run `review-start --integration`"
+                        )
+                    base_tree = prev_req["tree"]
+                    request["predecessor"] = review_after
+                    if tree == base_tree:
+                        if prev_rec.get("verdict") != "NEEDS_FIX":
+                            return (
+                                f"nothing changed since review {review_after}, which ended READY; "
+                                "commit and run `publish`"
+                            )
+                        # Unchanged re-read of a NEEDS_FIX review: keep its base and paths.
+                        paths = list(prev_req.get("paths") or [])
+                        base_tree = prev_req.get("base")
+                        request["reread"] = True
+                        request.update(tree=tree, base=base_tree, paths=paths, digest=digest(contents))
+
+            if "paths" not in request:
+                paths = tree_paths_in_sandbox(sandbox, base_tree, tree)
+                request.update(tree=tree, base=base_tree, paths=paths, digest=digest(contents))
+
+        return verify_verdict.refusal_before_review(str(root), sandbox, machine_id, request, head)
+
+
 def review_start(
     root: Path,
     kind: str,
@@ -434,7 +574,6 @@ def review_start(
     target_commit: str | None = None,
 ) -> int:
     common = common_git_dir(root)
-    common_real = os.path.realpath(str(common))
     machine_id = read_machine_id()
     review_id = os.urandom(8).hex()
 
@@ -461,174 +600,13 @@ def review_start(
     if target_commit is not None:
         request["commitSnapshot"] = head
 
-    with _Sandbox(common) as sandbox:
-        if kind == "integration":
-            if target_commit is None and not head_is_clean(root):
-                print(
-                    "refused: an integration review reads the merge commit, so the checkout must equal "
-                    "HEAD; commit or remove what differs"
-                )
-                return 1
-            parents = sandbox.parents_of(head)
-            if parents is None or len(parents) != 2:
-                print("refused: commit is not a merge of two parents; integration review reads a merge of main")
-                return 1
-            ours, theirs = parents
-            ref_name, main_tip, _ = GitPort.tracking_tip(str(root))
-            if main_tip is not None:
-                ok_anc, on_main = sandbox.is_ancestor(theirs, main_tip)
-                if not ok_anc:
-                    msg = f"cannot verify ancestry of {theirs[:12]} against {ref_name}"
-                    if sandbox.has_shallow_file():
-                        msg += " (shallow clone; `publish` will refuse it)"
-                    print(f"refused: {msg}")
-                    return 1
-                if not on_main:
-                    print(
-                        f"refused: the merged-in parent {theirs[:12]} is not part of {ref_name}; "
-                        "only an integration of the fetched default branch is accepted"
-                    )
-                    return 1
-            ok_m, clean, expected, conflicted = sandbox.merge_two_parents_with_conflicts(ours, theirs)
-            if not ok_m or expected is None:
-                msg = f"cannot compute git's merge of {ours[:12]} and {theirs[:12]}"
-                if sandbox.has_shallow_file():
-                    msg += " (shallow clone; `publish` will refuse it)"
-                print(f"refused: {msg}")
-                return 1
-            actual = sandbox.tree_of(head)
-            if actual is None:
-                print(f"refused: cannot read tree of {head[:12]}")
-                return 1
-            if clean and actual == expected:
-                print("refused: commit is git's clean merge; no integration review needed, run `publish`")
-                return 1
-            edited = set(sandbox.diff_paths(expected, actual))
-            paths = sorted(set(conflicted) | edited) or ["(the merge commit's tree)"]
-            stats = _classify_integration(sandbox, expected, actual, conflicted)
-            request.update(
-                tree=actual,
-                base=expected,
-                paths=paths,
-                merge=head,
-                parents=[ours, theirs],
-                integration=stats,
-            )
-        else:
-            if target_commit is not None:
-                tree = sandbox.tree_of(head)
-                if tree is None:
-                    print(f"refused: cannot read tree of commit {head[:12]}")
-                    return 1
-                contents = commit_contents(root, head)
-            else:
-                contents = tree_contents(root, write=True)
-                tree = snapshot_tree(root, contents)
-
-            if kind == "full":
-                ref_name, main_tip, _ = GitPort.tracking_tip(str(root))
-                if main_tip is None:
-                    base_tree = None
-                else:
-                    ok_mb, bases = sandbox.merge_bases(head, main_tip)
-                    if not ok_mb or not bases:
-                        msg = f"cannot compute merge-base of {head[:12]} and {ref_name}"
-                        if sandbox.has_shallow_file():
-                            msg += " (shallow clone; `publish` will refuse it)"
-                        print(f"refused: {msg}")
-                        return 1
-                    base_tree = sandbox.tree_of(bases[0])
-                    if base_tree is None:
-                        print(f"refused: cannot read base tree of {bases[0][:12]}")
-                        return 1
-                    if sandbox.has_shallow_file():
-                        print(
-                            "note: this clone has a shallow file; `publish` refuses if any needed object is missing",
-                            file=sys.stderr,
-                        )
-            else:  # delta
-                # Determine whether this delta starts from a commit (--from or non-review rev) or a review id.
-                commit_base: str | None = from_commit
-                review_after: str | None = after
-                if commit_base is None and review_after is not None:
-                    # Positional arg: if it's not a known 16-hex review id and resolves as a commit, treat as commit base.
-                    if request_of(root, review_after) is None:
-                        resolved = GitPort.resolve_commit(str(root), review_after)
-                        if resolved is not None:
-                            commit_base = resolved
-                            review_after = None
-
-                if commit_base is not None:
-                    base_oid = GitPort.resolve_commit(str(root), commit_base)
-                    if not base_oid:
-                        print(f"refused: base commit {commit_base!r} is not a valid commit")
-                        return 1
-                    base_tree = sandbox.tree_of(base_oid)
-                    if base_tree is None:
-                        print(f"refused: cannot read tree of base commit {base_oid[:12]}")
-                        return 1
-                    request["baseCommit"] = base_oid
-                    if tree == base_tree:
-                        print(
-                            f"refused: nothing changed since commit {base_oid[:12]}; "
-                            "if that commit is covered, run `publish`"
-                        )
-                        return 1
-                else:
-                    review_after = review_after or newest_receipt(root, root, machine_id, common_real)
-                    if review_after is None:
-                        print(
-                            "refused: a delta review re-reads changes since an earlier review, and this "
-                            "checkout has none that ended here; start with `review-start --full` or "
-                            "`review-start --delta --from <commit>`"
-                        )
-                        return 1
-                    prev_req = request_of(root, review_after)
-                    prev_rec = receipt_of(root, review_after)
-                    if prev_req is None or prev_rec is None:
-                        print(
-                            f"refused: review {review_after} has no request or no receipt; "
-                            "start with `review-start --full`"
-                        )
-                        return 1
-                    if (reviews_dir(root) / f"{review_after}.withdrawn.json").exists():
-                        print(
-                            f"refused: review {review_after} was withdrawn; start with `review-start --full`"
-                        )
-                        return 1
-                    origin_err = _origin_mismatch_reason(prev_rec, machine_id, common_real)
-                    if origin_err is not None:
-                        print(f"refused: {origin_err}")
-                        return 1
-                    if prev_req.get("kind") == "integration" and prev_rec.get("verdict") != "READY":
-                        print(
-                            f"refused: integration review {review_after} ended {prev_rec.get('verdict')}; "
-                            "fix the merge commit and run `review-start --integration`"
-                        )
-                        return 1
-                    base_tree = prev_req["tree"]
-                    request["predecessor"] = review_after
-                    if tree == base_tree:
-                        if prev_rec.get("verdict") != "NEEDS_FIX":
-                            print(
-                                f"refused: nothing changed since review {review_after}, which ended READY; "
-                                "commit and run `publish`"
-                            )
-                            return 1
-                        # Unchanged re-read of a NEEDS_FIX review: keep its base and paths.
-                        paths = list(prev_req.get("paths") or [])
-                        base_tree = prev_req.get("base")
-                        request["reread"] = True
-                        request.update(tree=tree, base=base_tree, paths=paths, digest=digest(contents))
-
-            if "paths" not in request:
-                paths = tree_paths_in_sandbox(sandbox, base_tree, tree)
-                request.update(tree=tree, base=base_tree, paths=paths, digest=digest(contents))
-
-        refusal = verify_verdict.refusal_before_review(str(root), sandbox, machine_id, request, head)
-        if refusal is not None:
-            print(f"refused: {refusal}")
-            return 1
+    try:
+        refused = _question_review(root, common, kind, request, head, machine_id, after, from_commit, target_commit)
+    except verify_verdict.Unanswered as exc:
+        refused = verify_verdict.lacking_refusal([str(exc)])
+    if refused is not None:
+        print(f"refused: {refused}")
+        return 1
 
     git(root, "update-ref", f"refs/verify-reviews/{review_id}", request["tree"])
     write_json(reviews_dir(root) / f"{review_id}.json", request)
@@ -858,6 +836,13 @@ def adopt_squash(root: Path, repo: str) -> int:
 # --- CLI parsing ------------------------------------------------------------------
 
 
+def print_holds(root: Path) -> None:
+    """Each standing hold of this clone, at the head of the command's answer (landing-v2.md
+    §8, "Never silent"); `publish` and `withdraw` name them in their own answers."""
+    for line in verify_verdict.hold_lines(verify_verdict.standing_holds(common_git_dir(root))):
+        print(line)
+
+
 def _usage() -> int:
     print(
         "usage: verify-state.py "
@@ -867,7 +852,9 @@ def _usage() -> int:
         "review-end <id> READY|NEEDS_FIX --reviewer <identity> | "
         "publish [<commit>] | "
         "withdraw <commit> --reason <text> | "
-        "adopt-squash --repo <owner/name>",
+        "adopt-squash --repo <owner/name>\n"
+        "withdraw judges the commit in this clone: fetch it first (`git fetch origin <commit>`), "
+        "or the withdrawal stops and holds every review here until it is run again",
         file=sys.stderr,
     )
     return 2
@@ -921,12 +908,15 @@ def main(argv: list[str]) -> int:
             if parsed is None:
                 return _usage()
             root = toplevel()
+            print_holds(root)
             return review_start(root, **parsed)
         if len(args) == 5 and args[0] == "review-end" and args[3] == "--reviewer":
             root = toplevel()
+            print_holds(root)
             return review_end(root, args[1], args[2], args[4])
         if len(args) == 3 and args[:2] == ["adopt-squash", "--repo"] and is_repo(args[2]):
             root = toplevel()
+            print_holds(root)
             return adopt_squash(root, args[2])
     except Refusal as refusal:
         print(f"refused: {refusal}")
