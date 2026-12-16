@@ -279,7 +279,8 @@ def differences(uncut, cut):
     """Section 1, Cut off, then run again: what the rerun left that the uncut call did not.
     Its two exceptions, on an open head another caller's `success` landed on while a call
     ran (`World.standing`'s ends): it raced the call, and one end is the call's `failure`,
-    the other that `success` the newest, where *Afterwards* lets it stand; or it landed
+    the other that `success` the newest, where *Afterwards* lets it stand, or a hold's
+    `pending` of the cut call over it that the rerun left; or it landed
     after the call's last read of the head, and one end is that `success` standing, the
     other what *Afterwards* gives for it (a run that read it judged it so)."""
     (first, (verdicts, marks, ends, holds)), (again, (verdicts2, marks2, ends2, holds2)) = (
@@ -293,8 +294,10 @@ def differences(uncut, cut):
 
     for commit_id in sorted(verdicts.keys() | verdicts2.keys()):
         end, end2 = ends.get(commit_id), ends2.get(commit_id)
-        if {end, end2} == {"failure", "success"} or after(end, verdicts2.get(commit_id)) or (
-                after(end2, verdicts.get(commit_id))):
+        # The call's failure against that success the newest, or against a hold's pending
+        # over it that the rerun left: each refuses the head's landing.
+        if {end, end2} in ({"failure", "success"}, {"failure", "held"}) or after(
+                end, verdicts2.get(commit_id)) or after(end2, verdicts.get(commit_id)):
             continue
         if verdicts.get(commit_id) != verdicts2.get(commit_id):
             found.append(f"left {verdicts2.get(commit_id)!r} the newest verify/verdict on "

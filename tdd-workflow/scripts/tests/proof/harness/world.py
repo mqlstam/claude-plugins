@@ -2145,8 +2145,12 @@ class World:
                     or newest_verdict(self.left(other, last)).get("state") != "pending"
                     or not judgeable(other)):
                 continue
-            if not self.covering(repo, other, self.judged_open(other, before)[0],
-                                 prior | needed)[0]:
+            base = self.judged_open(other, before)[0]
+            # Needs a withdrawn review: covered here with nothing marked, and not with the
+            # marks. A head not covered here at all needs none (a success another caller
+            # put on it may name a base where this clone's reviews show nothing).
+            if (self.covering(repo, other, base)[0]
+                    and not self.covering(repo, other, base, prior | needed)[0]):
                 self.red(f"withdraw {head[:10]} left pending on {other[:10]}, which needs a "
                          "withdrawn review: failure", "held")
         for other in sorted(pending):
@@ -2155,7 +2159,8 @@ class World:
             if other == head or not judgeable(other):
                 continue
             base = self.judged_open(other, before)[0]
-            if not self.covering(repo, other, base, prior | needed)[0]:
+            if (self.covering(repo, other, base)[0]
+                    and not self.covering(repo, other, base, prior | needed)[0]):
                 self.red(f"withdraw {head[:10]} gave pending to {other[:10]}, which needs a "
                          "withdrawn review: failure", "held")
             elif self.covering(repo, other, base, prior | needed | held)[0]:
@@ -2508,7 +2513,8 @@ class World:
         """The newest verify/verdict on every commit, the marks and the holds in every
         clone, and on each
         open head a race landed on (`races`) how it ended: the `failure` of the call it
-        raced, that `success` the newest where *Afterwards* lets it stand, or, where it
+        raced, a hold's `pending` of that call over it (`held`), that `success` the newest
+        where *Afterwards* lets it stand, or, where it
         landed after the call's last read of the head and is the newest, `("late", what
         *Afterwards* gives for it)`."""
         verdicts = {c: self.server.verdict(c) for c in self.server.history}
@@ -2521,6 +2527,10 @@ class World:
             newest = self.server.newest(commit_id)
             if newest.get("state") == "failure" and newest.get("creator") == race["poster"]:
                 ends[commit_id] = "failure"
+            elif newest.get("state") == "pending" and newest.get("creator") == race["poster"]:
+                # A hold's pending over that success, which the rerun, judging the head at
+                # the base that success names, leaves (Held (iii)).
+                ends[commit_id] = "held"
             elif newest.get("state") == "success" and race["keys"].get(status_key(newest)):
                 ends[commit_id] = "success"
             elif newest.get("state") == "success" and status_key(newest) in race["late"]:

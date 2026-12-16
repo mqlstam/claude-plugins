@@ -706,7 +706,14 @@ between two marks (`marks`) puts back the hold a whole call removed after its ma
 
 **Run again after a hold.** Before the comparison, each head the rerun lists in
 `republish` is published once (Held (iii), the cure's last step); holds are part of what
-is compared, and no other difference is accepted.
+is compared. One more end of a race is accepted, beside Cut off's two: where another
+caller's success lands on an open head just after the call's read of the open heads,
+naming a base where this clone's reviews show nothing (`rd4-after-list-A`), the uncut call
+leaves its `failure` over it, and a call cut after its first post leaves its hold's
+`pending` over it, which the rerun, judging the head at the base that success names, where
+it needs no withdrawn review and no hold holds it up, leaves; each refuses the head's
+landing. A head whose newest is `pending` needs a withdrawn review only where it is
+covered here with nothing marked and not with the marks. No other difference is accepted.
 
 **Depth.** Two properties for every world, since the oracle's ways have no bound:
 `one-mark`, after `withdraw X` ends `withdrawn` in a world as made with no hold standing,
