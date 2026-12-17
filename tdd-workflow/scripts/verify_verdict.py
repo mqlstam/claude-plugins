@@ -1264,38 +1264,40 @@ def _write_marker(path: Path, data: dict) -> None:
         partial.unlink()
 
 
-# The holder's line in the lock file: pid, command and start time fit in far less.
+# The holder's label: pid, command and start time fit in far less.
 LOCK_HOLDER_READ = 4096
 
 
 @contextmanager
 def clone_lock(common_dir: Path, command: str) -> Iterator[str | None]:
     """One call at a time in a clone (INTERFACE.md section 1): `publish`, `withdraw` and every
-    command that writes a review, a mark or a hold hold `verify-verdict.lock` in the common
-    git directory for their whole run, with `flock` on a descriptor of their own, which the
-    kernel drops with the process, however it ends; POSIX record locks would let a second
-    call of the same process through. Yields None while held; to a command that finds it
-    taken, at once and without waiting, why it is `busy`: the holder's pid, command and start
-    time, which the holder writes into the file."""
-    fd = os.open(common_dir / "verify-verdict.lock", os.O_RDWR | os.O_CREAT, 0o644)
+    command that writes a review, a mark or a hold lock the common git directory itself for
+    their whole run, with `flock` on a read-only descriptor of their own, which the kernel
+    drops with the process, however it ends. No file can be removed or replaced to let a
+    second holder in: the directory stands as long as the clone does. POSIX record locks
+    would let a second call of the same process through. Yields None while held; to a
+    command that finds it taken, at once and without waiting, why it is `busy`: the
+    holder's pid, command and start time from `verify-verdict.lock`, the label the holder
+    writes, or that the holder is unknown where the label is gone."""
+    label = common_dir / "verify-verdict.lock"
+    fd = os.open(common_dir, os.O_RDONLY)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             try:
-                holder = json.loads(os.pread(fd, LOCK_HOLDER_READ, 0))
-            except ValueError:
-                holder = {}
-            if not isinstance(holder, dict):
-                holder = {}
-            yield (
-                f"another command holds this clone's lock: pid {holder.get('pid', '?')}, "
-                f"`{holder.get('command', '?')}`, since {holder.get('since', '?')}; "
-                "run the same command again when that one has ended"
+                with open(label, "rb") as f:
+                    holder = json.loads(f.read(LOCK_HOLDER_READ))
+            except (OSError, ValueError):
+                holder = None
+            named = (
+                f"pid {holder.get('pid', '?')}, `{holder.get('command', '?')}`, since {holder.get('since', '?')}"
+                if isinstance(holder, dict)
+                else "holder unknown (its label verify-verdict.lock is gone or unreadable)"
             )
+            yield f"another command holds this clone's lock: {named}; run the same command again when that one has ended"
             return
-        os.ftruncate(fd, 0)
-        os.pwrite(fd, json.dumps({"pid": os.getpid(), "command": command, "since": _now_utc()}).encode(), 0)
+        label.write_text(json.dumps({"pid": os.getpid(), "command": command, "since": _now_utc()}), encoding="utf-8")
         yield None
     finally:
         os.close(fd)

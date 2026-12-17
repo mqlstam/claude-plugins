@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -62,6 +63,27 @@ class LockTest(unittest.TestCase):
             holder.send_signal(signal.SIGKILL)
             self.assertEqual(holder.wait(timeout=30), -signal.SIGKILL)
             self.assertTrue((vv.GitPort.common_git_dir(str(w.dev)) / "verify-verdict.lock").exists())
+            self.assertEqual(vs.publish(str(w.dev), x, w.server, machine="desktop")["outcome"], "published")
+
+        _run_world(run)
+
+    def test_a_label_removed_while_held_lets_no_second_holder_in(self):
+        """The lock is the common git directory, not a file in it: `verify-verdict.lock`
+        removed while held (by hand, a cleanup script, a restore of the git directory) leaves
+        the next call `busy`, the holder unknown, having asked the server nothing; once the
+        holder has ended, the call runs."""
+
+        def run(w):
+            x = _reviewed(w)
+            holder = self._hold(w, f"withdraw {x}")
+            (vv.GitPort.common_git_dir(str(w.dev)) / "verify-verdict.lock").unlink()
+            asked = len(w.server.requests)
+            busy = vs.publish(str(w.dev), x, w.server, machine="desktop")
+            self.assertEqual(busy["outcome"], "busy", busy)
+            self.assertIn("holder unknown", busy["reason"])
+            self.assertEqual(len(w.server.requests), asked)
+            holder.stdin.close()
+            self.assertEqual(holder.wait(timeout=30), 0)
             self.assertEqual(vs.publish(str(w.dev), x, w.server, machine="desktop")["outcome"], "published")
 
         _run_world(run)
@@ -128,6 +150,42 @@ class LockTest(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in reviews.iterdir()), before)
 
         _run_world(run)
+
+
+class GitWritesUnderTheLockTest(unittest.TestCase):
+    """The lock on the common git directory is the plugin's alone: git takes none (its locks
+    are `.lock` files made by exclusive create), so git's own writes in the clone run to
+    their end while a call holds it, and the next call takes it at once when they have."""
+
+    def test_commit_fetch_gc_and_worktree_add_run_while_the_lock_is_held(self):
+        with tempfile.TemporaryDirectory(prefix="lock-git-", dir="/tmp") as root:
+            env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                   "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+
+            def git(cwd, *args):
+                # A git that waited on the lock would never end: the bound turns that into a failure.
+                subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, timeout=60)
+
+            clone, remote = Path(root, "clone"), Path(root, "remote.git")
+            git(root, "init", "-q", "-b", "main", str(clone))
+            Path(clone, "a").write_text("a\n")
+            git(clone, "add", "a")
+            git(clone, "commit", "-q", "-m", "first")
+            git(root, "clone", "-q", "--bare", str(clone), str(remote))
+            git(clone, "remote", "add", "origin", str(remote))
+            common = vv.GitPort.common_git_dir(str(clone))
+            with vv.clone_lock(common, "publish HEAD") as busy:
+                self.assertIsNone(busy)
+                Path(clone, "b").write_text("b\n")
+                git(clone, "add", "b")
+                git(clone, "commit", "-q", "-m", "second")
+                git(clone, "fetch", "-q", "origin")
+                git(clone, "gc", "-q")
+                git(clone, "worktree", "add", "-q", str(Path(root, "linked")), "-b", "linked")
+            self.assertTrue(Path(root, "linked", "b").is_file())
+            with vv.clone_lock(common, "withdraw HEAD") as busy:
+                self.assertIsNone(busy)
 
 
 class CutInterleavingTest(unittest.TestCase):
