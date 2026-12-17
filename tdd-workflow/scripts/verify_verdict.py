@@ -897,23 +897,40 @@ class GitHubServer:
     def __init__(
         self,
         repo: str,
-        token: str,
+        token: str | None = None,
         *,
         identity_override: str | None = None,
         urlopen=ApiHttp.urlopen,
+        credentials=None,
     ) -> None:
+        """`credentials`, where no token is given: what resolves (token, identity or None)
+        at the first request."""
         if not _REPO_SLUG_RE.fullmatch(repo):
             raise ValueError(f"invalid repository slug: {repo!r}")
         self.repo = repo
         self._token = token
+        self._credentials = credentials
         self._identity: str | None = identity_override
         self._urlopen = urlopen
         self._repository_answer: dict | None = None
 
+    def _bearer(self) -> str:
+        """The token, resolved at the first request. A call makes that request holding the
+        clone's lock, so no command line asks GitHub anything, a token included, before the
+        lock is its own (INTERFACE.md section 2)."""
+        if self._token is None:
+            try:
+                self._token, identity = self._credentials()
+            except ConfigError as exc:
+                raise Unread(f"no GitHub token: {exc}") from None
+            if self._identity is None:
+                self._identity = identity
+        return self._token
+
     def _headers(self, *, content_type: bool = False) -> dict[str, str]:
         hdrs = {
             "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {self._token}",
+            "Authorization": f"Bearer {self._bearer()}",
             "X-GitHub-Api-Version": API_VERSION,
             "User-Agent": USER_AGENT,
         }
@@ -1162,6 +1179,7 @@ class GitHubServer:
         return out
 
     def identity(self) -> str:
+        self._bearer()  # an App's token names its identity
         if self._identity is not None:
             return self._identity
         try:
@@ -3698,13 +3716,8 @@ def _build_real_server(
     repo = parse_github_repo(url)
     if not repo:
         return None, None, f"cannot parse GitHub owner/repo from remote.origin.url ({url or 'missing'})"
-    try:
-        token, identity_override = TokenPort.resolve(
-            repo, verdict_app_path=verdict_app_path, urlopen=urlopen
-        )
-    except (ConfigError, Unread) as exc:
-        return repo, None, str(exc)
-    return repo, GitHubServer(repo, token, identity_override=identity_override, urlopen=urlopen), None
+    return repo, GitHubServer(repo, urlopen=urlopen, credentials=lambda: TokenPort.resolve(
+        repo, verdict_app_path=verdict_app_path, urlopen=urlopen)), None
 
 
 def publish_cli(

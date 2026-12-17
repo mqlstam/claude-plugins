@@ -4,6 +4,7 @@ answers while it is held, and the interleavings of the d509ae0e read (findings 1
 and 7) that it cuts."""
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -14,7 +15,7 @@ import unittest
 from pathlib import Path
 
 import test_verify_recovery as recovery
-from test_verify_publish import SCRIPTS, _run_world, vs, vv
+from test_verify_publish import SCRIPTS, _FakeHTTPResponse, _run_world, vs, vv
 from world import commit, tree
 
 # A process of the test's own that takes the lock as a command would and keeps it until it
@@ -186,6 +187,49 @@ class GitWritesUnderTheLockTest(unittest.TestCase):
             self.assertTrue(Path(root, "linked", "b").is_file())
             with vv.clone_lock(common, "withdraw HEAD") as busy:
                 self.assertIsNone(busy)
+
+
+class CommandLineBeforeTheLockTest(unittest.TestCase):
+    """The command lines ask GitHub nothing, a token included, before the lock is theirs
+    (INTERFACE.md section 2): with a verdict App configured, one that finds the clone's lock
+    taken answers `busy` having minted no token."""
+
+    def test_a_busy_command_line_sends_no_request(self):
+        with tempfile.TemporaryDirectory(prefix="lock-cli-", dir="/tmp") as root:
+            key = Path(root, "verdict.pem")
+            subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+                            "-out", str(key)], check=True, capture_output=True, timeout=60)
+            key.chmod(0o600)
+            config = Path(root, "verdict-app.json")
+            config.write_text(json.dumps({"clientId": "Iv23verdict", "installationId": 999,
+                                          "privateKeyPath": str(key), "repositories": ["o/r"]}))
+            config.chmod(0o600)
+            env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                   "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+            clone = Path(root, "clone")
+            for args in (["init", "-q", "-b", "main", str(clone)],
+                         ["-C", str(clone), "commit", "-q", "--allow-empty", "-m", "first"],
+                         ["-C", str(clone), "remote", "add", "origin", "https://github.com/o/r.git"]):
+                subprocess.run(["git", *args], env=env, check=True, capture_output=True, timeout=60)
+            sent = []
+
+            def urlopen(req, timeout=30):
+                sent.append(req.full_url)
+                if req.full_url.endswith("/access_tokens"):
+                    return _FakeHTTPResponse({"token": "ghs_test_only", "expires_at": "2099-01-01T00:00:00Z"})
+                if req.full_url.endswith("/app"):
+                    return _FakeHTTPResponse({"slug": "endoxia-verdict"})
+                raise AssertionError(f"a request beyond the token: {req.full_url}")
+
+            with vv.clone_lock(vv.GitPort.common_git_dir(str(clone)), "publish HEAD") as busy:
+                self.assertIsNone(busy)
+                publish = vv.publish_cli(str(clone), "HEAD", machine="desktop", verdict_app_path=str(config),
+                                         urlopen=urlopen)
+                withdraw = vv.withdraw_cli(str(clone), "HEAD", "bad review", machine="desktop",
+                                           verdict_app_path=str(config), urlopen=urlopen)
+            self.assertEqual((publish[0], withdraw[0]), (9, 9), (publish, withdraw))
+            self.assertEqual(sent, [])
 
 
 class CutInterleavingTest(unittest.TestCase):
