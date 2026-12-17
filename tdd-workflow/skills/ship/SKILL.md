@@ -120,8 +120,9 @@ Yours:
   review of this clone until it is run again whole: do what its cure says, then `publish`
   each head it lists under `publish again`. A head under `pending=` without a hold is one
   this clone could not walk whole: do the cure its `unanswered:` line names, then `publish`
-  it. On unread or unconfirmed, do what its `unanswered:` lines name and run the same
-  `withdraw` again before claiming it done.
+  it. A head under `released` is not this clone's to judge: its owner publishes it again
+  where it was published. On unread or unconfirmed, do what its `unanswered:` lines name
+  and run the same `withdraw` again before claiming it done.
 - When the only approval is a GitHub review, a new head needs the owner again.
 - After `merged`: one short report. A landing under the standing approval that is large,
   that the owner did not approve in words, or that is high-risk tells the owner once

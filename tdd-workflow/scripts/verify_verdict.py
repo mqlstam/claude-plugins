@@ -1375,6 +1375,12 @@ def _pending_description(commit: str) -> str:
     return f"withdrawal of {c12} incomplete: fetch the history, run withdraw {c12} again, then publish"
 
 
+def _released_description(commit: str, head: str) -> str:
+    """The `pending` a whole withdrawal of `commit` puts over its own hold's on a head that is
+    not this clone's to judge (INTERFACE.md section 1, *Held* (iii))."""
+    return f"withdrawal of {commit[:12]} complete: publish {head[:12]} again where it was published"
+
+
 def _receipt_ids(reviews_dir: Path) -> list[str]:
     """The id of every receipt file in the directory."""
     if not reviews_dir.is_dir():
@@ -3279,6 +3285,7 @@ def _withdraw_answer(outcome: str, reason: str, holds: list[dict]) -> dict:
         "kept": [],
         "not_judged": [],
         "republish": [],
+        "released": [],
         "pointers": {},
         "reason": reason,
         "holds": _public_holds(holds),
@@ -3337,6 +3344,7 @@ def _withdraw_locked(
     kept: list[str] = []
     not_judged: list[str] = []
     republish: list[str] = []
+    released: list[str] = []
     pointers: dict[str, str] = {}
     questions: list[dict] = []  # each question the call did not get answered, with its cure
 
@@ -3349,6 +3357,7 @@ def _withdraw_locked(
             "kept": list(kept),
             "not_judged": list(not_judged),
             "republish": list(republish),
+            "released": list(released),
             "pointers": dict(pointers),
             "unanswered": list(questions),
         }
@@ -3383,6 +3392,7 @@ def _withdraw_locked(
     to_mark: list[str] = []
     to_fail: list[str] = []
     to_pend: list[tuple[str, str | None]] = []  # (head, the hold whose pending it gets, or none)
+    to_release: list[str] = []  # heads whose `pending` from this call's own hold it replaces
     errors: list[str] = []  # the requests of step 3 and the readback that failed
 
     with _Sandbox(common_dir) as sandbox:
@@ -3597,18 +3607,25 @@ def _withdraw_locked(
                 if read is not None:
                     pointers[head_oid] = _pointer(read)
 
+            # A whole call's own hold no longer stands: the `pending` it put on a head is
+            # replaced where this clone does not judge the head again (*Held* (iii)).
+            own_pending = (
+                _pending_description(commit) if not stopped and all(h["commit"] != commit for h in holds) else None
+            )
+
             for head_oid, url, read, state in work:
                 how, hold, read, stops = judge(head_oid, url, read)
-                if how in ("not_judged", "absent") and state == "success" and read is None:
-                    # Its pointer comes from its own statuses, the call's last read of it, which
-                    # it is judged from.
+                if read is None and how in ("not_judged", "absent") and (state == "success" or own_pending):
+                    # Its pointer, or whose `pending` it carries, comes from its own statuses,
+                    # the call's last read of it, which it is judged from.
                     try:
                         read = server.statuses(head_oid)
                     except Exception as exc:
                         if not _is_error(exc, "Unread"):
                             raise
                         errors.append(f"statuses({head_oid[:12]}) failed while reading its pointer: {exc}")
-                        not_judged.append(head_oid)
+                        if state == "success":
+                            not_judged.append(head_oid)
                         continue
                     how, hold, read, stops = judge(head_oid, None, read)
                 state = _observe(read, state, url).state
@@ -3620,18 +3637,21 @@ def _withdraw_locked(
                     continue
                 cure = hold_cure(hold) if hold else _fetch_cure(f"publish {head_oid}")
                 questions.extend({"question": f"at open head {head_oid[:12]}, {q}", "cure": cure} for q in stops)
-                if how == "absent" and state == "pending":
-                    # A pending head this whole call judges (*Held* (iii)) and cannot: the fetch,
-                    # then this call again, which lists it in `republish` where it is covered.
-                    questions.append({"question": f"open head {head_oid[:12]} stands pending; its commit is not in "
-                                      "this clone", "cure": _fetch_cure(f"withdraw {commit}")})
-                elif how == "failure":
+                if how == "failure":
                     if state != "failure":
                         to_fail.append(head_oid)
                 elif state not in ("pending", "success"):
                     not_judged_here(head_oid, read)
                 elif how == "kept":
                     (republish if state == "pending" else kept).append(head_oid)
+                elif state == "pending" and own_pending and _pointer(read or []) == own_pending:
+                    # The `pending` names a withdrawal that is complete: a standing hold that
+                    # holds the head up gives its own; else the head is released, to be
+                    # published again where it was.
+                    if how in ("held", "cannot") and hold is not None:
+                        to_pend.append((head_oid, hold))
+                    else:
+                        to_release.append(head_oid)
                 elif how in ("held", "cannot"):
                     if state == "success":
                         to_pend.append((head_oid, hold))
@@ -3646,6 +3666,7 @@ def _withdraw_locked(
     for head_oid, state, description, into in [
         *((h, "failure", fail_desc, failed) for h in to_fail),
         *((h, "pending", _pending_description(c) if c else RECOVERY_DESCRIPTION, pending) for h, c in to_pend),
+        *((h, "pending", _released_description(commit, h), released) for h in to_release),
     ]:
         try:
             server.post_status(head_oid, state, description)
@@ -3869,6 +3890,8 @@ def withdraw_cli(
         lines.append(f"not_judged {h}: {ptr or '(no verify/verdict description)'}")
     for h in answer["republish"]:
         lines.append(f"publish again {h}: no hold holds it up now and it is covered here")
+    for h in answer["released"]:
+        lines.append(f"released {h}: the withdrawal that held it up is complete; publish it again where it was published")
 
     codes = {"withdrawn": 0, "refused": 3, "unconfirmed": 5, "incomplete": 7, "busy": 9}
     return codes.get(outcome, 2), lines + unanswered_lines(answer["unanswered"])

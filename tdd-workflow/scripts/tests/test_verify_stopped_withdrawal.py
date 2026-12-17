@@ -745,5 +745,65 @@ class HoldIsNeverSilentTest(unittest.TestCase):
         _run_world(build)
 
 
+class AFinishedHoldsPendingTest(unittest.TestCase):
+    """*Held* (iii): the `pending` a hold put on a head outlives the hold only where this
+    clone judges the head again. A whole call gives a head that another standing hold holds
+    up that hold's `pending`, and releases one that is not this clone's to judge."""
+
+    def test_a_head_that_is_not_this_clones_is_released(self):
+        """Y, read and published from another clone, got H's hold's `pending` while this
+        clone was shallow; once whole, `withdraw H` names it in `released`, and its
+        description says the withdrawal is complete and where to publish."""
+
+        def build(w: World):
+            h = w.change(w.base, "H", {"h": "released-h"})
+            w.review(h)
+            self.assertEqual(_publish(w, h)["outcome"], "published")
+            w.on_main({"s1": "released-s1"}, "S1")
+            s2 = w.on_main({"s2": "released-s2"}, "S2")
+            reader = w.clone()
+            y = w.change(s2, "Y", {"y": "released-y"}, repo=reader)
+            w.review(y, repo=reader)
+            self.assertEqual(_publish(w, y, reader)["outcome"], "published")
+            hgit(w.dev, "fetch", "-q", "origin", f"refs/world/{y}:refs/world/{y}")
+            w.cut_history(w.dev, s2)
+            self.assertEqual(_withdraw(w, h)["outcome"], "incomplete")
+            self.assertEqual(w.server.newest(y)["description"], vv._pending_description(h))
+            w.restore_history(w.dev)
+            whole = _withdraw(w, h)
+            self.assertEqual((whole["outcome"], whole["released"], whole["pending"]), ("withdrawn", [y], []), whole)
+            self.assertEqual(w.server.newest(y)["description"], vv._released_description(h, y))
+            again = vs.publish(str(reader), y, w.server, machine="desktop")
+            self.assertEqual(again["outcome"], "published", again)
+
+        w = _run_world(build)
+        self.assertEqual([str(red) for red in w.problems], [])
+
+    def test_a_head_another_hold_holds_up_gets_that_holds_pending(self):
+        """G got K1's hold's `pending`, and K2's hold holds G's review too: once K1 is
+        fetched and withdrawn whole, G's `pending` is K2's, which names the withdrawal that
+        is still not complete."""
+
+        def build(w: World):
+            g = w.change(w.base, "G", {"g": "two-holds-g"})
+            w.review(g)
+            self.assertEqual(_publish(w, g)["outcome"], "published")
+            reader = w.clone()
+            k1 = w.change(w.base, "K1", {"k": "two-holds-k1"}, repo=reader)
+            k2 = w.change(w.base, "K2", {"k": "two-holds-k2"}, repo=reader)
+            w.send(k1, reader)
+            w.send(k2, reader)
+            self.assertEqual(_withdraw(w, k1)["outcome"], "incomplete")
+            self.assertEqual(w.server.newest(g)["description"], vv._pending_description(k1))
+            self.assertEqual(_withdraw(w, k2)["outcome"], "incomplete")
+            hgit(w.dev, "fetch", "-q", "origin", f"refs/world/{k1}:refs/world/{k1}")
+            whole = _withdraw(w, k1)
+            self.assertEqual((whole["outcome"], whole["pending"], whole["released"]), ("withdrawn", [g], []), whole)
+            self.assertEqual(w.server.newest(g)["description"], vv._pending_description(k2))
+
+        w = _run_world(build)
+        self.assertEqual([str(red) for red in w.problems], [])
+
+
 if __name__ == "__main__":
     unittest.main()
