@@ -3515,14 +3515,14 @@ def _withdraw_locked(
 
             def judge(head_oid: str, url: str | None, read: list[dict] | None):
                 """How a head stands here, as the call last read it: ("kept" | "failure" |
-                "held" | "cannot" | "not_judged", the hold whose `pending` it gets, read, what
-                git did not answer), or ("unread", why, read, ())."""
+                "held" | "cannot" | "not_judged" | "absent", the hold whose `pending` it gets,
+                read, what git did not answer), or ("unread", why, read, ())."""
                 if read is not None and _observe(read).final:
                     return "failure", None, read, ()
                 cannot_hold = holds_first[0]["commit"] if holds_first else None
                 try:
                     if not sandbox.is_commit(head_oid):
-                        return "not_judged", None, read, ()
+                        return "absent", None, read, ()
                     # A success is true or false at the base it names: the head is judged at
                     # the base named by the newest success on it that names one. A success
                     # that names none (from before 1.23.0, a poster without a URL, or a base
@@ -3574,7 +3574,7 @@ def _withdraw_locked(
 
             for head_oid, url, read, state in work:
                 how, hold, read, stops = judge(head_oid, url, read)
-                if how == "not_judged" and state == "success" and read is None:
+                if how in ("not_judged", "absent") and state == "success" and read is None:
                     # Its pointer comes from its own statuses, the call's last read of it, which
                     # it is judged from.
                     try:
@@ -3589,10 +3589,18 @@ def _withdraw_locked(
                 state = _observe(read, state, url).state
                 if how == "unread":
                     errors.append(str(hold))
+                    if state == "success" and holds_first:
+                        # A green head it holds and cannot judge, while a hold stands (*Held* (ii)).
+                        to_pend.append((head_oid, holds_first[0]["commit"]))
                     continue
                 cure = hold_cure(hold) if hold else _fetch_cure(f"publish {head_oid}")
                 questions.extend({"question": f"at open head {head_oid[:12]}, {q}", "cure": cure} for q in stops)
-                if how == "failure":
+                if how == "absent" and state == "pending":
+                    # A pending head this whole call judges (*Held* (iii)) and cannot: the fetch,
+                    # then this call again, which lists it in `republish` where it is covered.
+                    questions.append({"question": f"open head {head_oid[:12]} stands pending; its commit is not in "
+                                      "this clone", "cure": _fetch_cure(f"withdraw {commit}")})
+                elif how == "failure":
                     if state != "failure":
                         to_fail.append(head_oid)
                 elif state not in ("pending", "success"):

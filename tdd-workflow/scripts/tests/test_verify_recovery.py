@@ -9,6 +9,12 @@ from server import blobs, git, merge, tree
 from world import commit, edit
 
 
+def asks_fetch(answer, head):
+    """The answer names a question about the head whose cure is the fetch (*An answer keeps
+    its stop*)."""
+    return any(head[:12] in q["question"] and q["cure"].startswith("fetch") for q in answer["unanswered"])
+
+
 def conflict(w, *, integration=True, hold=False, opened=True, resolved=False):
     ancestor = w.on_main({"item": "old"}, "S")
     work = w.change(ancestor, "W", {"item": "ours"})
@@ -827,7 +833,7 @@ class Observation(unittest.TestCase):
                 cut = w.remove_object(w.dev, tree(w.dev, (s, work, b, g)[side]))
                 result = w.withdraw(u)
                 self.assertNotIn(g, result["republish"])
-                self.assertIn(g, result["reason"])
+                self.assertTrue(asks_fetch(result, g), result)
                 w.put_back(w.dev, cut)
                 self.assertIn(g, w.withdraw(u)["republish"])
             with self.subTest(side=side):
@@ -1166,8 +1172,7 @@ class EvidenceBoundary(unittest.TestCase):
                     shallow.write_text(o + "\n")
                 result = w.withdraw(u)
                 self.assertNotIn(g, result["republish"])
-                self.assertIn(g, result["reason"])
-                self.assertIn("Fetch", result["reason"])
+                self.assertTrue(asks_fetch(result, g), result)
                 if missing == "shallow":
                     shallow.unlink()
                 w.put_back(w.dev, cut)
