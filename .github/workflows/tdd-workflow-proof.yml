@@ -104,8 +104,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
-    # This job took 7m33s at 3d08e7a (run 49799353496). Twice that rounds up to 16 minutes.
-    timeout-minutes: 16
+    # This job took 9m34s at 0378cc0 (run 50048198399). Twice that rounds up to 20 minutes.
+    timeout-minutes: 20
     steps:
       # GitHub's own checkout, pinned to the commit of v7.0.1.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
