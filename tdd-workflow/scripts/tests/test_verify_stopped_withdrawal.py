@@ -875,12 +875,12 @@ class AFinishedHoldsPendingTest(unittest.TestCase):
         self.assertEqual([str(red) for red in w.problems], [])
 
 
-    def test_a_head_it_cannot_tell_gets_the_fetchs_pending_beside_another_hold(self):
+    def test_a_head_it_cannot_tell_while_another_hold_stands_gets_that_holds_pending(self):
         """G, a resolved conflict covered here only by rule 3, carries U's hold's `pending`,
         and X's hold, which lists G's reviews, stands too. With a blob git's merge needs gone,
-        the whole `withdraw U` cannot walk G, and the walk with the holds lifted finds no way
-        through a review X's hold lists: G gets the fetch's `pending`, not X's (the read of
-        65a2f3b, F4)."""
+        the whole `withdraw U` cannot walk G: it cannot tell G while X's hold stands, so X's
+        hold may be needed, and G gets X's `pending` and cure, which bring it back to X's
+        whole call (the read of 65a2f3b, F4; INTERFACE e77)."""
 
         def build(w: World):
             ancestor = w.on_main({"item": "old"}, "S")
@@ -904,15 +904,16 @@ class AFinishedHoldsPendingTest(unittest.TestCase):
             w.remove_object(w.dev, hblobs(w.dev, ancestor)["item"])
             whole = _withdraw(w, u)
             self.assertEqual((whole["outcome"], whole["pending"], whole["released"]), ("withdrawn", [g], []), whole)
-            self.assertEqual(w.server.newest(g)["description"], vv.RECOVERY_DESCRIPTION)
+            self.assertEqual(w.server.newest(g)["description"], vv._pending_description(x))
             asked = [q for q in whole["unanswered"] if q["question"].startswith(f"at open head {g[:12]}")]
             self.assertTrue(asked, whole["unanswered"])
-            self.assertEqual({q["cure"] for q in asked}, {vv._fetch_cure(f"publish {g}")})
+            self.assertEqual({q["cure"] for q in asked}, {vv.hold_cure(x)})
             self.assertIsNone(_hold(w, u))
             self.assertIsNotNone(_hold(w, x))
 
         w = _run_world(build)
         self.assertEqual([str(red) for red in w.problems], [])
+
 
 if __name__ == "__main__":
     unittest.main()

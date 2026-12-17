@@ -3664,12 +3664,6 @@ def _withdraw_locked(
                         # A green head it holds and cannot judge, while a hold stands (*Held* (ii)).
                         to_pend.append((head_oid, holds[0]["commit"]))
                     continue
-                # Its newest the `pending` this call's own hold put (*Held* (iii)).
-                own = state == "pending" and own_pending is not None and _pointer(read or []) == own_pending
-                if own and how == "cannot":
-                    # A walk that finds no way through a review a standing hold lists: the
-                    # fetch's `pending` and cure, whatever hold stands.
-                    hold = None
                 cure = hold_cure(hold) if hold else _fetch_cure(f"publish {head_oid}")
                 questions.extend({"question": f"at open head {head_oid[:12]}, {q}", "cure": cure} for q in stops)
                 if how == "failure":
@@ -3679,15 +3673,15 @@ def _withdraw_locked(
                     not_judged_here(head_oid, read)
                 elif how == "kept":
                     (republish if state == "pending" else kept).append(head_oid)
-                elif own:
+                elif state == "pending" and own_pending and _pointer(read or []) == own_pending:
                     # The `pending` names a withdrawal that is complete. A standing hold that
-                    # holds the head up, or may (the walk with the holds lifted finds a way
-                    # through a review it lists: `held`), gives its own; a head this clone
-                    # cannot tell otherwise (its commit absent, or a walk not whole that finds
-                    # no such way) gets the fetch's (*Cannot tell is `pending`*); one it walked
-                    # whole and does not cover is not its own, and is released, to be
-                    # published again where it was.
-                    if how == "held":
+                    # holds the head up, or may (the clone cannot tell it while that hold
+                    # stands: `cannot`, the oldest), gives its own, whose cure brings the head
+                    # back to a whole call; a head whose commit is absent, or that it cannot
+                    # walk whole while no other hold stands, gets the fetch's (*Cannot tell is
+                    # `pending`*); one it walked whole and does not cover is not its own, and
+                    # is released, to be published again where it was.
+                    if how in ("held", "cannot") and hold is not None:
                         to_pend.append((head_oid, hold))
                     elif how in ("cannot", "absent") or stops:
                         to_pend.append((head_oid, None))
