@@ -632,10 +632,11 @@ class StoppedWithdrawalTest(unittest.TestCase):
         _run_world(build)
 
     def test_a_stopped_withdrawal_between_two_requests_of_a_publish(self):
-        """`mo-race`: a stopped `withdraw` (of a commit this clone lacks) runs between two
-        requests of a `publish` of X, just before its `success` is recorded or just after.
-        Step 6 reads the holds again with the marks: when both end, X has no `success` as its
-        newest (`publish-rereads-no-hold`)."""
+        """`mo-race`: a stopped `withdraw` (of a commit this clone lacks) started between two
+        requests of a `publish` of X, just before its `success` is recorded or just after,
+        answers `busy` (One call at a time). Run once `publish` has ended, it stops and holds
+        X's review, puts X, an open head, on the hold's `pending`, and `publish` X answers
+        `held`."""
 
         for moment in ("before_post", "after_post"):
             with self.subTest(moment=moment):
@@ -652,10 +653,14 @@ class StoppedWithdrawalTest(unittest.TestCase):
                         answers["withdraw"] = _withdraw(w, k)
 
                     setattr(w.server, moment, stop)
-                    answer = _publish(w, x)
-                    self.assertEqual(answers["withdraw"]["outcome"], "incomplete", answers["withdraw"]["reason"])
-                    self.assertEqual(answer["outcome"], "held", answer["reason"])
-                    self.assertEqual(w.server.verdict(x), "pending")
+                    self.assertEqual(_publish(w, x)["outcome"], "published")
+                    self.assertEqual(answers["withdraw"]["outcome"], "busy", answers["withdraw"])
+                    self.assertFalse((_reviews(w) / f"{k}.hold.json").exists())
+                    stopped = _withdraw(w, k)
+                    self.assertEqual(stopped["outcome"], "incomplete", stopped["reason"])
+                    self.assertEqual((stopped["pending"], w.server.verdict(x)), ([x], "pending"))
+                    again = vs.publish(str(w.dev), x, w.server, machine="desktop")
+                    self.assertEqual(again["outcome"], "held", again["reason"])
 
                 _run_world(build)
 

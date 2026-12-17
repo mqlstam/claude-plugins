@@ -40,8 +40,7 @@ def _load_script(name: str, filename: str):
 
 
 vs = _load_script("verify_state_real_test", "verify-state.py")
-mq = _load_script("merge_queue_for_v2", "merge-queue.py")
-wm = _load_script("wait_mergeable_for_v2", "wait-mergeable.py")
+
 
 
 def _clean_env() -> dict[str, str]:
@@ -449,6 +448,8 @@ class NamedTestsSection11Test(unittest.TestCase):
         self._assert_case("publish-over-failure")
 
     def test_landed_on_another_base(self):
+        mq = _load_script("merge_queue_for_v2", "merge-queue.py")
+        wm = _load_script("wait_mergeable_for_v2", "wait-mergeable.py")
         head = "a" * 40
         merge_sha = "b" * 40
 
@@ -1461,6 +1462,27 @@ class GitHubHttpPortAndCliTest(unittest.TestCase):
         srv = vv.GitHubServer("o/r", "tok", identity_override="u", urlopen=fake_urlopen)
         self.assertEqual(srv.branch_heads("a" * 40), ["feat-a", "feat-b"])
         self.assertIn("/repos/o/r/commits/" + "a" * 40 + "/branches-where-head", calls[0])
+
+    def test_publish_cli_pending_blocks_landing_until_the_missing_blob_returns(self):
+        def run(w):
+            _, head, twin, removed, _ = proof_cases.alternative_world(w, published=False)
+
+            def publish():
+                return vv.publish_cli(str(w.dev), head, server=w.server, machine=w.place(w.dev)[0])
+
+            self.assertEqual(publish()[0], 0)  # H's review covers G
+            with w.server.as_actor("other"):
+                w.withdraw(twin)  # marks H's review; G's other way needs the removed blob
+            code, lines = publish()
+            self.assertEqual((code, w.server.verdict(head)), (8, "pending"))
+            self.assertEqual(w.server.newest(head)["description"], vv.RECOVERY_DESCRIPTION)
+            self.assertTrue(any(line.startswith("unanswered: ") and "git fetch" in line for line in lines), lines)
+            self.assertFalse(w.holds(w.dev))
+            w.put_back(w.dev, removed)
+            code, _ = publish()
+            self.assertEqual((code, w.server.verdict(head)), (0, "success"))
+
+        _run_world(run)
 
     def test_publish_cli_404_prints_push_url_via_typed_result(self):
         def flow(w: World):

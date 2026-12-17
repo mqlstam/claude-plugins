@@ -44,7 +44,7 @@ deterministic check. It does not get its own agent.
 **The review context.** Collect:
 
 - the slice doc path and its acceptance criteria;
-- the base, `git merge-base HEAD origin/main` after `git fetch -q origin main` (uncommitted work is part of the change);
+- the base, `git merge-base HEAD refs/remotes/origin/<default>` after resolving <default> from the repository default branch, running `git fetch -q origin` and verifying origin/HEAD names that branch (uncommitted work is part of the change);
 - what you ran: the tests, the failure modes they prove, what you verified yourself;
 - decisions you took on purpose and why.
 
@@ -88,7 +88,9 @@ carries on, and the summary names each flow NOT RUN with that reason.
 - **First start the review:** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-start --full`.
   It fixes the contents under review as a git tree (untracked files included) and
   prints its id, the tree, the base and the `review-end` command with the script's
-  absolute path. Put that whole output in the brief. The reviewer reads the tree and
+  absolute path. Put that whole output in the brief. It and `review-end` answer `busy`
+  (exit 9) while another command of this clone holds its lock: run the same command again
+  when that one has ended. The reviewer reads the tree and
   ends the review itself; the VERIFY verdict is made only from its receipt (on
   endoxia-worker-1, 2026-11-12..12-12, 185 of 238 verdicts recorded after a refusal
   had no reviewer run in between).
@@ -209,7 +211,7 @@ model family on a production-code change.
   reach, not its length: one line in authorization, persistence order, concurrency or
   workflow history is production code, and so is one line of a prompt.
 - **Across a merge of main the verdict carries** when the reviewed diff is unchanged:
-  `git diff $(git merge-base HEAD origin/main) HEAD | git patch-id --stable` gives the
+  `git diff $(git merge-base HEAD refs/remotes/origin/<default>) HEAD | git patch-id --stable` gives the
   same id before and after.
 - **Re-run the runtime criteria** whose implementation or prerequisites a fix
   changed, on a stack running the fixed code. A criterion's result is the newest

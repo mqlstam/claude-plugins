@@ -267,10 +267,88 @@ class Binding(unittest.TestCase):
         git(self.root, "commit", "-q", "--no-edit")
         return git(self.root, "rev-parse", "HEAD"), main_tip
 
+    def test_direct_landing_binds_the_committed_tree_and_fetched_tip(self):
+        (self.root / "app.py").write_text("staged only\n")
+        git(self.root, "add", "app.py")
+        (self.root / "app.py").write_text("reviewed instead\n")
+        reviewed(self.run_)
+        git(self.root, "commit", "-qm", "staged")
+        bad = git(self.root, "rev-parse", "HEAD")
+        self.assertNotEqual(self.code("check-direct", bad, self.base), 0)
+        good = self.commit("reviewed")
+        self.assertEqual(self.code("check-direct", good, self.base), 0)
+        self.assertNotEqual(self.code("check-direct", good, bad), 0)
+        self.assertNotEqual(self.code("check-direct", "HEAD", self.base), 0)
+        other = self.commit_extra_change()
+        self.assertNotEqual(self.code("check-direct", other, self.base), 0)
+        self.assertNotEqual(self.code("check-direct", good, self.base), 0)
+        # HEAD moved after the check. The literal refspec still sends only the reviewed ID.
+        git(self.root, "push", "origin", good + ":refs/heads/main")
+        self.assertEqual(git(self.root, "ls-remote", "origin", "refs/heads/main").split()[0], good)
+
+    def test_conflict_push_uses_the_new_commit_and_trunk(self):
+        (self.root / "shared.py").write_text("s = 'feature'\n")
+        reviewed(self.run_)
+        old = self.commit("feature edits shared")
+        git(self.root, "push", "origin", old + ":refs/heads/topic")
+        tip = self.main_moves("s = 'trunk'\n")
+        git(self.root, "push", "origin", tip + ":refs/heads/trunk")
+        git(self.root, "remote", "set-head", "origin", "trunk")
+        self.assertNotEqual(subprocess.run(["git", "merge", "--no-edit", "refs/remotes/origin/trunk"],
+                                          cwd=self.root, capture_output=True).returncode, 0)
+        (self.root / "shared.py").write_text("s = 'resolved'\n")
+        new = self.commit("resolve trunk")
+        rid, _ = start(self.run_, "--integration", "--commit", new)
+        end(self.run_, rid)
+        self.assertTrue(vs.covers(str(self.root), new, tip)["covered"])
+        for sent in (old, new):
+            git(self.root, "push", "origin", sent + ":refs/heads/topic")
+            self.assertEqual(git(self.root, "ls-remote", "origin", "refs/heads/topic").split()[0], sent)
+        self.assertNotEqual(old, new)
+
+    def commit_extra_change(self):
+        (self.root / "extra").write_text("unreviewed\n")
+        return self.commit("unreviewed")
+
+    def test_literal_markers_in_conflicted_file_require_whole_file(self):
+        example = "<<<<<<< example\nleft\n=======\nright\n>>>>>>> sample\nplain\nmore\n"
+        (self.root / "shared.py").write_text(example + "feature\n")
+        reviewed(self.run_)
+        self.commit("example and feature")
+        self.main_moves(example + "main\n")
+        subprocess.run(["git", "merge", "--no-edit", "origin/main"], cwd=self.root, capture_output=True)
+        (self.root / "shared.py").write_text(example.replace("example", "edited") + "resolved\n")
+        self.commit("resolve and edit example")
+        _, report = start(self.run_, "--integration")
+        self.assertIn("Integration class: beyond-hunks", report)
+
+    def test_new_literal_markers_and_raw_non_ascii_path(self):
+        path = self.root / "é"
+        path.write_text("feature\n")
+        reviewed(self.run_)
+        self.commit("add path")
+        git(self.root, "checkout", "-q", "main")
+        path.write_text("main\n")
+        tip = self.commit("same path")
+        git(self.root, "push", "-q", "origin", "main")
+        git(self.root, "fetch", "-q", "origin")
+        git(self.root, "checkout", "-q", "feature")
+        subprocess.run(["git", "merge", "--no-edit", tip], cwd=self.root, capture_output=True)
+        path.write_text("<<<<<<< example\nleft\n=======\nright\n>>>>>>> label\nresolved\n")
+        self.commit("insert example")
+        rid, report = start(self.run_, "--integration")
+        self.assertEqual(vs.request_of(self.root, rid)["paths"], ["é"])
+        self.assertIn("Integration class: beyond-hunks", report)
+
     def test_integration_review_and_delta_from_covered_merge_commit(self):
         merge_head, main_tip = self.conflict_merge()
         self.assertFalse(vs.covers(str(self.root), merge_head, main_tip)["covered"])
         int_id, out = start(self.run_, "--integration")
+        request = vs.request_of(self.root, int_id)
+        # Both endpoints, including the conflict-marker blobs, outlive the sandbox.
+        diff = git(self.root, "diff", "--ignore-submodules=none", request["base"], request["tree"])
+        self.assertIn("+s = 'resolved'", diff)
+        self.assertIn("-<<<<<<<", diff)
         self.assertIn("Integration class: hunks-only", out)
         self.assertEqual(out.split("Paths to read")[1].split(), ["(1):", "shared.py"])
         end(self.run_, int_id)

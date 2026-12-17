@@ -24,7 +24,9 @@ Ports boundary (§11):
 from __future__ import annotations
 
 import base64
+import fcntl
 import json
+import http.client
 import os
 import re
 import socket
@@ -37,6 +39,7 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -649,8 +652,8 @@ class _Sandbox:
 
     def merge_two_parents_with_conflicts(self, p1: str, p2: str) -> tuple[bool, str, list[str]]:
         """As merge_two_parents, also returning the conflicted path list (for review-start --integration)."""
-        res = self.git("merge-tree", "--write-tree", "--name-only", "--no-messages", p1, p2)
-        lines = res.stdout.splitlines()
+        res = self.git("merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", p1, p2)
+        lines = res.stdout.split("\0")
         tree = lines[0].strip() if lines else ""
         if res.returncode not in (0, 1) or not _is_full_oid(tree):
             raise self._unanswered(f"git's merge of {p1[:12]} and {p2[:12]}", res)
@@ -827,7 +830,7 @@ class TokenPort:
             except OSError:
                 pass
             raise Unread(f"GitHub refused verdict App installation token: HTTP {code}") from None
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
             raise Unread(f"verdict App token exchange failed ({exc.__class__.__name__})") from None
         token = data.get("token") if isinstance(data, dict) else None
         if not isinstance(token, str) or not token:
@@ -848,7 +851,7 @@ class TokenPort:
             try:
                 with urlopen(app_req, timeout=HTTP_TIMEOUT_S) as resp:
                     app_data = json.loads(resp.read().decode("utf-8"))
-            except (urllib.error.URLError, OSError, ValueError) as exc:
+            except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
                 raise Unread(f"verdict App identity lookup failed ({exc.__class__.__name__})") from None
             slug = app_data.get("slug") if isinstance(app_data, dict) else None
             if not isinstance(slug, str) or not slug:
@@ -943,7 +946,7 @@ class GitHubServer:
             err_body = ""
             try:
                 err_body = exc.read().decode("utf-8", errors="replace")
-            except OSError:
+            except (OSError, http.client.HTTPException):
                 pass
             finally:
                 try:
@@ -957,7 +960,7 @@ class GitHubServer:
             if status_post and exc.code < 500:
                 raise Refused(self._refusal(exc.code, err_body, url)) from None
             raise Unread(f"GitHub HTTP {exc.code} on {method} {url}") from None
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        except (urllib.error.URLError, OSError, http.client.HTTPException, UnicodeError) as exc:
             raise Unread(f"GitHub request failed ({exc.__class__.__name__})") from None
         try:
             data = json.loads(raw) if raw.strip() else None
@@ -1261,6 +1264,43 @@ def _write_marker(path: Path, data: dict) -> None:
         partial.unlink()
 
 
+# The holder's line in the lock file: pid, command and start time fit in far less.
+LOCK_HOLDER_READ = 4096
+
+
+@contextmanager
+def clone_lock(common_dir: Path, command: str) -> Iterator[str | None]:
+    """One call at a time in a clone (INTERFACE.md section 1): `publish`, `withdraw` and every
+    command that writes a review, a mark or a hold hold `verify-verdict.lock` in the common
+    git directory for their whole run, with `flock` on a descriptor of their own, which the
+    kernel drops with the process, however it ends; POSIX record locks would let a second
+    call of the same process through. Yields None while held; to a command that finds it
+    taken, at once and without waiting, why it is `busy`: the holder's pid, command and start
+    time, which the holder writes into the file."""
+    fd = os.open(common_dir / "verify-verdict.lock", os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            try:
+                holder = json.loads(os.pread(fd, LOCK_HOLDER_READ, 0))
+            except ValueError:
+                holder = {}
+            if not isinstance(holder, dict):
+                holder = {}
+            yield (
+                f"another command holds this clone's lock: pid {holder.get('pid', '?')}, "
+                f"`{holder.get('command', '?')}`, since {holder.get('since', '?')}; "
+                "run the same command again when that one has ended"
+            )
+            return
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, json.dumps({"pid": os.getpid(), "command": command, "since": _now_utc()}).encode(), 0)
+        yield None
+    finally:
+        os.close(fd)
+
+
 def _receipt_of(rid: str, request: dict, receipt: dict) -> _Receipt | None:
     """A receipt as the rule reads it from its request and its receipt, or None (§4)."""
     kind = request.get("kind")
@@ -1350,9 +1390,14 @@ def _read_holds(reviews_dir: Path) -> list[dict]:
 
 def standing_holds(common_dir: Path) -> list[dict]:
     """The clone's standing holds as every answer names them (INTERFACE.md section 4)."""
+    return _public_holds(_read_holds(common_dir / "verify-reviews"))
+
+
+def _public_holds(holds: list[dict]) -> list[dict]:
+    """Holds as `_read_holds` reads them, in the shape every answer names them."""
     return [
-        {"commit": h["commit"], "reason": h["reason"], "reviews": h["reviews"], "cure": hold_cure(h["commit"])}
-        for h in _read_holds(common_dir / "verify-reviews")
+        {"commit": h["commit"], "reason": h["reason"], "reviews": list(h["reviews"]), "cure": hold_cure(h["commit"])}
+        for h in holds
     ]
 
 
@@ -1579,9 +1624,9 @@ def _covers_at(
     review (§8, "What it marks"). `publish` stops at the first; `withdraw` takes them all.
 
     The answer is a function of the commit, the base and the receipts, so it is remembered,
-    except where git did not answer (`Unanswered`): the judgement stops at this commit, which
-    in first mode is not covered and with `every` keeps the ways found, and the answer says
-    what went unanswered (§8, "When it stops: a hold")."""
+    with what git did not answer (`Unanswered`): the judgement stops at this commit, which in
+    first mode is not covered and with `every` keeps the ways found, and the answer says what
+    went unanswered (§8, "When it stops: a hold")."""
     key = (commit, base)
     if key in memo:
         return memo[key]
@@ -1615,15 +1660,13 @@ def _covers_at(
         return cov
 
     def no_further_way(res: _Coverage) -> _Coverage:
-        """`res`, or with `every` the ways found and every review of them; remembered where
-        every question was answered."""
+        """`res`, or with `every` the ways found and every review of them; remembered."""
         if every and ways:
             res = replace(
                 ways[0], receipts=list(taken), reason=f"{len(ways)} way(s), the first: {ways[0].reason}"
             )
         res = replace(res, unanswered=tuple(unanswered))
-        if not unanswered:
-            memo[key] = res
+        memo[key] = res
         return res
 
     in_progress.add(key)
@@ -1654,16 +1697,20 @@ def _covers_at(
         # Rule 1b: X is a strict ancestor of commit that is covered, with base(X) == base(commit).
         ancestors = sandbox.ancestors_between(base, commit)
         empty_fallback: _Coverage | None = None
-        for anc_commit, _anc_tree in ancestors:
+        for anc_commit, anc_tree in ancestors:
             if anc_commit == commit:
                 continue
-            chain = find_chain(sandbox.tree_of(anc_commit), commit_tree)
+            chain = find_chain(anc_tree, commit_tree)
             if chain is None:
                 continue
-            anc_mb = sandbox.unique_merge_base(anc_commit, base)
-            if anc_mb is None:
-                continue
-            if sandbox.tree_of(anc_mb) != base_tree:
+            try:
+                # An ancestor git does not answer for is one way less, not the end of the
+                # search: another may still cover the commit.
+                anc_mb = sandbox.unique_merge_base(anc_commit, base)
+                if anc_mb is None or sandbox.tree_of(anc_mb) != base_tree:
+                    continue
+            except Unanswered as exc:
+                unanswered.append(f"at {anc_commit[:12]}: {exc}")
                 continue
             cov_anc = under(
                 _covers_at(sandbox, receipts, anc_commit, anc_mb, memo, in_progress, chain_cache, every=every)
@@ -2047,12 +2094,13 @@ def covers(
     """Judge whether `commit` is covered against merge base `base` using receipts in `clone`."""
     common_dir = GitPort.common_git_dir(clone)
     if common_dir is None:
-        return {**_not_covered("clone is not a git repository").to_public(), "holds": []}
+        return {**_not_covered("clone is not a git repository").to_public(), "holds": [],
+                "unanswered": [_not_a_clone(clone, "it")]}
 
     resolved_machine = _resolve_machine(machine)
     if resolved_machine is None:
         out = _not_covered("missing machine identifier (/etc/machine-id or IOPlatformUUID); no receipts read").to_public()
-        return {**out, "holds": standing_holds(common_dir)}
+        return {**out, "holds": standing_holds(common_dir), "unanswered": [_no_machine("it")]}
 
     with _Sandbox(common_dir) as sandbox:
         skipped_origins: list[str] = []
@@ -2065,7 +2113,8 @@ def covers(
             out["reason"] = (
                 f"{out['reason']} (ignored receipts from other places: {', '.join(skipped_origins)})"
             )
-        return {**out, "holds": standing_holds(common_dir)}
+        return {**out, "holds": standing_holds(common_dir),
+                "unanswered": [{"question": q, "cure": _fetch_cure("it")} for q in cov.unanswered]}
 
 
 # --- publish (§5) -----------------------------------------------------------------
@@ -2221,7 +2270,7 @@ def _read_governance(server, branch: str) -> _Governance:
 class _PublishResult:
     """Typed outcome of `_publish_core` (steps 1-6) for both INTERFACE.md and CLI."""
 
-    outcome: str  # "published" | "ungoverned" | "refused" | "withdrawn" | "held" | "unconfirmed" | "unread"
+    outcome: str  # "published" | "ungoverned" | "refused" | "withdrawn" | "held" | "pending" | "unconfirmed" | "unread" | "busy"
     posted: bool = False
     how: str | None = None
     receipts: tuple[str, ...] = ()
@@ -2234,6 +2283,7 @@ class _PublishResult:
     not_on_server: bool = False
     base: str | None = None  # the base the confirmed `success` names (published)
     governance: _Governance | None = None  # step 4's read, once made
+    unanswered: tuple[dict, ...] = ()  # each question not answered, with its cure
 
     def to_answer(self) -> dict:
         return {
@@ -2244,6 +2294,7 @@ class _PublishResult:
             "how": self.how,
             "receipts": list(self.receipts),
             "reason": self.reason,
+            "unanswered": list(self.unanswered),
         }
 
 
@@ -2276,7 +2327,7 @@ def _resolve_base_with_server(
             )
         local_count = len(sandbox.ancestors_between(base, commit))
     except Unanswered as exc:
-        return _BaseResolution(status="stopped", reason=f"the base {base[:12]} GitHub names: {exc}")
+        return _BaseResolution(status="stopped", base=base, reason=f"the base {base[:12]} GitHub names: {exc}")
     # This clone's count is exact (whole walks): against an exact server count it differs only
     # when the server's B is one of several merge bases, at none of which H lands as reviewed
     # (whether GitHub's count is exact is landing-v2.md §14's; if not, a wrong reason, no success).
@@ -2322,30 +2373,99 @@ def _mark_description(common_dir: Path, receipt_ids) -> str | None:
     return None
 
 
+RECOVERY_DESCRIPTION = "Review evidence missing after withdrawal. Fetch the history and publish again."
+
+
+def _fetch_cure(command: str) -> str:
+    """The cure of a question this clone did not answer: the fetch, then the same command."""
+    return (
+        "fetch the history (git fetch origin, or git fetch --unshallow origin in a shallow clone; "
+        f"a clone made with --filter needs one made without it), then run {command} again"
+    )
+
+
+class _Asked:
+    """The server as one call asks it: each request GitHub leaves unanswered is a question the
+    call's answer names with `cure`, whatever its outcome (*An answer keeps its stop*)."""
+
+    def __init__(self, server, cure: str):
+        self._server, self._cure = server, cure
+        self.questions: list[dict] = []
+
+    def __getattr__(self, name: str):
+        request = getattr(self._server, name)
+
+        def asked(*args, **kwargs):
+            try:
+                return request(*args, **kwargs)
+            except Exception as exc:
+                if _is_error(exc, "Unread"):
+                    self.questions.append({"question": f"GitHub's answer to {name}: {exc}", "cure": self._cure})
+                raise
+
+        return asked
+
+
+@dataclass(frozen=True)
+class _Claim:
+    """What this clone shows of the one thing a `success` on a commit at a base claims
+    (INTERFACE.md section 1, the invariant): the clone's reviews cover it there, none of them
+    marked or held here."""
+
+    state: str  # "shown" | "false" | "held" | "cannot" | "unshown"
+    cov: _Coverage  # the judgement the state rests on: its way, or why there is none
+    hold: str | None = None  # the hold whose `pending` it gets: "held", and "cannot" while one stands
+    unanswered: tuple[str, ...] = ()  # what git did not answer
+
+
+def _judge_claim(
+    sandbox: _Sandbox, receipts: dict[str, _Receipt], holds: list[dict], commit: str, base: str
+) -> _Claim:
+    """`shown`: covered. Where a mark or a hold stands: `held` when covered with the held
+    reviews and not without them; `false` when covered without the marks and, with every
+    question answered, not with them; `cannot` when git did not answer what would tell, held
+    up and never failed (*Cannot tell is `pending`*), the pending the first hold's of `holds`
+    while one stands. `unshown`: not covered, and no mark or hold takes a way from it."""
+    live = _evaluate_covers(sandbox, receipts, commit, base)
+    if live.covered:
+        return _Claim("shown", live)
+    if not holds and not any(r.marked for r in receipts.values()):
+        return _Claim("unshown", live, unanswered=live.unanswered)
+    with_marks = _evaluate_covers(sandbox, _without_holds(receipts), commit, base)
+    holding = _holding(receipts, with_marks.receipts) if with_marks.covered else []
+    if holding:
+        return _Claim("held", with_marks, holding[0])
+    free = _evaluate_covers(sandbox, _as_if_unmarked(receipts), commit, base)
+    if free.covered and not with_marks.unanswered:
+        return _Claim("false", free)
+    unanswered = tuple(_dedup_preserve([*live.unanswered, *with_marks.unanswered, *free.unanswered]))
+    if unanswered:
+        return _Claim("cannot", live, holds[0]["commit"] if holds else None, unanswered)
+    return _Claim("unshown", live)
+
+
 def _put_over_success(
     head: str,
     state: str,
     description: str,
     server,
     *,
+    confirmed: str,
+    reason: str,
     how: str | None,
     receipts: tuple[str, ...],
     branch: str,
     open_head_prs: tuple[dict, ...],
     posted_before: bool,
+    unanswered: tuple[dict, ...] = (),
 ) -> _PublishResult:
-    """Put a withdrawal (`failure`) or a hold (`pending`) over a `success` (landing-v2.md §5
-    steps 3, 4 and 6, §8).
+    """Put a withdrawal's `failure`, or a hold's or a recovery's `pending`, over a `success`
+    (landing-v2.md §5 steps 3, 4 and 6, §8) and read it back once: `confirmed` when it is the
+    newest (`withdrawn` when a `failure` is). A `failure` the readback shows under the call's
+    `pending` is final (*Final*) and is put back over it. `posted_before`: this call's own
+    `success` was recorded already (step 6), so `posted` holds whatever happens here."""
 
-    A `failure` that a newer `success` overwrote (step 4, step 6), a review this commit's
-    coverage needs that was marked in this clone, or one a standing hold lists (step 3,
-    step 6): posts `state` with its description and reads back once more; the newest must
-    be `failure`, or for a `pending` `pending` or `failure`. `posted_before`: this call's own
-    `success` was recorded already (step 6), so `posted` holds whatever happens here.
-    """
-    what = "withdrawal" if state == "failure" else "hold"
-
-    def answer(outcome: str, posted: bool, reason: str) -> _PublishResult:
+    def answer(outcome: str, posted: bool, why: str) -> _PublishResult:
         return _PublishResult(
             outcome=outcome,
             posted=posted,
@@ -2354,7 +2474,8 @@ def _put_over_success(
             head=head,
             branch=branch,
             open_head_prs=open_head_prs,
-            reason=reason,
+            reason=f"{reason}; {why}",
+            unanswered=unanswered,
         )
 
     try:
@@ -2362,104 +2483,98 @@ def _put_over_success(
     except Exception as exc:
         if _is_error(exc, "Refused") or _is_error(exc, "NotFound"):
             # Nothing was written: the `success` is still the newest.
-            return answer("unconfirmed", posted_before, f"a {what} stands, but its {state} was not recorded: {exc}")
+            return answer("unconfirmed", posted_before, f"its {state} was not recorded: {exc}")
         if _is_error(exc, "Unread"):
-            return answer("unconfirmed", True, f"a {what} stands, but posting its {state} failed: {exc}")
+            return answer("unconfirmed", True, f"posting its {state} failed: {exc}")
         raise
     try:
         restored = server.statuses(head)
     except Exception as exc:
         if _is_error(exc, "Unread"):
-            return answer("unconfirmed", True, f"posted the {what}'s {state}, but readback failed: {exc}")
+            return answer("unconfirmed", True, f"its {state} was posted, but the readback failed: {exc}")
         raise
     newest = (_newest_verdict_status(restored) or {}).get("state")
     if newest == "failure":
-        return answer("withdrawn", True, f"the {what}'s {state} was put over the success and confirmed")
-    if newest == "pending" and state == "pending":
-        return answer("held", True, f"{description}; put over the success and confirmed")
-    return answer("unconfirmed", True, f"readback after posting the {what}'s {state} did not show it")
+        return answer("withdrawn", True, f"its {state} was put over the success, and a failure is the newest")
+    if state == "pending" and _has_verdict_failure(restored):
+        return _put_over_success(
+            head, "failure", _overwritten_failure_description(restored), server, confirmed="withdrawn",
+            reason=f"{reason}; a failure stands under its pending, final for this commit", how=how,
+            receipts=receipts, branch=branch, open_head_prs=open_head_prs, posted_before=True,
+            unanswered=unanswered,
+        )
+    if newest == state:
+        return answer(confirmed, True, f"its {state} was put over the success and confirmed")
+    return answer("unconfirmed", True, f"the readback after posting its {state} did not show it")
+
+
+def _correct(
+    head: str,
+    server,
+    claim: _Claim,
+    *,
+    base: str,
+    repo: str,
+    common_dir: Path,
+    receipts: dict[str, _Receipt],
+    branch: str,
+) -> _PublishResult:
+    """§5 step 3 where a mark or a hold stands and the claim is not shown: a `failure` among
+    H's statuses is final and is put back (*Final*); else the claim's correction goes over a
+    `success` that is the newest: `failure` where it is false, the hold's `pending` where it
+    needs a held review or cannot be told while a hold stands, the recovery's `pending` where
+    it cannot be told without one. A `success` the gate cannot take (it names another base)
+    claims nothing and owes none where the claim cannot be told: that refusal names the fetch."""
+    cov = claim.cov
+    unanswered = tuple({"question": q, "cure": _fetch_cure(f"publish {head}")} for q in claim.unanswered)
+
+    def answer(outcome: str, reason: str) -> _PublishResult:
+        return _PublishResult(outcome=outcome, how=cov.how, receipts=tuple(cov.receipts), head=head,
+                              branch=branch, reason=reason, unanswered=unanswered)
+
+    if claim.state == "false":
+        state, confirmed, reason = "failure", "withdrawn", "a review this commit needs was withdrawn in this clone"
+        description = _mark_description(common_dir, cov.receipts) or _withdrawal_description(reason)
+    elif claim.hold is not None:
+        state, confirmed, description = "pending", "held", _pending_description(claim.hold)
+        reason = (
+            _held_reason(receipts, cov.receipts, claim.hold)
+            if claim.state == "held"
+            else f"{lacking_refusal(claim.unanswered)}; while the withdrawal of {claim.hold} is not complete, "
+            f"its cover may need a review it holds: {hold_cure(claim.hold)}"
+        )
+    else:
+        state, confirmed, description = "pending", "pending", RECOVERY_DESCRIPTION
+        reason = lacking_refusal(claim.unanswered)
+    try:
+        statuses = server.statuses(head)
+    except Exception as exc:
+        if _is_error(exc, "Unread"):
+            return answer("unread", f"{reason}; statuses failed: {exc}")
+        raise
+    newest = _newest_verdict_status(statuses) or {}
+    if _has_verdict_failure(statuses):
+        if newest.get("state") == "failure":
+            return answer("withdrawn", "verify/verdict has a failure (withdrawn); final for this commit")
+        state, confirmed, description = "failure", "withdrawn", _overwritten_failure_description(statuses)
+        reason = "a failure stands among its statuses, final for this commit"
+    elif newest.get("state") == "success":
+        if claim.state == "cannot" and verdict_base(newest.get("target_url"), repo, head) != base:
+            return answer("refused", reason)
+    elif newest.get("state") == "pending" and state == "pending":
+        return answer(confirmed, f"{reason}; a pending stands already")
+    else:
+        return answer({"false": "withdrawn", "held": "held"}.get(claim.state, "refused"), reason)
+    return _put_over_success(
+        head, state, description, server, confirmed=confirmed, reason=reason, how=cov.how,
+        receipts=tuple(cov.receipts), branch=branch, open_head_prs=(), posted_before=False,
+        unanswered=unanswered,
+    )
 
 
 def _held_reason(receipts: dict[str, _Receipt], receipt_ids, hold_commit: str) -> str:
     """Why `publish` answers `held`, with the hold's cure (§5 step 3)."""
     return f"its cover needs {_held_reviews_line(receipts, receipt_ids, hold_commit)}: {hold_cure(hold_commit)}"
-
-
-def _taken_here(
-    head: str,
-    server,
-    state: str,
-    description: str,
-    *,
-    how: str | None,
-    receipts: tuple[str, ...],
-    branch: str,
-    reason: str,
-) -> _PublishResult:
-    """§5 step 3: H's coverage needs a review withdrawn in this clone (`failure`) or one a
-    standing hold lists (`pending`). A `success` that is the newest gets that status over
-    it; nothing else is posted. A `failure` among the statuses comes first (*Final*)."""
-    try:
-        statuses = server.statuses(head)
-    except Exception as exc:
-        if _is_error(exc, "Unread"):
-            return _PublishResult(
-                outcome="unread",
-                how=how,
-                receipts=receipts,
-                head=head,
-                branch=branch,
-                reason=f"{reason}; statuses failed: {exc}",
-            )
-        raise
-    newest = _newest_verdict_status(statuses)
-    if _has_verdict_failure(statuses) and state != "failure":
-        state, description = "failure", _overwritten_failure_description(statuses)
-    if newest is not None and newest.get("state") == "success":
-        return _put_over_success(
-            head,
-            state,
-            description,
-            server,
-            how=how,
-            receipts=receipts,
-            branch=branch,
-            open_head_prs=(),
-            posted_before=False,
-        )
-    return _PublishResult(
-        outcome="withdrawn" if state == "failure" else "held",
-        posted=False,
-        how=how,
-        receipts=receipts,
-        head=head,
-        branch=branch,
-        reason=reason,
-    )
-
-
-def _taken_since_judged(
-    common_dir: Path, machine: str, head: str, base: str, cov: _Coverage
-) -> tuple[str, str, str] | None:
-    """§5 step 6: the marks and the holds read again once a `success` stands. When a review
-    the judgement used is marked or held now and H is not covered with them: the state to put
-    over the success, its description and the answer's reason (`failure` where the marks
-    alone leave H uncovered, else `pending`); else None (`withdraw` keeps a head another
-    review still covers)."""
-    receipts = _load_receipts(common_dir, machine=machine)
-    if not any(receipts[rid].withdrawn for rid in cov.receipts if rid in receipts):
-        return None
-    with _Sandbox(common_dir) as sandbox:
-        if _evaluate_covers(sandbox, receipts, head, base).covered:
-            return None
-        with_marks = _evaluate_covers(sandbox, _without_holds(receipts), head, base)
-    if not with_marks.covered:
-        description = _mark_description(common_dir, cov.receipts) or _withdrawal_description(
-            "a review this commit needs was withdrawn in this clone"
-        )
-        return "failure", description, "a review this commit needs was withdrawn in this clone"
-    holding = _holding(receipts, with_marks.receipts)
-    return "pending", _pending_description(holding[0]), _held_reason(receipts, with_marks.receipts, holding[0])
 
 
 def _publish_core(
@@ -2469,21 +2584,55 @@ def _publish_core(
     *,
     machine: str | None = None,
 ) -> _PublishResult:
-    """Run landing-v2.md §5 steps 1-6."""
+    """Run landing-v2.md §5 steps 1-6, holding the clone's lock (*One call at a time*)."""
     common_dir = GitPort.common_git_dir(clone)
     if common_dir is None:
-        return _PublishResult(outcome="unread", reason="clone is not a git repository")
+        return _PublishResult(outcome="unread", reason="clone is not a git repository",
+                              unanswered=(_not_a_clone(clone, "publish"),))
+    with clone_lock(common_dir, f"publish {commit or 'HEAD'}") as busy:
+        if busy is not None:
+            return _PublishResult(outcome="busy", reason=busy)
+        asked = _Asked(server, f"run publish {commit or 'HEAD'} again")
+        res = _publish_locked(clone, common_dir, commit, asked, machine=machine)
+        return replace(res, unanswered=(*res.unanswered, *asked.questions))
+
+
+def _not_a_clone(clone: str, command: str) -> dict:
+    """The question of a call made outside a clone, and its cure."""
+    return {"question": f"the git directory of {clone}", "cure": f"run {command} in a clone of the repository"}
+
+
+def _no_machine(command: str) -> dict:
+    """The question of a call on a machine with no identifier, and its cure."""
+    return {"question": "the machine identifier (/etc/machine-id or IOPlatformUUID)",
+            "cure": f"give this machine one, then run {command} again"}
+
+
+def _publish_locked(
+    clone: str,
+    common_dir: Path,
+    commit: str,
+    server,
+    *,
+    machine: str | None,
+) -> _PublishResult:
+    """§5 steps 1-6. The clone's reviews, marks and holds are read once, at the start: under
+    the lock nothing changes them, so no step reads them again."""
+    head = GitPort.resolve_commit(clone, commit) if commit else GitPort.resolve_head(clone)
+    if not head or not _is_full_oid(head):
+        return _PublishResult(outcome="refused", reason=f"invalid commit id: {commit!r}")
 
     resolved_machine = _resolve_machine(machine)
     if resolved_machine is None:
         return _PublishResult(
             outcome="refused",
+            head=head,
             reason="missing machine identifier (/etc/machine-id or IOPlatformUUID); no receipts read",
+            unanswered=(_no_machine(f"publish {head}"),),
         )
-
-    head = GitPort.resolve_commit(clone, commit) if commit else GitPort.resolve_head(clone)
-    if not head or not _is_full_oid(head):
-        return _PublishResult(outcome="refused", reason=f"invalid commit id: {commit!r}")
+    skipped_origins: list[str] = []
+    receipts = _load_receipts(common_dir, machine=resolved_machine, skipped_origins=skipped_origins)
+    holds = _read_holds(common_dir / "verify-reviews")
 
     # Step 1: the default branch, and the repository's name as GitHub gives it (the `<R>` of
     # every `target_url`), from one answer.
@@ -2500,60 +2649,47 @@ def _publish_core(
     with _Sandbox(common_dir) as sandbox:
         # Step 2: compare + local base verification.
         base_res = _resolve_base_with_server(sandbox, branch, head, server)
+        if base_res.status == "stopped" and base_res.base is not None and (
+            holds or any(r.marked for r in receipts.values())
+        ):
+            cannot = _Claim(
+                "cannot", _not_covered(base_res.reason), holds[0]["commit"] if holds else None, (base_res.reason,)
+            )
+            return _correct(head, server, cannot, base=base_res.base, repo=full_name, common_dir=common_dir,
+                             receipts=receipts, branch=branch)
         if base_res.status != "ok" or base_res.base is None:
-            outcome = "unread" if base_res.status == "unread" else "refused"
+            stopped = base_res.status == "stopped"
             return _PublishResult(
-                outcome=outcome,
+                outcome="unread" if base_res.status == "unread" else "refused",
                 head=head,
                 branch=branch,
-                reason=lacking_refusal([base_res.reason]) if base_res.status == "stopped" else base_res.reason,
+                reason=lacking_refusal([base_res.reason]) if stopped else base_res.reason,
                 not_on_server=(base_res.status == "not_found"),
+                unanswered=(
+                    ({"question": base_res.reason, "cure": _fetch_cure(f"publish {head}")},) if stopped else ()
+                ),
             )
 
-        # Step 3: covers(R, H).
-        skipped_origins: list[str] = []
-        receipts = _load_receipts(
-            common_dir, machine=resolved_machine, skipped_origins=skipped_origins
-        )
-        cov = _evaluate_covers(sandbox, receipts, head, base_res.base)
-        if not cov.covered:
-            # Covered with this clone's marks and holds left out: a review it needs was
-            # withdrawn here (a mark in the way comes first) or is held (§5 step 3, §8).
-            cov_free = _evaluate_covers(sandbox, _as_if_unmarked(receipts), head, base_res.base)
-            cov_marks = (
-                _evaluate_covers(sandbox, _without_holds(receipts), head, base_res.base)
-                if cov_free.covered
-                else cov_free
-            )
-            if cov_free.covered and not cov_marks.covered:
-                return _taken_here(
-                    head,
-                    server,
-                    "failure",
-                    _mark_description(common_dir, cov_free.receipts)
-                    or _withdrawal_description("a review this commit needs was withdrawn in this clone"),
-                    how=cov_free.how,
-                    receipts=tuple(cov_free.receipts),
-                    branch=branch,
-                    reason="a review this commit needs was withdrawn in this clone",
-                )
-            holding = _holding(receipts, cov_marks.receipts) if cov_marks.covered else []
-            if holding:
-                return _taken_here(
-                    head,
-                    server,
-                    "pending",
-                    _pending_description(holding[0]),
-                    how=cov_marks.how,
-                    receipts=tuple(cov_marks.receipts),
-                    branch=branch,
-                    reason=_held_reason(receipts, cov_marks.receipts, holding[0]),
-                )
+        # Step 3: covers(R, H), with this clone's marks and holds (§5 step 3, §8).
+        claim = _judge_claim(sandbox, receipts, holds, head, base_res.base)
+        cov = claim.cov
+        if claim.state in ("false", "held", "cannot"):
+            return _correct(head, server, claim, base=base_res.base, repo=full_name, common_dir=common_dir,
+                             receipts=receipts, branch=branch)
+        if claim.state == "unshown":
             msg = cov.reason
             if skipped_origins:
                 msg = f"{msg} (ignored receipts from other places: {', '.join(skipped_origins)})"
-            if cov.unanswered:
-                return _PublishResult(outcome="refused", head=head, branch=branch, reason=lacking_refusal(cov.unanswered))
+            if claim.unanswered:
+                return _PublishResult(
+                    outcome="refused",
+                    head=head,
+                    branch=branch,
+                    reason=lacking_refusal(claim.unanswered),
+                    unanswered=tuple(
+                        {"question": q, "cure": _fetch_cure(f"publish {head}")} for q in claim.unanswered
+                    ),
+                )
             # No review makes a commit publishable that is no branch's head (a fork's head
             # among them, step 4): asked before a cure is named, on the refusal path only.
             try:
@@ -2572,7 +2708,16 @@ def _publish_core(
                     raise
             if is_branch_head:
                 tracking_ref, tip, tracked_branch = GitPort.tracking_tip(clone)
-                full_base = sandbox.unique_merge_base(head, tip) if tip else None
+                try:
+                    full_base = sandbox.unique_merge_base(head, tip) if tip else None
+                except Unanswered as exc:
+                    return _PublishResult(
+                        outcome="refused",
+                        head=head,
+                        branch=branch,
+                        reason=lacking_refusal([str(exc)]),
+                        unanswered=({"question": str(exc), "cure": _fetch_cure(f"publish {head}")},),
+                    )
                 cure = _cure(
                     sandbox,
                     receipts,
@@ -2665,6 +2810,22 @@ def _publish_core(
             )
         raise
 
+    def put_back(description: str, *, posted_before: bool) -> _PublishResult:
+        """A `failure` among the statuses put back over the `success` (*Final*)."""
+        return _put_over_success(
+            head,
+            "failure",
+            description,
+            server,
+            confirmed="withdrawn",
+            reason="a failure stands among its statuses, final for this commit",
+            how=cov.how,
+            receipts=cov_receipts,
+            branch=branch,
+            open_head_prs=open_head_prs,
+            posted_before=posted_before,
+        )
+
     newest = _newest_verdict_status(statuses)
     if _has_verdict_failure(statuses):
         if newest is not None and newest.get("state") == "failure":
@@ -2678,17 +2839,7 @@ def _publish_core(
                 open_head_prs=open_head_prs,
                 reason="verify/verdict has a failure (withdrawn); final for this commit",
             )
-        return _put_over_success(
-            head,
-            "failure",
-            _overwritten_failure_description(statuses),
-            server,
-            how=cov.how,
-            receipts=cov_receipts,
-            branch=branch,
-            open_head_prs=open_head_prs,
-            posted_before=False,
-        )
+        return put_back(_overwritten_failure_description(statuses), posted_before=False)
 
     # Whether R is governed (§3): after any withdrawal is put back, before any `success`.
     try:
@@ -2757,28 +2908,9 @@ def _publish_core(
             **extra,
         )
 
-    def put_back(state: str, description: str, *, posted_before: bool) -> _PublishResult:
-        return replace(
-            _put_over_success(
-                head,
-                state,
-                description,
-                server,
-                how=cov.how,
-                receipts=cov_receipts,
-                branch=branch,
-                open_head_prs=open_head_prs,
-                posted_before=posted_before,
-            ),
-            governance=governance,
-        )
-
     if names_base(newest):
         # Published at this base already: a retry costs no write. A `pending` newest is no
         # verdict, so this never answers from a `success` under it.
-        taken = _taken_since_judged(common_dir, resolved_machine, head, base_res.base, cov)
-        if taken is not None:
-            return put_back(taken[0], taken[1], posted_before=False)
         return result(
             "published",
             posted=False,
@@ -2807,7 +2939,9 @@ def _publish_core(
             )
         if _is_error(exc, "Refused"):
             # GitHub answered and recorded nothing: not a POST that may be posted.
-            return result("unread", posted=False, reason=f"nothing was written: {exc}")
+            return result("unread", posted=False, reason=f"nothing was written: {exc}", unanswered=(
+                {"question": f"the status GitHub refused on {head[:12]}: {exc}",
+                 "cure": f"resolve what GitHub refused, then run publish {head} again"},))
         if _is_error(exc, "Unread"):
             return result(
                 "unconfirmed", posted=True, reason=f"post_status failed; status may be posted: {exc}"
@@ -2830,20 +2964,9 @@ def _publish_core(
     if newest_after is not None and newest_after.get("state") == "failure":
         return result("withdrawn", posted=True, reason="withdrawal arrived before readback")
     if _has_verdict_failure(after):
-        return put_back("failure", _overwritten_failure_description(after), posted_before=True)
-
-    if names_base(newest_after) or (newest_after or {}).get("state") == "pending":
-        # A `withdraw` in this clone between the judgement and the post: of two calls that
-        # overlap, one sees the other (§5 step 6; it writes its hold and its marks before it
-        # reads the heads). The marks and the holds are read again.
-        taken = _taken_since_judged(common_dir, resolved_machine, head, base_res.base, cov)
-        if taken is not None and taken[0] == "pending" and newest_after.get("state") == "pending":
-            return result("held", posted=True, reason=f"{taken[2]}; a pending stands over this call's success")
-        if taken is not None:
-            return put_back(taken[0], taken[1], posted_before=True)
-        if names_base(newest_after):
-            return result("published", posted=True, base=base_res.base, reason="published and confirmed")
-
+        return replace(put_back(_overwritten_failure_description(after), posted_before=True), governance=governance)
+    if names_base(newest_after):
+        return result("published", posted=True, base=base_res.base, reason="published and confirmed")
     if (
         newest_after is not None
         and newest_after.get("state") == "success"
@@ -2895,24 +3018,18 @@ class _ReadbackResult:
     error: str | None = None
     unconfirmed: tuple[str, ...] = ()
     commit_prior_pointer: str | None = None
+    restored: tuple[str, ...] = ()
     refusals: tuple[str, ...] = ()  # GitHub refused a status put back over a success
 
 
 def _receipts_to_mark(
-    sandbox: _Sandbox,
-    common_dir: Path,
-    commit: str,
-    base: str,
-    *,
-    machine: str,
+    sandbox: _Sandbox, receipts: dict[str, _Receipt], skipped: list[str], commit: str, base: str
 ) -> _MarkCollection:
     """Every review of every way `commit` is covered at `base` in this clone (§8, "What it
     marks"): `covers` that does not stop at the first way, with every review read as if
     unmarked and unheld, this commit's or another's ("Run again after a cut, and in any
-    order")."""
-    skipped: list[str] = []
-    receipts = _as_if_unmarked(_load_receipts(common_dir, machine=machine, skipped_origins=skipped))
-    cov = _covers_at(sandbox, receipts, commit, base, {}, set(), {}, every=True)
+    order"); `skipped` names the receipts made elsewhere."""
+    cov = _covers_at(sandbox, _as_if_unmarked(receipts), commit, base, {}, set(), {}, every=True)
     if not cov.covered:
         detail = f"commit {commit[:12]} has no covering receipt in this clone ({cov.reason})"
         if skipped:
@@ -2993,23 +3110,30 @@ def _judged_at_line(bases: dict[str, list[str]]) -> str:
     return "judged at " + ", ".join(f"{base[:12]} ({'; '.join(who)})" for base, who in bases.items())
 
 
+@dataclass(frozen=True)
+class _Observation:
+    state: str | None
+    url: str | None
+    final: bool
+
+
+def _observe(read, state=None, url=None):
+    """History supersedes a list entry. Only success can name a base.
+    An older failure is final even when this head otherwise needs no scan."""
+    if read is not None:
+        newest = _newest_verdict_status(read) or {}
+        state = newest.get("state")
+        # A history read always uses the complete success scan in judge.
+        url = None
+    return _Observation(state, url if state == "success" else None,
+                        state == "failure" or (read is not None and _has_verdict_failure(read)))
+
+
 def _pointer(statuses: list[dict]) -> str:
     """The pointer a head not judged here carries: its newest verify/verdict description."""
     newest = _newest_verdict_status(statuses)
     desc = newest.get("description") if newest is not None else ""
     return desc if isinstance(desc, str) else ""
-
-
-def _fetch_pointers(server, heads: list[str], pointers: dict[str, str]) -> str | None:
-    """Populate `pointers[head]` for each head whose statuses this call has not read."""
-    for head_oid in heads:
-        try:
-            pointers[head_oid] = _pointer(server.statuses(head_oid))
-        except Exception as exc:
-            if _is_error(exc, "Unread"):
-                return f"statuses({head_oid[:12]}) failed while reading pointer: {exc}"
-            raise
-    return None
 
 
 def _refusal_note(head: str, exc: Exception) -> str:
@@ -3035,7 +3159,11 @@ def _read_back(
     unconfirmed: list[str] = []
     refusals: list[str] = []
     commit_prior_pointer: str | None = None
+    errors = []
+    restored = []
     for head_oid, state, description in posted:
+        originally_pending = state == "pending"
+        errors_before = len(errors)
         confirmed = refused = False
         stands = ("failure",) if state == "failure" else ("pending", "failure")
         for attempt in range(1, WITHDRAW_POST_LIMIT + 1):
@@ -3043,15 +3171,14 @@ def _read_back(
                 st_list = server.statuses(head_oid)
             except Exception as exc:
                 if _is_error(exc, "Unread"):
-                    return _ReadbackResult(
-                        error=f"readback statuses({head_oid[:12]}) failed: {exc}",
-                        unconfirmed=tuple(unconfirmed),
-                        commit_prior_pointer=commit_prior_pointer,
-                        refusals=tuple(refusals),
-                    )
+                    errors.append(f"readback statuses({head_oid[:12]}) failed: {exc}")
+                    break
                 raise
             if head_oid == named_commit and need_prior_pointer and commit_prior_pointer is None:
                 commit_prior_pointer = _prior_publish_description(st_list)
+            if state == "pending" and _has_verdict_failure(st_list):
+                state, description = "failure", _overwritten_failure_description(st_list)
+                stands = ("failure",)
             newest = _newest_verdict_status(st_list)
             if newest is not None and newest.get("state") in stands:
                 confirmed = True
@@ -3059,14 +3186,12 @@ def _read_back(
             if attempt < WITHDRAW_POST_LIMIT:
                 try:
                     server.post_status(head_oid, state, description)
+                    if state == "failure" and originally_pending and head_oid not in restored:
+                        restored.append(head_oid)
                 except Exception as exc:
                     if _is_error(exc, "Unread"):
-                        return _ReadbackResult(
-                            error=f"retry post_status({state}) failed for {head_oid[:12]}: {exc}",
-                            unconfirmed=tuple(unconfirmed),
-                            commit_prior_pointer=commit_prior_pointer,
-                            refusals=tuple(refusals),
-                        )
+                        errors.append(f"retry post_status({state}) failed for {head_oid[:12]}: {exc}")
+                        break
                     if _is_error(exc, "Refused"):
                         refusals.append(_refusal_note(head_oid, exc))
                         refused = True
@@ -3074,14 +3199,34 @@ def _read_back(
                     if _is_error(exc, "NotFound"):
                         break
                     raise
-        if not confirmed and not refused:
+        # A failed request is unread. A separate head's exhausted contest
+        # must still be reported even if this readback was interrupted.
+        if not confirmed and not refused and len(errors) == errors_before:
             unconfirmed.append(head_oid)
     return _ReadbackResult(
-        error=None,
+        error="; ".join(errors) or None,
         unconfirmed=tuple(unconfirmed),
         commit_prior_pointer=commit_prior_pointer,
+        restored=tuple(restored),
         refusals=tuple(refusals),
     )
+
+
+def _withdraw_answer(outcome: str, reason: str, holds: list[dict]) -> dict:
+    """A `withdraw` answer (INTERFACE.md section 4), before the call wrote or judged anything."""
+    return {
+        "outcome": outcome,
+        "marked": [],
+        "failed": [],
+        "pending": [],
+        "kept": [],
+        "not_judged": [],
+        "republish": [],
+        "pointers": {},
+        "reason": reason,
+        "holds": _public_holds(holds),
+        "unanswered": [],
+    }
 
 
 def withdraw(
@@ -3092,9 +3237,42 @@ def withdraw(
     *,
     machine: str | None = None,
 ) -> dict:
-    """Run the landing-v2.md §8 withdrawal rule against `server`."""
-    judged_at = ""  # the bases the commit was judged at and who named each, once judged
+    """Run the landing-v2.md §8 withdrawal rule against `server`, holding the clone's lock
+    (*One call at a time*)."""
     common_dir = GitPort.common_git_dir(clone)
+    if common_dir is None:
+        return {**_withdraw_answer("unread", "clone is not a git repository", []),
+                "unanswered": [_not_a_clone(clone, f"withdraw {commit}")]}
+    with clone_lock(common_dir, f"withdraw {commit}") as busy:
+        if busy is not None:
+            return _withdraw_answer("busy", busy, _read_holds(common_dir / "verify-reviews"))
+        asked = _Asked(server, f"run withdraw {commit} again")
+        answer = _withdraw_locked(common_dir, commit, reason, asked, machine=machine)
+        return {**answer, "unanswered": [*answer["unanswered"], *asked.questions]}
+
+
+def _withdraw_locked(
+    common_dir: Path,
+    commit: str,
+    reason: str,
+    server,
+    *,
+    machine: str | None,
+) -> dict:
+    """§8 steps 1-4. The clone's reviews, marks and holds are read once, at the start: under
+    the lock only this call changes them, and it keeps what it writes in memory."""
+    reviews_dir = common_dir / "verify-reviews"
+    holds = _read_holds(reviews_dir)
+    held_reviews = _receipt_ids(reviews_dir)
+    any_mark = reviews_dir.is_dir() and any(reviews_dir.glob("*.withdrawn.json"))
+    resolved_machine = _resolve_machine(machine)
+    skipped: list[str] = []
+    receipts = (
+        _load_receipts(common_dir, machine=resolved_machine, skipped_origins=skipped)
+        if resolved_machine is not None
+        else {}
+    )
+    judged_at = ""  # the bases the commit was judged at and who named each, once judged
     # What the call wrote and found, named in every answer (INTERFACE.md section 4).
     failed: list[str] = []
     marked_written: list[str] = []
@@ -3103,10 +3281,11 @@ def withdraw(
     not_judged: list[str] = []
     republish: list[str] = []
     pointers: dict[str, str] = {}
+    questions: list[dict] = []  # each question the call did not get answered, with its cure
 
     def reply(outcome: str, msg: str = "") -> dict:
         return {
-            "outcome": outcome,
+            **_withdraw_answer(outcome, "; ".join(part for part in (msg, judged_at) if part), holds),
             "marked": list(marked_written),
             "failed": list(failed),
             "pending": list(pending),
@@ -3114,18 +3293,12 @@ def withdraw(
             "not_judged": list(not_judged),
             "republish": list(republish),
             "pointers": dict(pointers),
-            "reason": "; ".join(part for part in (msg, judged_at) if part),
-            "holds": standing_holds(common_dir) if common_dir is not None else [],
+            "unanswered": list(questions),
         }
 
-    if common_dir is None:
-        return reply("unread", "clone is not a git repository")
     if not _is_full_oid(commit):
         return reply("refused", f"invalid commit id: {commit!r}")
-
-    resolved_machine = _resolve_machine(machine)
     fail_desc = _withdrawal_description(reason)
-    reviews_dir = common_dir / "verify-reviews"
 
     # Step 1 (What it posts first): post failure on the named commit before any mark.
     try:
@@ -3134,6 +3307,8 @@ def withdraw(
         if _is_error(exc, "NotFound"):
             return reply("refused", f"commit {commit} not found on server")
         if _is_error(exc, "Refused"):
+            questions.append({"question": f"the failure GitHub refused on {commit[:12]}: {exc}",
+                              "cure": f"resolve what GitHub refused, then run withdraw {commit} again"})
             return reply("unread", f"nothing was written: {exc}")
         if _is_error(exc, "Unread"):
             return reply("unread", f"post_status(failure) failed for {commit[:12]}: {exc}")
@@ -3150,7 +3325,8 @@ def withdraw(
     base_notes: list[str] = []  # bases a success names that name nothing here, and why
     to_mark: list[str] = []
     to_fail: list[str] = []
-    to_pend: list[tuple[str, str]] = []  # (head, the commit whose hold holds it up)
+    to_pend: list[tuple[str, str | None]] = []  # (head, the hold whose pending it gets, or none)
+    errors: list[str] = []  # the requests of step 3 and the readback that failed
 
     with _Sandbox(common_dir) as sandbox:
         branch: str | None = None
@@ -3196,7 +3372,7 @@ def withdraw(
                 details: list[str] = []
                 kinds: set[str] = set()
                 for base in bases:
-                    mc = _receipts_to_mark(sandbox, common_dir, commit, base, machine=resolved_machine)
+                    mc = _receipts_to_mark(sandbox, receipts, skipped, commit, base)
                     unanswered.extend(f"at base {base[:12]}, {part}" for part in mc.unanswered)
                     if mc.kind == "marked":
                         to_mark.extend(rid for rid in mc.receipt_ids if rid not in to_mark)
@@ -3208,17 +3384,20 @@ def withdraw(
                     # None is owed only where the commit has no changes from every base it
                     # was judged at: there it needed no review.
                     pointer_owed = kinds != {"no_changes"}
+        if not server_unread:  # the server's question is its request's own (`_Asked`)
+            questions.extend({"question": q, "cure": hold_cure(commit)} for q in unanswered)
 
         # In this order: the hold of a stopped call, its marks, and only in a whole call the
         # removal of this commit's hold, after its last mark. A clone with no review holds none.
         hold_path = reviews_dir / f"{commit}.hold.json"
-        held_reviews = _receipt_ids(reviews_dir)
+        own_hold = next((h for h in holds if h["commit"] == commit), None)
         stopped = bool(unanswered) and bool(held_reviews)
         if stopped:
-            _write_marker(
-                hold_path,
-                {"commit": commit, "reason": reason, "at": _now_utc(), "reviews": held_reviews, "unanswered": unanswered},
-            )
+            written = {"commit": commit, "reason": reason, "at": _now_utc(), "reviews": held_reviews, "unanswered": unanswered}
+            _write_marker(hold_path, written)
+            if own_hold is None:
+                own_hold = written
+                holds.append(written)
         # Every receipt this withdrawal marks, its markers written by an earlier run of it
         # included; only a missing marker is written.
         timestamp = _now_utc()
@@ -3229,18 +3408,27 @@ def withdraw(
             )
             marked_written.append(rid)
         hold_removed = False
-        if not unanswered and hold_path.exists():
+        if not unanswered and own_hold is not None:
             hold_path.unlink(missing_ok=True)
+            holds.remove(own_hold)
             hold_removed = True
+        # The receipts as this call left them: its marks, and the holds standing now.
+        receipts = {
+            rid: replace(
+                r,
+                marked=r.marked or rid in to_mark,
+                held_by=tuple(h["commit"] for h in holds if rid in h["reviews"]),
+            )
+            for rid, r in receipts.items()
+        }
 
-        # Step 3 (What it reaches, §8): runs whenever this clone holds ANY mark or hold (not
-        # only those of this call, and the hold this call removed), comparing every green open
-        # head, and in a whole call every head whose newest is `pending`, against receipts as
-        # if none were marked or held, with the marks, and as they are, so a second withdraw
-        # completes an interrupted one.
-        holds_now = _read_holds(reviews_dir)
-        has_any_marks = reviews_dir.is_dir() and any(reviews_dir.glob("*.withdrawn.json"))
-        if has_any_marks or holds_now or hold_removed:
+        # Step 3 (What it reaches, §8): every green open head while this clone holds ANY mark
+        # or hold (not only this call's, and the hold this call removed), and in a whole call
+        # every head whose newest is `pending` while it holds a review, each judged as the call
+        # last read it (*One observation per head*), so a second withdraw completes an
+        # interrupted one.
+        scan_green = any_mark or bool(marked_written) or bool(holds) or hold_removed
+        if scan_green or held_reviews:
             try:
                 if branch is None:
                     branch = server.default_branch()
@@ -3248,20 +3436,20 @@ def withdraw(
             except Exception as exc:
                 if not _is_error(exc, "Unread"):
                     raise
-                return reply("unread", "; ".join(p for p in (server_unread, f"reading the open heads failed: {exc}") if p))
+                errors.append(f"reading the open heads failed: {exc}")
+                open_prs = []  # the named commit's readback still runs
 
             # Each green head, with the URL of the success that makes it green and the head's
             # statuses where this call has read them; in a whole call, each head a `pending`
             # holds up, judged as a green one is (*Held* (iii)).
-            green_heads: list[tuple[str, str | None, list[dict] | None]] = []
-            held_up: list[tuple[str, list[dict] | None]] = []
+            work: list[tuple[str, str | None, list[dict] | None, str]] = []
             seen_heads: set[str] = {commit}
             for entry in open_prs:
                 head_oid, listed = entry.get("head"), entry.get("commit")
                 if not _is_full_oid(head_oid):
-                    return reply(
-                        "unread", f"open_heads answered pull request #{entry.get('number')} without its head"
-                    )
+                    errors.append(f"open_heads answered pull request #{entry.get('number')} without its head")
+                    questions.append({"question": errors[-1], "cure": f"run withdraw {commit} again"})
+                    continue
                 if head_oid in seen_heads:
                     continue
                 verdict, url, read = entry.get("verdict"), entry.get("target_url"), None
@@ -3272,44 +3460,41 @@ def withdraw(
                     try:
                         read = server.statuses(head_oid)
                     except Exception as exc:
-                        if _is_error(exc, "NotFound"):
-                            not_judged.append(head_oid)
-                            seen_heads.add(head_oid)
-                            continue
                         if _is_error(exc, "Unread"):
-                            return reply("unread", f"statuses failed for open head {head_oid[:12]}: {exc}")
+                            errors.append(f"statuses failed for open head {head_oid[:12]}: {exc}")
+                            continue
                         raise
-                    newest = _newest_verdict_status(read)
-                    verdict = newest.get("state") if newest is not None else None
-                    url = newest.get("target_url") if newest is not None else None
-                if verdict == "success":
+                observation = _observe(read, verdict, url)
+                if observation.final:
                     seen_heads.add(head_oid)
-                    green_heads.append((head_oid, url, read))
-                elif verdict == "pending" and not stopped:
+                    if observation.state != "failure":
+                        to_fail.append(head_oid)
+                elif (observation.state == "success" and scan_green) or (observation.state == "pending" and not stopped):
                     seen_heads.add(head_oid)
-                    held_up.append((head_oid, read))
+                    work.append((head_oid, observation.url, read, observation.state))
 
-            if (green_heads or held_up) and repo is None:
+            if work and repo is None:
                 try:
                     repo = server.full_name()
                 except Exception as exc:
-                    if _is_error(exc, "Unread"):
-                        return reply("unread", f"full_name failed: {exc}")
-                    raise
-            receipts_current = (
-                _load_receipts(common_dir, machine=resolved_machine) if resolved_machine is not None else None
-            )
-            # A head the clone holds and cannot judge is held up while any hold stands.
-            standing = [h["commit"] for h in holds_now]
-            cannot_judge = (commit if commit in standing else standing[0]) if standing else None
+                    if not _is_error(exc, "Unread"):
+                        raise
+                    errors.append(f"full_name failed: {exc}")
+                    work.clear()
+            # The hold a head gets `pending` from while it cannot be told: this call's own,
+            # else the oldest standing.
+            holds_first = sorted(holds, key=lambda h: h["commit"] != commit)
 
             def judge(head_oid: str, url: str | None, read: list[dict] | None):
-                """How a head stands here, and the statuses read for it: ("kept"|"failure"|
-                "not_judged"|"cannot"|"pending", the commit whose hold holds it up, read), or
-                ("unread", why, read)."""
+                """How a head stands here, as the call last read it: ("kept" | "failure" |
+                "held" | "cannot" | "not_judged", the hold whose `pending` it gets, read, what
+                git did not answer), or ("unread", why, read, ())."""
+                if read is not None and _observe(read).final:
+                    return "failure", None, read, ()
+                cannot_hold = holds_first[0]["commit"] if holds_first else None
                 try:
                     if not sandbox.is_commit(head_oid):
-                        return "not_judged", None, read
+                        return "not_judged", None, read, ()
                     # A success is true or false at the base it names: the head is judged at
                     # the base named by the newest success on it that names one. A success
                     # that names none (from before 1.23.0, a poster without a URL, or a base
@@ -3325,11 +3510,11 @@ def withdraw(
                             try:
                                 read = server.statuses(head_oid)
                             except Exception as exc:
-                                if _is_error(exc, "NotFound"):
-                                    return "not_judged", None, read
                                 if _is_error(exc, "Unread"):
-                                    return "unread", f"statuses failed for open head {head_oid[:12]}: {exc}", read
+                                    return "unread", f"statuses failed for open head {head_oid[:12]}: {exc}", read, ()
                                 raise
+                            if _observe(read).final:
+                                return "failure", None, read, ()
                         base = next(
                             (named for _s, named, _w in _successes_naming(sandbox, read, repo, head_oid) if named),
                             None,
@@ -3339,33 +3524,19 @@ def withdraw(
                         assert branch is not None
                         h_res = _resolve_base_with_server(sandbox, branch, head_oid, server)
                         if h_res.status == "unread":
-                            return "unread", f"compare failed for open head {head_oid[:12]}", read
+                            return "unread", f"compare failed for open head {head_oid[:12]}", read, ()
                         if h_res.status == "stopped":
-                            return "cannot", cannot_judge, read
+                            return "cannot", cannot_hold, read, (h_res.reason,)
                         if h_res.status != "ok" or h_res.base is None:
-                            return "not_judged", None, read
+                            return "not_judged", None, read, ()
                         base = h_res.base
-                except Unanswered:
-                    return "cannot", cannot_judge, read
-                if receipts_current is None:
-                    return "cannot", cannot_judge, read
-                if _evaluate_covers(sandbox, receipts_current, head_oid, base).covered:
-                    return "kept", None, read
-                with_marks = _evaluate_covers(sandbox, _without_holds(receipts_current), head_oid, base)
-                holding = _holding(receipts_current, with_marks.receipts) if with_marks.covered else []
-                if holding:
-                    return "pending", holding[0], read
-                if with_marks.covered or with_marks.unanswered:
-                    # Covered with the marks, or perhaps by a way through what git did not
-                    # answer: it needs no withdrawn review git showed, so it is held up while a
-                    # hold stands and never failed (*Held* (ii)).
-                    return "cannot", cannot_judge, read
-                cov_free = _evaluate_covers(sandbox, _as_if_unmarked(receipts_current), head_oid, base)
-                if cov_free.covered:
-                    return "failure", None, read
-                if cov_free.unanswered:
-                    return "cannot", cannot_judge, read
-                return "not_judged", None, read
+                except Unanswered as exc:
+                    return "cannot", cannot_hold, read, (str(exc),)
+                if resolved_machine is None:
+                    return "cannot", cannot_hold, read, ()
+                claim = _judge_claim(sandbox, receipts, holds_first, head_oid, base)
+                how = {"shown": "kept", "false": "failure", "unshown": "not_judged"}.get(claim.state, claim.state)
+                return how, claim.hold, read, claim.unanswered
 
             def not_judged_here(head_oid: str, read: list[dict] | None) -> None:
                 """A head not judged carries its pointer, from statuses this call read."""
@@ -3373,28 +3544,38 @@ def withdraw(
                 if read is not None:
                     pointers[head_oid] = _pointer(read)
 
-            for head_oid, url, read in green_heads:
-                how, hold_commit, read = judge(head_oid, url, read)
+            for head_oid, url, read, state in work:
+                how, hold, read, stops = judge(head_oid, url, read)
+                if how == "not_judged" and state == "success" and read is None:
+                    # Its pointer comes from its own statuses, the call's last read of it, which
+                    # it is judged from.
+                    try:
+                        read = server.statuses(head_oid)
+                    except Exception as exc:
+                        if not _is_error(exc, "Unread"):
+                            raise
+                        errors.append(f"statuses({head_oid[:12]}) failed while reading its pointer: {exc}")
+                        not_judged.append(head_oid)
+                        continue
+                    how, hold, read, stops = judge(head_oid, None, read)
+                state = _observe(read, state, url).state
                 if how == "unread":
-                    return reply("unread", str(hold_commit))
-                if how == "kept":
-                    kept.append(head_oid)
-                elif how == "failure":
-                    to_fail.append(head_oid)
-                elif how in ("pending", "cannot") and hold_commit is not None:
-                    to_pend.append((head_oid, hold_commit))
-                else:
+                    errors.append(str(hold))
+                    continue
+                cure = hold_cure(hold) if hold else _fetch_cure(f"publish {head_oid}")
+                questions.extend({"question": f"at open head {head_oid[:12]}, {q}", "cure": cure} for q in stops)
+                if how == "failure":
+                    if state != "failure":
+                        to_fail.append(head_oid)
+                elif state not in ("pending", "success"):
                     not_judged_here(head_oid, read)
-            # A held-up head that needs a withdrawn review fails, one a standing hold still
-            # holds up stays `pending`, and one covered is published again by its owner.
-            for head_oid, read in held_up:
-                how, why, _read = judge(head_oid, None, read)
-                if how == "unread":
-                    return reply("unread", str(why))
-                if how == "kept":
-                    republish.append(head_oid)
-                elif how == "failure":
-                    to_fail.append(head_oid)
+                elif how == "kept":
+                    (republish if state == "pending" else kept).append(head_oid)
+                elif how in ("held", "cannot"):
+                    if state == "success":
+                        to_pend.append((head_oid, hold))
+                elif state == "success":
+                    not_judged_here(head_oid, read)
 
     # A status GitHub refuses on an open head ends nothing (INTERFACE §4, `Refused`): that
     # head is named, keeps its success and stays out of `failed` and `pending`; the other
@@ -3403,7 +3584,7 @@ def withdraw(
     posted: list[tuple[str, str, str]] = [(commit, "failure", fail_desc)]
     for head_oid, state, description, into in [
         *((h, "failure", fail_desc, failed) for h in to_fail),
-        *((h, "pending", _pending_description(c), pending) for h, c in to_pend),
+        *((h, "pending", _pending_description(c) if c else RECOVERY_DESCRIPTION, pending) for h, c in to_pend),
     ]:
         try:
             server.post_status(head_oid, state, description)
@@ -3415,20 +3596,18 @@ def withdraw(
                 refusals.append(_refusal_note(head_oid, exc))
                 continue
             if _is_error(exc, "Unread"):
-                return reply("unread", "; ".join([f"post_status({state}) failed for {head_oid[:12]}: {exc}", *refusals]))
+                errors.append(f"post_status({state}) failed for {head_oid[:12]}: {exc}")
+                continue
             raise
         into.append(head_oid)
         posted.append((head_oid, state, description))
 
-    ptr_err = _fetch_pointers(server, [h for h in not_judged if h not in pointers], pointers)
-    if ptr_err is not None:
-        return reply("unread", "; ".join([ptr_err, *refusals]))
-
     # Step 4 (What it reads back): `failure` (or `pending`) is the newest verify/verdict on
     # every commit the call posted on.
     rb = _read_back(server, posted, commit, need_prior_pointer=(not marked_written))
+    failed.extend(rb.restored)
     if rb.error is not None:
-        return reply("unread", "; ".join([rb.error, *refusals, *rb.refusals]))
+        errors.append(rb.error)
     if rb.unconfirmed or refusals or rb.refusals:
         superseded = (
             [f"readback did not show it on: {', '.join(h[:12] for h in rb.unconfirmed)}"]
@@ -3436,6 +3615,8 @@ def withdraw(
             else []
         )
         return reply("unconfirmed", "; ".join([*superseded, *refusals, *rb.refusals]))
+    if errors:
+        return reply("unread", "; ".join(errors))
     if server_unread:
         return reply("unread", server_unread)
 
@@ -3495,8 +3676,9 @@ def publish_cli(
     verdict_app_path: str | None = None,
     urlopen=ApiHttp.urlopen,
 ) -> tuple[int, list[str]]:
-    """CLI publish: steps 1-7 with landing-v2.md §5 exit codes (0, 2, 3, 4, 5, 6, and 7 for
-    `held`); each standing hold is named first (§8, "Never silent")."""
+    """CLI publish: steps 1-7 with landing-v2.md §5 exit codes (0, 2, 3, 4, 5, 6, 7 for
+    `held`, 8 for `pending`, 9 for `busy`); each standing hold is named first (§8, "Never
+    silent"), and each question the call did not get answered last, with its cure."""
     if server is None:
         repo, server, err = _build_real_server(
             clone, verdict_app_path=verdict_app_path, urlopen=urlopen
@@ -3508,7 +3690,13 @@ def publish_cli(
 
     res = _publish_core(clone, commit or "", server, machine=machine)
     code, lines = _publish_report(res, clone, commit, repo)
-    return code, hold_lines(_holds_of(clone)) + lines
+    return code, hold_lines(_holds_of(clone)) + lines + unanswered_lines(res.unanswered)
+
+
+def unanswered_lines(unanswered) -> list[str]:
+    """One line per question a call did not get answered, with its cure (INTERFACE.md section
+    1, *An answer keeps its stop*)."""
+    return [f"unanswered: {u['question']}; cure: {u['cure']}" for u in unanswered]
 
 
 def _publish_report(res: _PublishResult, clone: str, commit: str | None, repo: str) -> tuple[int, list[str]]:
@@ -3560,6 +3748,12 @@ def _publish_report(res: _PublishResult, clone: str, commit: str | None, repo: s
     if res.outcome == "held":
         return 7, [f"verdict=held repo={repo} commit={res.head or commit or 'HEAD'} reason={res.reason}"]
 
+    if res.outcome == "pending":
+        return 8, [f"verdict=pending repo={repo} commit={res.head or commit or 'HEAD'} reason={res.reason}"]
+
+    if res.outcome == "busy":
+        return 9, [f"verdict=busy repo={repo} commit={res.head or commit or 'HEAD'} reason={res.reason}"]
+
     if res.outcome == "unconfirmed":
         may_be = "the status may be posted; " if res.posted else ""
         return 5, [
@@ -3581,8 +3775,9 @@ def withdraw_cli(
     verdict_app_path: str | None = None,
     urlopen=ApiHttp.urlopen,
 ) -> tuple[int, list[str]]:
-    """CLI withdraw: landing-v2.md §8 with exit codes (0, 2, 3, 5, and 7 for `incomplete`);
-    each standing hold is named first (§8, "Never silent")."""
+    """CLI withdraw: landing-v2.md §8 with exit codes (0, 2, 3, 5, 7 for `incomplete`, 9 for
+    `busy`); each standing hold is named first (§8, "Never silent"), and each question the
+    call did not get answered last, with its cure."""
     if not reason or not reason.strip():
         return 2, hold_lines(_holds_of(clone)) + ["refused: --reason must be non-empty"]
     oid = commit_rev if _is_full_oid(commit_rev) else GitPort.resolve_commit(clone, commit_rev)
@@ -3614,10 +3809,10 @@ def withdraw_cli(
     if answer["reason"]:
         lines.append(f"reason: {answer['reason']}")
     for h in answer["not_judged"]:
-        ptr = answer["pointers"].get(h, "")
+        ptr = answer["pointers"].get(h, "(description unread, rerun withdraw)")
         lines.append(f"not_judged {h}: {ptr or '(no verify/verdict description)'}")
     for h in answer["republish"]:
         lines.append(f"publish again {h}: no hold holds it up now and it is covered here")
 
-    codes = {"withdrawn": 0, "refused": 3, "unconfirmed": 5, "incomplete": 7}
-    return codes.get(outcome, 2), lines
+    codes = {"withdrawn": 0, "refused": 3, "unconfirmed": 5, "incomplete": 7, "busy": 9}
+    return codes.get(outcome, 2), lines + unanswered_lines(answer["unanswered"])

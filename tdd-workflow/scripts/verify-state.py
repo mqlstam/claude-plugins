@@ -7,6 +7,7 @@
     verify-state.py review-end <id> READY|NEEDS_FIX --reviewer <identity>
     verify-state.py publish [<commit>]
     verify-state.py withdraw <commit> --reason <text>
+    verify-state.py check-direct <commit> <fetched-main>
     verify-state.py adopt-squash --repo <owner/name>
 
 Landing v2 (plugin 1.23.0):
@@ -29,7 +30,9 @@ Landing v2 (plugin 1.23.0):
   judged at, reads it back, and prints the merge line for any open PR into the default
   branch whose head is that commit. It posts no `success` where the default branch is
   not governed (no merge queue, or a ruleset an actor may bypass by a direct push): exit
-  6, the review holds and the merge line is printed.
+  6, the review holds and the merge line is printed. Exit 8 (`pending`): a review in this
+  clone is marked or held and the clone cannot walk the commit whole, so its green is put on
+  `pending`; fetch the history and publish it again.
 - `withdraw` posts `failure` on the named commit from any clone, marks every receipt its
   coverage rests on in this clone, fails open green PR heads that lose coverage, and reads
   every failure back (at most three posts per commit). Fetch the commit first: where a
@@ -38,6 +41,12 @@ Landing v2 (plugin 1.23.0):
   `held` (exit 7) and held heads get `pending`, until the same `withdraw` runs whole and
   lists the held heads one `publish` makes green again; every command names the hold and
   its cure until then.
+- `publish`, `withdraw`, `review-start` and `review-end` hold the clone's lock for their
+  whole run; one that finds it taken answers `busy` (exit 9) at once, naming the holder:
+  run the same command again when that one has ended. Every answer lists what it could
+  not answer, with the cure, beside its outcome.
+- `check-direct` verifies the validated commit and fetched main before a direct push.
+  It writes no status. Use the same literal commit ID as the push source.
 - `adopt-squash` prints the `git merge -s ours` command for the agent to run; it runs no
   merge itself.
 """
@@ -342,12 +351,13 @@ def tree_paths_in_sandbox(sandbox: _Sandbox, base: str | None, tree: str) -> lis
 
 
 def _classify_integration(
-    sandbox: _Sandbox, expected_tree: str, actual_tree: str, conflicted: list[str]
+    sandbox: _Sandbox, expected_tree: str, actual_tree: str, conflicted: list[str], parents: tuple[str, str]
 ) -> dict:
     """Record integration conflict class and counts on the request (landing-v2.md §4.2)."""
     exp_entries = sandbox.ls_tree_entries(expected_tree)
     act_entries = sandbox.ls_tree_entries(actual_tree)
     conflicted_set = set(conflicted)
+    inputs = [sandbox.ls_tree_entries(sandbox.tree_of(c)) for c in parents] if conflicted else []
     edited_paths = set(sandbox.diff_paths(expected_tree, actual_tree))
     changed_clean_paths = sorted(edited_paths - conflicted_set)
 
@@ -371,6 +381,14 @@ def _classify_integration(
         exp_text = sandbox.blob_text(exp[1])
         act_text = sandbox.blob_text(act[1])
         if "\x00" in exp_text or "\x00" in act_text:
+            no_markers.append(path)
+            continue
+        # Literal examples in a parent make a marker-based hunk count ambiguous.
+        marker_prefixes = ("<<<<<<<", "=======", ">>>>>>>", "|||||||")
+        if any(line.startswith(marker_prefixes) for line in act_text.splitlines()) or any(
+               line.startswith(marker_prefixes)
+               for entries in inputs if path in entries and entries[path][0] != GITLINK
+               for line in sandbox.blob_text(entries[path][1]).splitlines()):
             no_markers.append(path)
             continue
         exp_lines = exp_text.splitlines()
@@ -402,6 +420,9 @@ def _classify_integration(
         act_lines = act_text.splitlines()
         pos = 0
         ok_order = True
+        if (act_lines[:len(clean_segments[0])] != clean_segments[0]
+                or (clean_segments[-1] and act_lines[-len(clean_segments[-1]):] != clean_segments[-1])):
+            ok_order = False
         for seg in clean_segments:
             for cline in seg:
                 try:
@@ -470,7 +491,18 @@ def _question_review(
                 return "commit is git's clean merge; no integration review needed, run `publish`"
             edited = set(sandbox.diff_paths(expected, actual))
             paths = sorted(set(conflicted) | edited) or ["(the merge commit's tree)"]
-            stats = _classify_integration(sandbox, expected, actual, conflicted)
+            stats = _classify_integration(sandbox, expected, actual, conflicted, (ours, theirs))
+            # Only the synthetic objects are local to the sandbox. Retain them before
+            # teardown so a later reviewer can read the conflict-marker side of the diff.
+            packed = bounded.run(
+                ["git", "pack-objects", "--stdout", "--local", "--revs"],
+                LOCAL_GIT_TIMEOUT_S, cwd=sandbox._bare_dir, env=sandbox._env,
+                input=(expected + "\n").encode(), text=False,
+            )
+            if packed.returncode:
+                raise Refusal("could not retain the integration comparison tree")
+            git(root, "unpack-objects", "-q", stdin=packed.stdout)
+            git(root, "cat-file", "-e", expected + "^{tree}")
             request.update(
                 tree=actual,
                 base=expected,
@@ -608,6 +640,8 @@ def review_start(
         print(f"refused: {refused}")
         return 1
 
+    if kind == "integration":
+        git(root, "update-ref", f"refs/verify-review-bases/{review_id}", request["base"])
     git(root, "update-ref", f"refs/verify-reviews/{review_id}", request["tree"])
     write_json(reviews_dir(root) / f"{review_id}.json", request)
     script = Path(__file__).resolve()
@@ -763,6 +797,22 @@ def merged_prs(root: Path, branch: str, repo: str):
     return [(number, head, squash) for _merged, number, head, squash in prs if squash], note
 
 
+def check_direct(root: Path, commit: str, base: str) -> int:
+    """Bind the unqueued push to the clean validated commit and fetched main."""
+    if not all(verify_verdict._is_full_oid(oid) for oid in (commit, base)):
+        raise Refusal("supply the full validated commit and fetched main IDs")
+    for ref, expected in (("HEAD", commit), ("refs/remotes/origin/main", base)):
+        if git(root, "rev-parse", "--verify", ref).decode().strip() != expected:
+            raise Refusal(f"{ref} moved, integrate and validate again")
+    if not head_is_clean(root) or not is_ancestor(root, base, commit):
+        raise Refusal("the validated checkout must equal the commit and include fetched main")
+    result = covers(str(root), commit, base)
+    if not result["covered"]:
+        raise Refusal(result["reason"])
+    print(f"covered commit={commit} base={base}")
+    return 0
+
+
 def adopt_squash(root: Path, repo: str) -> int:
     """Print the `git merge -s ours` command for this branch's qualifying squash-merged PRs."""
     branch = git(root, "branch", "--show-current").decode().strip()
@@ -843,6 +893,17 @@ def print_holds(root: Path) -> None:
         print(line)
 
 
+def _one_at_a_time(root: Path, command: str, run) -> int:
+    """A command that writes a review runs under `verify_verdict.clone_lock`; taken, it
+    answers `busy` (exit 9), as `publish` and `withdraw` do."""
+    with verify_verdict.clone_lock(common_git_dir(root), command) as busy:
+        if busy is not None:
+            print(f"busy: {busy}")
+            return 9
+        print_holds(root)
+        return run()
+
+
 def _usage() -> int:
     print(
         "usage: verify-state.py "
@@ -852,7 +913,7 @@ def _usage() -> int:
         "review-end <id> READY|NEEDS_FIX --reviewer <identity> | "
         "publish [<commit>] | "
         "withdraw <commit> --reason <text> | "
-        "adopt-squash --repo <owner/name>\n"
+        "check-direct <commit> <fetched-main> | adopt-squash --repo <owner/name>\n"
         "withdraw judges the commit in this clone: fetch it first (`git fetch origin <commit>`), "
         "or the withdrawal stops and holds every review here until it is run again",
         file=sys.stderr,
@@ -908,12 +969,14 @@ def main(argv: list[str]) -> int:
             if parsed is None:
                 return _usage()
             root = toplevel()
-            print_holds(root)
-            return review_start(root, **parsed)
+            return _one_at_a_time(root, " ".join(args), lambda: review_start(root, **parsed))
         if len(args) == 5 and args[0] == "review-end" and args[3] == "--reviewer":
             root = toplevel()
+            return _one_at_a_time(root, " ".join(args), lambda: review_end(root, args[1], args[2], args[4]))
+        if len(args) == 3 and args[0] == "check-direct":
+            root = toplevel()
             print_holds(root)
-            return review_end(root, args[1], args[2], args[4])
+            return check_direct(root, args[1], args[2])
         if len(args) == 3 and args[:2] == ["adopt-squash", "--repo"] and is_repo(args[2]):
             root = toplevel()
             print_holds(root)

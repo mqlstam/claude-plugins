@@ -1030,10 +1030,8 @@ class ReadbackFightsEverySuccessTest(_TwoProperties, unittest.TestCase):
         Just after that `failure` a colleague's `success` lands on G naming A, where r
         counts for nothing: the call fights it, and G ends on `failure` and in `failed`.
         The `failure` under that `success` is final for G, so it is no verdict G keeps (the
-        read of dd87f70, F3). A call cut off before its readback and run again reads that
-        `success` before it judges, finds G not resting on r at A and leaves it: the race
-        INTERFACE section 1 names under *Cut off, then run again*, the one difference it
-        accepts."""
+        read of dd87f70, F3). A rerun that reads the pointer sees the prior failure
+        below that success and must restore it too, even though A no longer needs r."""
 
         def moved(w: World):
             a = w.change(w.base, "A", {"hotfix": "a1"})
@@ -1074,8 +1072,8 @@ class ReadbackFightsEverySuccessTest(_TwoProperties, unittest.TestCase):
             colleague(w, g, url)
             answer = w.withdraw(h)
             self.assertEqual((answer["outcome"], answer["failed"], answer["not_judged"]),
-                             ("withdrawn", [h], [g]), answer["reason"])
-            self.assertEqual(w.server.verdict(g), "success")
+                             ("withdrawn", [h, g], []), answer["reason"])
+            self.assertEqual(w.server.verdict(g), "failure")
 
         for flow in (uncut, cut_before_its_readback_then_run_again):
             with self.subTest(flow=flow.__name__):
@@ -1121,8 +1119,9 @@ class _Between:
 class PublishSeesWithdrawalTest(_TwoProperties, unittest.TestCase):
     def test_publish_sees_a_withdrawal_made_in_this_clone(self):
         """F2: a `withdraw` of another commit resting on the same review, run in the same clone
-        at each point between two requests of `publish`: when both have ended, the head has no
-        `success` (INTERFACE "Withdrawn" (c), design section 5 steps 3 and 6)."""
+        at each point between two requests of `publish`, answers `busy` there, having read,
+        posted and written nothing (INTERFACE "One call at a time"); run again once `publish`
+        has ended, it withdraws and the head has no `success`."""
 
         def setting(w: World):
             a = w.change(w.base, "A", {"f": "v1"})
@@ -1149,19 +1148,28 @@ class PublishSeesWithdrawalTest(_TwoProperties, unittest.TestCase):
 
             def raced(w: World):
                 a, h2 = setting(w)
+                reviews = vv.GitPort.common_git_dir(str(w.dev)) / "verify-reviews"
+                answers["h2"] = h2
 
                 def withdraw_a():
-                    answers["withdraw"] = vs.withdraw(str(w.dev), a, "bad review", w.server,
-                                                      machine="desktop")
+                    seen = (len(w.server.requests), sorted(p.name for p in reviews.iterdir()))
+                    answers["during"] = vs.withdraw(str(w.dev), a, "bad review", w.server,
+                                                    machine="desktop")
+                    answers["untouched"] = seen == (len(w.server.requests),
+                                                    sorted(p.name for p in reviews.iterdir()))
 
                 between = _Between(w.server, point, withdraw_a)
                 answers["publish"] = vs.publish(str(w.dev), h2, between, machine="desktop")
-                if "withdraw" not in answers:  # the point after publish's last request
-                    withdraw_a()
+                answers["withdraw"] = vs.withdraw(str(w.dev), a, "bad review", w.server, machine="desktop")
                 answers["newest"] = (w.server.verdict(a), w.server.verdict(h2))
 
             with self.subTest(point=point):
                 _run_world(raced)
+                if point < points[-1]:  # the last point is after publish's last request
+                    self.assertEqual(answers["during"]["outcome"], "busy", answers)
+                    self.assertIn(f"pid {os.getpid()}, `publish {answers['h2']}`, since ",
+                                  answers["during"]["reason"], answers)
+                    self.assertTrue(answers["untouched"], answers)
                 self.assertEqual(answers["withdraw"]["outcome"], "withdrawn", answers)
                 self.assertEqual(answers["newest"][0], "failure", answers)
                 self.assertNotEqual(answers["newest"][1], "success", answers)
