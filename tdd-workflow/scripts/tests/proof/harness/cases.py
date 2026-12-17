@@ -2716,44 +2716,37 @@ CASES = {
     "shallow-side-whole": lambda w: shallow_side(w, True),
 }
 
-# The fixed cases whose behaviour the system decides: paths and symbolic links, worktree and
-# git-directory layouts, clone kinds, machine identity, git's configuration, attributes and
-# drivers, the files of a checkout. On macOS the unit run judges these alone (its git, its
-# file system, /tmp under /private); Linux judges every case, and the range and the
-# mutations run there too. Each with why the system decides it.
+# The fixed cases whose behaviour the system decides, one for each way it can: the file
+# system (real paths, symbolic links, worktree and bare layouts, a checkout's files, a
+# file written at a kill), the machine's identity, and each kind of answer the runner's own
+# git gives from what a clone holds (a shallow boundary and its dates, a partial clone, an
+# object taken out) or from the user's configuration. Where TDD_WORKFLOW_SYSTEM_ONLY=1
+# (the macOS unit job, tests/logic_only.py) the unit run judges these alone; Linux judges
+# every case, and the range and the mutations run there too. A second case of a kind
+# already here proves the same on every system: it runs on Linux. The lock's flock on a
+# directory is held on every system by test_verify_lock.py. Each with why the system
+# decides it.
 SYSTEM = {
-    "alternative-before": "a clone's loose object taken out: what its git walks without it",
+    "alternative-before": "a clone's loose object taken out: what its git walks and merges "
+                          "without it",
     "partial": "a partial clone: which objects the clone's git holds and fetches lazily",
     "shallow": "a shallow clone: the boundary the clone's own git keeps",
     "shallowint": "a shallow clone's own merge for an integration review",
-    "withdraw-unjudged": "a shallow clone that lacks the merge base it would judge at",
     "shallow-side": "a shallow clone deepened by date: the boundary by commit dates",
+    # stopped-withdrawal-decision.md: whether a withdrawal stops is what the clone's own
+    # git answers from the objects it holds, and its walks read past an edge by date.
+    "mo-shallow-then-whole-one-date": "a clone made shallow and whole again, with one commit "
+                                      "date: git's walk reads past the edge",
     "copy-review": "a receipt copied into another clone: the place by the clone's real path",
-    "copy-clone": "a clone's directory copied with its symbolic links: another real path",
     "copy-machine": "the same paths read on another machine: the machine's identity",
-    "lane-publish": "a linked worktree: the common git directory of a worktree layout",
     "lane-withdraw": "the main checkout and a linked worktree: one place by its common git dir",
     "lane-copies": "a worktree's bookkeeping copied with its clone: paths the copy still names",
     "symlink-place": "symbolic links to a clone and to its worktree: real paths resolved",
     "bare-place": "a bare clone, its worktree and a git directory passed as the clone",
-    "clone-driver": "a merge driver in the clone's config and info/attributes",
-    "user-driver": "a merge driver in the user's global git configuration",
-    "user-attributes": "the user's attributes file under XDG_CONFIG_HOME",
-    "git-environment": "git configuration given in the environment (GIT_CONFIG_*)",
+    "user-driver": "a merge driver in the user's global git configuration, beside the "
+                   "runner's own",
     "cure-dirty-checkout": "a changed and an untracked file in the checkout: the file system "
                            "as git status reads it",
-    # stopped-withdrawal-decision.md: whether a withdrawal stops is what the clone's own
-    # git answers from the objects it holds, and its walks read past an edge by date.
-    "mo-shallow-then-whole-dated": "a clone made shallow and whole again: what its git walks "
-                                   "and answers at the edge, by commit date",
-    "mo-shallow-then-whole-one-date": "the same with one commit date: git's walk reads past "
-                                      "the edge, and the call judges nothing",
-    "mo-sibling-released": "a clone made shallow: which heads its git can still walk",
-    "mo-sibling-taken": "a clone made shallow: the merge under H its git cannot walk",
-    "mo-not-fetched": "a commit the clone's git does not hold, and git's fetch of it by id",
-    "mo-missing-blob": "a clone's loose object taken out: git's merge of contents without it",
     "mo-cut-stopped": "a process killed at a file write: the file system's link and unlink",
-    "mo-cut-whole": "a process killed at a file write: the file system's link and unlink",
-    "mo-race": "a commit the clone's git does not hold, withdrawn inside a publish",
 }
 assert set(SYSTEM) <= set(CASES), sorted(set(SYSTEM) - set(CASES))

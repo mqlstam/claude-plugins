@@ -761,8 +761,9 @@ branch that does not reach it set to it, reflogs expired, `gc --prune=now`), and
 packs unpacked first) and `put_back` writes it back byte for byte; a commit not fetched
 comes in by `git fetch origin <commit>`, the cure's own command.
 
-**The fixed cases.** `HOLD_PASS`, all in `SYSTEM` (what the clone's git answers decides
-whether a call stops): `mo-shallow-then-whole-dated` and `-one-date` (the decision's
+**The fixed cases.** `HOLD_PASS` (what the clone's git answers decides whether a call
+stops; `SYSTEM` keeps one of each kind: macOS, one case per reason, below):
+`mo-shallow-then-whole-dated` and `-one-date` (the decision's
 `mo-shallow-then-whole` and `mo-nothing-judged`: the builder's shallow world with G, H's
 tree on A, published; `withdraw H` stops twice, the history comes back, a whole
 withdrawal of X leaves H's hold, H2 and W2 are published while it stands, `withdraw H`
@@ -868,3 +869,17 @@ a read of the call went unanswered (a POST whose answer was lost is `unconfirmed
 where `withdraw` wrote a hold, where the outcome is `incomplete`, `unread` or `pending`,
 and where `withdraw` gave a blind head `pending`, whatever stronger outcome stands beside
 it (finding 8).
+
+**macOS, one case per reason (the orchestrator, 2026-12-17).** The macOS unit job sets
+`TDD_WORKFLOW_SYSTEM_ONLY=1` (one step, on macOS alone; `SystemOnlyTest` holds, where
+the tests run, that Linux has no such variable and macOS has it) and judges only
+`cases.SYSTEM` there; Linux judges every case. `SYSTEM` keeps one case for each way the
+system decides: the file system (real paths, symbolic links, worktree and bare layouts, a
+checkout's files, a file written at a kill), the machine's identity, and each kind of
+answer the runner's own git gives from what a clone holds (a shallow boundary, a shallow
+clone's merge, deepening by date, the date edge, a partial clone, an object taken out) or
+from the user's configuration. A second case of a kind proves the same on every system
+and runs on Linux: `withdraw-unjudged`, `copy-clone`, `lane-publish`, `clone-driver`,
+`user-attributes`, `git-environment`, `mo-shallow-then-whole-dated`, `mo-sibling-*`,
+`mo-not-fetched`, `mo-missing-blob`, `mo-cut-whole` and `mo-race` left it. The lock's
+`flock` on a directory is held on macOS by `test_verify_lock.py`.

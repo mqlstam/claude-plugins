@@ -44,6 +44,12 @@ jobs:
         run: |
           git config --global user.name "tdd-workflow tests"
           git config --global user.email "tests@invalid"
+      # Linux runs every test. The macOS job runs those a system can change and skips the
+      # ones whose result no system changes (tests/logic_only.py): at 0378cc0 (run
+      # 50048198401) the macOS runner took 2 to 9 times Linux's time per test file.
+      - name: The tests a system can change, alone, on macOS
+        if: runner.os == 'macOS'
+        run: echo "TDD_WORKFLOW_SYSTEM_ONLY=1" >> "$GITHUB_ENV"
       - name: Suite
         run: |
           python3 --version

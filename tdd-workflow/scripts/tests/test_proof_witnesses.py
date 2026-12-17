@@ -13,11 +13,14 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+from logic_only import logic_only  # noqa: E402
 from test_verify_publish import _run_world, vv  # noqa: E402
 # The module, never its classes: a test class imported here would run here again.
 import test_verify_stopped_withdrawal as stopped  # noqa: E402
 
 
+@logic_only("the depth bound counts merges once git has answered; the mutations job judges "
+            "these pinned worlds on Linux")
 class DepthWitnessTest(unittest.TestCase):
     """What `publish F` named is taken by `withdraw F`, and each review it took alone leaves
     F uncovered or covered only on what it took: over the bound, where `covers(F)` refuses."""

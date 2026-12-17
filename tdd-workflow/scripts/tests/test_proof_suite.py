@@ -2,7 +2,8 @@
 
 Every fixed case is judged on verify_verdict.py as it is, with its renamed replay, its
 replay with other receipt ids and, for the cut-off class, every cut of it: on Linux every
-case, on macOS the cases whose behaviour the system decides (cases.SYSTEM). The seed range and every mutation's
+case, in the macOS job (TDD_WORKFLOW_SYSTEM_ONLY=1) the cases whose behaviour the system
+decides (cases.SYSTEM). The seed range and every mutation's
 pinned worlds run in .github/workflows/tdd-workflow-proof.yml, the range in shards the
 runner plans; what those jobs' verdicts rest on, when their workflow runs them, its one
 verdict, and that section 6's list is the harness's, is held here."""
@@ -29,7 +30,11 @@ import mutations  # noqa: E402
 import run  # noqa: E402
 import trigger  # noqa: E402
 from cases import CASES, SYSTEM  # noqa: E402
+from logic_only import logic_only  # noqa: E402
 from oracle import PROPERTIES  # noqa: E402
+
+# The jobs of the proof workflow run on Linux alone.
+ON_LINUX = "the proof workflow runs it on Linux alone"
 
 
 class ProofSuiteTest(unittest.TestCase):
@@ -44,18 +49,21 @@ class ProofSuiteTest(unittest.TestCase):
         run.isolate()
 
     def test_fixed_cases_hold_on_the_rule(self):
-        """Every fixed case on Linux; on macOS those whose behaviour the system decides
-        (cases.SYSTEM, each with its reason): the rest is the same Python on the same git
-        histories, judged on Linux."""
+        """Every fixed case; where TDD_WORKFLOW_SYSTEM_ONLY=1 (the macOS job,
+        tests/logic_only.py) those whose behaviour the system decides (cases.SYSTEM, each
+        with its reason): the rest is the same Python on the same git histories, judged on
+        Linux."""
         rule = mutations.load(None)
+        system_only = os.environ.get("TDD_WORKFLOW_SYSTEM_ONLY") == "1"
         for name, build in CASES.items():
-            if sys.platform == "darwin" and name not in SYSTEM:
+            if system_only and name not in SYSTEM:
                 continue
             with self.subTest(case=name):
                 world = run.judge(name, build, rule, rename=True)
                 self.assertEqual([str(red) for red in world.problems], [])
 
 
+@logic_only(f"the runner's plan, counts and exit status over planted worlds; {ON_LINUX}")
 class SeedRangeJobTest(unittest.TestCase):
     """The proof workflow runs the range in shards: the plan covers it exactly, and a shard
     is red on a red or an error, or when the seeds it judged are not the seeds it names,
@@ -159,6 +167,7 @@ class SeedRangeJobTest(unittest.TestCase):
         self.assertIn("planted harness error", summary)
 
 
+@logic_only(f"the runner's verdict over planted mutations and worlds; {ON_LINUX}")
 class RegressionsJobTest(unittest.TestCase):
     """The proof workflow's mutations job runs `--regressions --mutation all`: red when a
     replacement does not apply exactly once, a mutation has no pinned world, a mutation is
@@ -280,6 +289,7 @@ class RegressionsJobTest(unittest.TestCase):
             self.assertIn("error on 3: RuntimeError: planted harness error", summary.read_text())
 
 
+@logic_only("INTERFACE.md's table read against the harness's lists: text")
 class SectionSixTest(unittest.TestCase):
     """INTERFACE.md section 6: the table is the list. A name there that the harness lacks,
     or one the harness holds that is not there, is red; each pinned world names a property
@@ -316,6 +326,7 @@ class SectionSixTest(unittest.TestCase):
                         self.assertTrue(world in CASES or isinstance(world, int))
 
 
+@logic_only(f"trigger.py decides which jobs run; {ON_LINUX}")
 class TriggerTest(unittest.TestCase):
     """The proof workflow reports on every change; its first job runs the shards and the
     mutations when the change touches a file a world loads or runs, the suite, the script
@@ -496,6 +507,24 @@ class TriggerTest(unittest.TestCase):
         self.assertEqual(output.read_text(), "")
         self.assertEqual(self.verdict(None, changes="failure", plan="skipped",
                                       seeds="skipped", mutations="skipped"), 1)
+
+
+class SystemOnlyTest(unittest.TestCase):
+    """The split of the unit run, checked where the tests run, whatever sets the variable
+    (a workflow, a runner image, a reusable workflow): Linux runs every test, so its
+    environment has no `TDD_WORKFLOW_SYSTEM_ONLY`, in CI and locally; the macOS job runs
+    those a system can change alone, so its has `TDD_WORKFLOW_SYSTEM_ONLY=1`
+    (tests/logic_only.py). A Mac outside GitHub Actions runs the whole suite."""
+
+    def test_linux_runs_every_test_and_macos_those_a_system_can_change(self):
+        # The variable's value alone in a failure, never the environment it stands in.
+        if sys.platform.startswith("linux"):
+            self.assertIsNone(os.environ.get("TDD_WORKFLOW_SYSTEM_ONLY"),
+                              "Linux runs every test: nothing may set TDD_WORKFLOW_SYSTEM_ONLY")
+        elif sys.platform == "darwin" and os.environ.get("GITHUB_ACTIONS") == "true":
+            self.assertEqual(os.environ.get("TDD_WORKFLOW_SYSTEM_ONLY"), "1",
+                             "macOS runs the tests a system can change: "
+                             "TDD_WORKFLOW_SYSTEM_ONLY=1")
 
 
 if __name__ == "__main__":
