@@ -128,10 +128,15 @@ class LockTest(unittest.TestCase):
 
     def test_every_command_that_writes_answers_busy(self):
         """The command lines: `publish` and `withdraw` exit 9, `review-start` and `review-end`
-        too, each naming the holder, and none writes a review."""
+        too, each naming the holder and the clone's standing hold, and none writes a review."""
 
         def run(w):
             x = _reviewed(w)
+            u = w.change(w.base, "U", {"u": "u"})
+            w.send(u)
+            w.server.arm("statuses", 1)
+            w.withdraw(u)  # stops: its hold stands
+            self.assertIn(u, w.holds(w.dev))
             holder = self._hold(w, f"publish {x}")
             named = f"pid {holder.pid}, `publish {x}`, since "
             code, lines = vv.publish_cli(str(w.dev), x, server=w.server, machine="desktop")
@@ -148,6 +153,7 @@ class LockTest(unittest.TestCase):
                                           capture_output=True, text=True, timeout=60)
                     self.assertEqual(done.returncode, 9, done.stdout + done.stderr)
                     self.assertIn(f"busy: another command holds this clone's lock: {named}", done.stdout)
+                    self.assertIn(f"hold: the withdrawal of {u} is not complete", done.stdout)
             self.assertEqual(sorted(p.name for p in reviews.iterdir()), before)
 
         _run_world(run)

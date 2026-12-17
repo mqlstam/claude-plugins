@@ -895,12 +895,13 @@ def print_holds(root: Path) -> None:
 
 def _one_at_a_time(root: Path, command: str, run) -> int:
     """A command that writes a review runs under `verify_verdict.clone_lock`; taken, it
-    answers `busy` (exit 9), as `publish` and `withdraw` do."""
+    answers `busy` (exit 9), as `publish` and `withdraw` do. Either answer names the standing
+    holds first: reading them needs no lock."""
     with verify_verdict.clone_lock(common_git_dir(root), command) as busy:
+        print_holds(root)
         if busy is not None:
             print(f"busy: {busy}")
             return 9
-        print_holds(root)
         return run()
 
 
