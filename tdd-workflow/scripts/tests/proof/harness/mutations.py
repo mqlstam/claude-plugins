@@ -246,8 +246,8 @@ MUTATIONS = {
          '\n'
          '\n'
          'def _evaluate_covers(\n'),
-        ('    return _covers_at(sandbox, receipts, commit, base, {}, set(), {})\n',
-         '    return _covers_tree_binds(sandbox, receipts, commit, base, MERGE_DEPTH, set())\n'),
+        ('    answer = _covers_at(sandbox, receipts, commit, base, {}, set(), {})\n',
+         '    answer = _covers_tree_binds(sandbox, receipts, commit, base, MERGE_DEPTH, set())\n'),
     ],
     "tracking-ref-base": [
         ('    base = cmp.get("merge_base") if isinstance(cmp, dict) else None\n',
@@ -258,7 +258,7 @@ MUTATIONS = {
          '    return _BaseResolution(status="ok", base=base)\n'),
     ],
     "merge-in-clone": [
-        ('        res = self.git("merge-tree", "--write-tree", "--name-only", "--no-messages", '
+        ('        res = self.git("merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", '
          'p1, p2)\n',
          '        written = Path(self._tmp.name) / "clone-objects"\n'
          '        written.mkdir(exist_ok=True)\n'
@@ -268,7 +268,7 @@ MUTATIONS = {
          '        env["GIT_OBJECT_DIRECTORY"] = str(written)\n'
          '        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(self.common_dir / "objects")\n'
          '        res = bounded.run(\n'
-         '            ["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", p1, '
+         '            ["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", p1, '
          'p2],\n'
          '            GIT_TIMEOUT_S,\n'
          '            cwd=self.common_dir.parent,\n'
@@ -325,28 +325,18 @@ MUTATIONS = {
     "withdraw-by-ancestry": [
         ('                if receipts_current is None:\n'
          '                    return "cannot", cannot_judge, read\n'
-         '                if _evaluate_covers(sandbox, receipts_current, head_oid, '
-         'base).covered:\n'
+         '                live = _evaluate_covers(sandbox, receipts_current, head_oid, base)\n'
+         '                if live.covered:\n'
          '                    return "kept", None, read\n'
-         '                with_marks = _evaluate_covers(sandbox, '
-         '_without_holds(receipts_current), head_oid, base)\n'
-         '                holding = _holding(receipts_current, with_marks.receipts) if '
-         'with_marks.covered else []\n'
-         '                if holding:\n'
-         '                    return "pending", holding[0], read\n'
-         '                if with_marks.covered or with_marks.unanswered:\n'
-         '                    # Covered with the marks, or perhaps by a way through what git did '
-         'not\n'
-         '                    # answer: it needs no withdrawn review git showed, so it is held up '
-         'while a\n'
-         '                    # hold stands and never failed (*Held* (ii)).\n'
-         '                    return "cannot", cannot_judge, read\n'
-         '                cov_free = _evaluate_covers(sandbox, _as_if_unmarked(receipts_current), '
-         'head_oid, base)\n'
-         '                if cov_free.covered:\n'
-         '                    return "failure", None, read\n'
+         '                with_marks = _evaluate_covers(sandbox, _without_holds(receipts_current), head_oid, base)\n'
+         '                cov_free = _evaluate_covers(sandbox, _as_if_unmarked(receipts_current), head_oid, base)\n'
+         '                decision = _lost_way(receipts_current, cov_free, with_marks, live)\n'
+         '                if decision:\n'
+         '                    if decision.outcome == "withdrawn":\n'
+         '                        return "failure", None, read\n'
+         '                    return "pending", decision.hold, read\n'
          '                if cov_free.unanswered:\n'
-         '                    return "cannot", cannot_judge, read\n'
+         '                    return "cannot", None, read\n'
          '                return "not_judged", None, read\n',
          '                try:\n'
          '                    contains = sandbox.is_ancestor(commit, head_oid)\n'
@@ -357,28 +347,18 @@ MUTATIONS = {
     "withdraw-by-description": [
         ('                if receipts_current is None:\n'
          '                    return "cannot", cannot_judge, read\n'
-         '                if _evaluate_covers(sandbox, receipts_current, head_oid, '
-         'base).covered:\n'
+         '                live = _evaluate_covers(sandbox, receipts_current, head_oid, base)\n'
+         '                if live.covered:\n'
          '                    return "kept", None, read\n'
-         '                with_marks = _evaluate_covers(sandbox, '
-         '_without_holds(receipts_current), head_oid, base)\n'
-         '                holding = _holding(receipts_current, with_marks.receipts) if '
-         'with_marks.covered else []\n'
-         '                if holding:\n'
-         '                    return "pending", holding[0], read\n'
-         '                if with_marks.covered or with_marks.unanswered:\n'
-         '                    # Covered with the marks, or perhaps by a way through what git did '
-         'not\n'
-         '                    # answer: it needs no withdrawn review git showed, so it is held up '
-         'while a\n'
-         '                    # hold stands and never failed (*Held* (ii)).\n'
-         '                    return "cannot", cannot_judge, read\n'
-         '                cov_free = _evaluate_covers(sandbox, _as_if_unmarked(receipts_current), '
-         'head_oid, base)\n'
-         '                if cov_free.covered:\n'
-         '                    return "failure", None, read\n'
+         '                with_marks = _evaluate_covers(sandbox, _without_holds(receipts_current), head_oid, base)\n'
+         '                cov_free = _evaluate_covers(sandbox, _as_if_unmarked(receipts_current), head_oid, base)\n'
+         '                decision = _lost_way(receipts_current, cov_free, with_marks, live)\n'
+         '                if decision:\n'
+         '                    if decision.outcome == "withdrawn":\n'
+         '                        return "failure", None, read\n'
+         '                    return "pending", decision.hold, read\n'
          '                if cov_free.unanswered:\n'
-         '                    return "cannot", cannot_judge, read\n'
+         '                    return "cannot", None, read\n'
          '                return "not_judged", None, read\n',
          '                try:\n'
          '                    named = _newest_verdict_status(server.statuses(head_oid)) or {}\n'
@@ -497,6 +477,10 @@ MUTATIONS = {
          "            raise\n"
          "\n"
          "    if not branch_names:\n"
+         '        final = _taken_here(head, server, None, "", how=cov.how, receipts=cov_receipts,\n'
+         '                            branch=branch, reason="checking existing verdict")\n'
+         '        if final is not None:\n'
+         '            return final\n'
          "        return _PublishResult(\n"
          '            outcome="refused",\n'
          "            how=cov.how,\n"
@@ -603,43 +587,24 @@ MUTATIONS = {
          '        )\n'),
     ],
     "publish-reads-marks-once": [
-        ("            # Covered with this clone's marks and holds left out: a review it needs "
-         'was\n'
-         '            # withdrawn here (a mark in the way comes first) or is held (§5 step 3, '
-         '§8).\n'
-         '            cov_free = _evaluate_covers(sandbox, _as_if_unmarked(receipts), head, '
-         'base_res.base)\n'
+        ("            # Covered with this clone's marks and holds left out: a review it needs was\n"
+         '            # withdrawn here (a mark in the way comes first) or is held (§5 step 3, §8).\n'
+         '            cov_free = _evaluate_covers(sandbox, _as_if_unmarked(receipts), head, base_res.base)\n'
          '            cov_marks = (\n'
-         '                _evaluate_covers(sandbox, _without_holds(receipts), head, '
-         'base_res.base)\n'
-         '                if cov_free.covered\n'
+         '                _evaluate_covers(sandbox, _without_holds(receipts), head, base_res.base)\n'
+         '                if cov_free.covered or cov_free.possible\n'
          '                else cov_free\n'
          '            )\n'
-         '            if cov_free.covered and not cov_marks.covered:\n'
+         '            decision = _lost_way(receipts, cov_free, cov_marks, cov)\n'
+         '            if decision:\n'
+         '                evidence = cov_marks if cov_marks.covered else cov_free\n'
+         '                desc = decision.description\n'
+         '                if decision.outcome == "withdrawn":\n'
+         '                    desc = _mark_description(common_dir, evidence.receipts) or desc\n'
          '                return _taken_here(\n'
-         '                    head,\n'
-         '                    server,\n'
-         '                    "failure",\n'
-         '                    _mark_description(common_dir, cov_free.receipts)\n'
-         '                    or _withdrawal_description("a review this commit needs was '
-         'withdrawn in this clone"),\n'
-         '                    how=cov_free.how,\n'
-         '                    receipts=tuple(cov_free.receipts),\n'
-         '                    branch=branch,\n'
-         '                    reason="a review this commit needs was withdrawn in this clone",\n'
-         '                )\n'
-         '            holding = _holding(receipts, cov_marks.receipts) if cov_marks.covered else '
-         '[]\n'
-         '            if holding:\n'
-         '                return _taken_here(\n'
-         '                    head,\n'
-         '                    server,\n'
-         '                    "pending",\n'
-         '                    _pending_description(holding[0]),\n'
-         '                    how=cov_marks.how,\n'
-         '                    receipts=tuple(cov_marks.receipts),\n'
-         '                    branch=branch,\n'
-         '                    reason=_held_reason(receipts, cov_marks.receipts, holding[0]),\n'
+         '                    head, server, {"held": "pending", "withdrawn": "failure", "pending": "refused"}[decision.outcome],\n'
+         '                    desc, how=evidence.how, receipts=tuple(evidence.receipts),\n'
+         '                    branch=branch, reason=decision.reason,\n'
          '                )\n',
          ''),
         ('    receipts = _load_receipts(common_dir, machine=machine)\n'
@@ -742,7 +707,7 @@ MUTATIONS.update({
     ],
     "since-judged-unconfirmed": [
         ('        if taken is not None:\n'
-         '            return put_back(taken[0], taken[1], posted_before=True)\n',
+         '            return apply_recheck(taken, posted_before=True, already_pending=newest_after.get("state") == "pending")\n',
          '        if taken is not None:\n'
          '            return _PublishResult(outcome="unconfirmed", posted=True, how=cov.how, '
          'receipts=cov_receipts, head=head, branch=branch, reason="planted")\n'),
@@ -759,6 +724,7 @@ MUTATIONS.update({
          '            branch=branch,\n'
          '            open_head_prs=(),\n'
          '            posted_before=False,\n'
+         '            pending_reason=reason if recovery and state == "pending" else None,\n'
          '        )\n',
          '    if newest is not None and newest.get("state") == "success":\n'
          '        return _PublishResult(outcome="withdrawn" if state == "failure" else "held", '
@@ -776,6 +742,7 @@ MUTATIONS.update({
          '            branch=branch,\n'
          '            open_head_prs=(),\n'
          '            posted_before=False,\n'
+         '            pending_reason=reason if recovery and state == "pending" else None,\n'
          '        )\n',
          '    if newest is not None and newest.get("state") == "success":\n'
          '        return _PublishResult(outcome="unread", how=how, receipts=receipts, head=head, '
@@ -871,18 +838,28 @@ _FOREIGN_UNJUDGED = ("                    if base is not None and (not sandbox.i
                      "sandbox.is_ancestor(base, head_oid) != (True, True)):\n"
                      "                        not_judged.append(head_oid)\n"
                      "                        continue\n")
-_UNGOVERNED = (
-    "    if not governance.governed:\n"
-    "        return _PublishResult(\n"
-    '            outcome="ungoverned",\n'
-    "            how=cov.how,\n"
-    "            receipts=cov_receipts,\n"
-    "            head=head,\n"
-    "            branch=branch,\n"
-    "            open_head_prs=open_head_prs,\n"
-    "            governance=governance,\n"
-    "            reason=governance.read,\n"
-    "        )\n")
+_UNGOVERNED = """    if not governance.governed:
+        # Exit 6 authorizes a merge as surely as a successful publication.
+        final = _taken_here(head, server, None, "", how=cov.how, receipts=cov_receipts,
+                            branch=branch, reason="checking direct landing")
+        if final is not None:
+            return final
+        taken = _taken_since_judged(common_dir, resolved_machine, head, base_res.base, cov)
+        if taken is not None:
+            return _taken_here(head, server, "failure" if taken.outcome == "withdrawn" else "pending",
+                               taken.description, how=cov.how, receipts=cov_receipts,
+                               branch=branch, reason=taken.reason, recovery=taken.outcome == "pending")
+        return _PublishResult(
+            outcome="ungoverned",
+            how=cov.how,
+            receipts=cov_receipts,
+            head=head,
+            branch=branch,
+            open_head_prs=open_head_prs,
+            governance=governance,
+            reason=governance.read,
+        )
+"""
 _ALREADY_PUBLISHED = (
     '            reason="already published by current identity at this base",\n'
     "        )\n")
@@ -949,11 +926,11 @@ MUTATIONS.update({
          'unanswered=cov.unanswered)\n'),
     ],
     "withdraw-overfails": [
-        ('                if _evaluate_covers(sandbox, receipts_current, head_oid, '
-         'base).covered:\n'
+        ('                live = _evaluate_covers(sandbox, receipts_current, head_oid, base)\n'
+         '                if live.covered:\n'
          '                    return "kept", None, read\n',
-         '                if _evaluate_covers(sandbox, _as_if_unmarked(receipts_current), '
-         'head_oid, base).covered:\n'
+         '                live = _evaluate_covers(sandbox, _as_if_unmarked(receipts_current), head_oid, base)\n'
+         '                if live.covered:\n'
          '                    return "failure", None, read\n'),
     ],
     # The read of 6292351, F5: the already-published answer comes before the rules decide.
@@ -1256,14 +1233,13 @@ MUTATIONS.update({
          '                        _ROUTE[0] -= 1\n'),
         ('    in_progress.add(key)\n'
          '    try:\n'
-         '        commit_tree = sandbox.tree_of(commit)\n',
+         '        commit_tree = endpoint(commit)\n',
          '    in_progress.add(key)\n'
          '    hits_before = _ROUTE[1]\n'
          '    try:\n'
-         '        commit_tree = sandbox.tree_of(commit)\n'),
+         '        commit_tree = endpoint(commit)\n'),
         ('        res = replace(res, unanswered=tuple(unanswered))\n'
-         '        if not unanswered:\n'
-         '            memo[key] = res\n',
+         '        memo[key] = res\n',
          '        res = replace(res, unanswered=tuple(unanswered))\n'
          '        if not unanswered and (res.covered or _ROUTE[1] == hits_before):\n'
          '            memo[key] = res\n'),
@@ -1295,14 +1271,13 @@ MUTATIONS.update({
          '                        _ROUTE[0] -= 1\n'),
         ('    in_progress.add(key)\n'
          '    try:\n'
-         '        commit_tree = sandbox.tree_of(commit)\n',
+         '        commit_tree = endpoint(commit)\n',
          '    in_progress.add(key)\n'
          '    hits_before = _ROUTE[1]\n'
          '    try:\n'
-         '        commit_tree = sandbox.tree_of(commit)\n'),
+         '        commit_tree = endpoint(commit)\n'),
         ('        res = replace(res, unanswered=tuple(unanswered))\n'
-         '        if not unanswered:\n'
-         '            memo[key] = res\n',
+         '        memo[key] = res\n',
          '        res = replace(res, unanswered=tuple(unanswered))\n'
          '        if not unanswered and _ROUTE[1] == hits_before:\n'
          '            memo[key] = res\n'),
@@ -1428,14 +1403,14 @@ MUTATIONS.update({
     ],
     # A stopped call gives no `pending` to the heads a hold may hold up: they are kept.
     "held-heads-kept": [
-        ('                elif how in ("pending", "cannot") and hold_commit is not None:\n'
+        ('                elif how == "pending" or (how == "cannot" and hold_commit is not None):\n'
          '                    to_pend.append((head_oid, hold_commit))\n',
-         '                elif how in ("pending", "cannot") and hold_commit is not None:\n'
+         '                elif how == "pending" or (how == "cannot" and hold_commit is not None):\n'
          '                    kept.append(head_oid)\n'),
     ],
     # A stopped call gives `failure` where *Held* gives `pending`.
     "held-heads-failed": [
-        ('        *((h, "pending", _pending_description(c), pending) for h, c in to_pend),\n',
+        ('        *((h, "pending", _pending_description(c) if c else RECOVERY_DESCRIPTION, pending) for h, c in to_pend),\n',
          '        *((h, "failure", fail_desc, failed) for h, c in to_pend),\n'),
     ],
     # `publish`'s step 6 reads the marks again and not the holds.
@@ -1477,11 +1452,11 @@ MUTATIONS.update({
     # A whole call fails a head another commit's hold holds up where the first way `covers`
     # finds, as if nothing were marked, needs a marked review (mo-shallow-then-whole-dated).
     "whole-fails-by-first-way": [
-        ('                if _evaluate_covers(sandbox, receipts_current, head_oid, '
-         'base).covered:\n'
+        ('                live = _evaluate_covers(sandbox, receipts_current, head_oid, base)\n'
+         '                if live.covered:\n'
          '                    return "kept", None, read\n',
-         '                if _evaluate_covers(sandbox, receipts_current, head_oid, '
-         'base).covered:\n'
+         '                live = _evaluate_covers(sandbox, receipts_current, head_oid, base)\n'
+         '                if live.covered:\n'
          '                    return "kept", None, read\n'
          '                _first = _evaluate_covers(sandbox, _as_if_unmarked(receipts_current), '
          'head_oid, base)\n'
@@ -1500,7 +1475,10 @@ MUTATIONS.update({
          '        return reply(\n'
          '            "incomplete",\n'),
     ],
-    # `publish` passes over a hold whose questions were all the server's (mo-server-cut).
+    "unanswered-alternative-fails": [
+        ("    if with_marks.unanswered:", "    if False:"),
+    ],
+    # Ignore a hold whose questions were all the server's.
     "publish-past-server-hold": [
         ('def _taken_since_judged(',
          'def _past_server_holds(common_dir, receipts):\n'
@@ -1629,7 +1607,7 @@ WITNESSES = {
     "withdraw-newest-success-only": (("older-success", "withdrawn-b"),
                                      ("older-success-off-history", "withdrawn-b")),
     # The stopped withdrawal (stopped-withdrawal-decision.md). The two depth rows are held
-    # by unit tests: the oracle's ways have no bound (ORACLE.md, Depth).
+    # by unit tests: the deep Git histories have their own witnesses (ORACLE.md, Depth).
     "depth-by-route": (("unit:test_proof_witnesses.DepthWitnessTest.test_two_routes",
                         "one-mark"),),
     "depth-flag-kept": (("unit:test_proof_witnesses.DepthWitnessTest.test_shallow_first",
@@ -1651,6 +1629,9 @@ WITNESSES = {
     # The three that only one required case each catches (the grid).
     "whole-fails-by-first-way": (("mo-shallow-then-whole-dated", "withdrawn-b"),),
     "judged-nothing-here-withdrawn": (("mo-shallow-then-whole-one-date", "held"),),
+    "unanswered-alternative-fails": (("alternative-before", "final"),
+                                     ("alternative-retry", "final"),
+                                     ("alternative-race", "final")),
     "publish-past-server-hold": (("mo-server-cut", "held"),),
 }
 

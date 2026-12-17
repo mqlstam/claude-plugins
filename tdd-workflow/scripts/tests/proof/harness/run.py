@@ -365,7 +365,9 @@ def judge(name, build, rule, *, rename, report=None):
         for red in other.problems:
             world.problems.append(Red(red.prop, f"{label}: {red.why}{trail}"))
         # After a refusal the rerun is refused again: the report is judged, not the end.
-        if world.compare and mode not in REFUSALS:
+        # A rebuild whose second command ran inside the first (another clone, a push)
+        # ends in its own world (`World.between`).
+        if world.compare and other.compare and mode not in REFUSALS:
             for found in differences(world.final, other.final):
                 world.red(f"{label}: {found}{trail}", "cut-off")
         if report:

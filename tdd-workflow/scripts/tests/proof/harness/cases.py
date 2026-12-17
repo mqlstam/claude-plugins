@@ -901,13 +901,15 @@ def short_lists(w, listed=None):
 
 
 def between(w, outer, across):
-    """Section 1, Withdrawn (c) and Final: a second session of the same person runs one
-    whole command between two requests of another's, before each request in turn (the
-    runner rebuilds the world once per request). `outer` names the command that waits.
-    In one clone the second session works in a linked worktree of it and the head it
-    publishes rests on the review the withdrawal marks: once both have ended that head
-    has no success. Across clones each clone holds its own review of one commit, which
-    one withdraws and the other publishes."""
+    """Section 1, Withdrawn (c), Final and One call at a time in a clone: a second session of
+    the same person runs one whole command between two requests of another's, before each
+    request in turn (the runner rebuilds the world once per request). `outer` names the
+    command that waits. In one clone the second session works in a linked worktree of it
+    and the head it publishes rests on the review the withdrawal marks: there the second
+    command answers `busy` and runs again once the first has ended, so the world is the
+    uncut one (the two one after the other), and once both have ended that head has no
+    success. Across clones each clone holds its own review of one commit, which one
+    withdraws and the other publishes, and the two interleave."""
     w.server.identities["session"] = w.server.actor
     answers = {}
 
@@ -976,11 +978,11 @@ def republish_marked(w):
 
 
 def republish_between(w):
-    """Section 1, Withdrawn (c): the same withdrawal, run in a linked worktree by a second
-    session of the same person between two requests of the republication, before each in
-    turn: marked before the judgement the call puts the failure back at step 3, marked after
-    it the call finds its own success standing and reads the marks again. Once both have
-    ended, the head has no success."""
+    """Section 1, One call at a time in a clone: the same withdrawal, run in a linked
+    worktree by a second session of the same person between two requests of the
+    republication, before each in turn, answers `busy` there and runs once the
+    republication has ended: the world is the uncut one, the two one after the other (the
+    withdrawal leaves a head with no pull request green: (b))."""
     w.server.identities["session"] = w.server.actor
     a = w.change(w.base, "topic", {"topic": "between-again-a"})
     first = w.review(a)
@@ -1002,10 +1004,6 @@ def republish_between(w):
             w.withdraw(b, repo=lane)
 
     w.between("withdraw inside republish", outer, inner)
-    if w.cut:
-        # Only a withdrawal between two of its requests is the publish's to answer for:
-        # run after it, the withdrawal leaves a head with no pull request green ((b)).
-        w.marked_success(w.dev, a, answers["publish"], "both", excuse=False)
 
 
 def readback_other(w):
@@ -1744,9 +1742,10 @@ def second_withdraw(w):
     H1, a delta after r1, published (naming L); a merge back of A; G reviewed again as a
     delta from A's tree (dGA); H2, G's tree committed again on A, published on dGA (naming
     A). `withdraw H1` takes r1 and fails G. Just after that failure a second session of the
-    same person runs `withdraw H2` in a linked worktree of the clone (it takes dGA), and a
-    colleague then posts a success on G naming A, where G rests on dGA only: `withdraw H1`
-    posts again over it, whatever it names."""
+    same person runs `withdraw H2` in a linked worktree of the clone, which answers `busy`
+    there (One call at a time in a clone), and a colleague then posts a success on G naming
+    A, where G rests on dGA only: `withdraw H1` posts again over it, whatever it names. The
+    session runs `withdraw H2` again once `withdraw H1` has ended (it takes dGA)."""
     w.server.identities["session"] = w.server.actor
     a = w.change(w.base, "A", {"hotfix": "second-withdraw-a"})
     h1 = w.change(a, "H1", {"feature": "second-withdraw-h1"})
@@ -1777,6 +1776,8 @@ def second_withdraw(w):
     w.server.after_post = intervene
     w.mark("second-withdraw", "worktree")
     w.withdraw(h1)
+    with w.server.as_actor("session"):
+        w.withdraw(h2, repo=lane)
 
 
 def two_deltas(w):
@@ -2248,8 +2249,10 @@ NINTH_PASS = {
     "older-success": lambda w: older_success(w, False),
     "older-success-off-history": lambda w: older_success(w, True),
     "open-head-moved-no-url": lambda w: moved_withdraw(w, True, False, True, nourl=True),
-    "cut-moved-contest": lambda w: moved_withdraw(w, True, False, True, cut=True, names=None,
-                                                  window="failure"),
+    # Exercise selection before the first failure too. After it, final
+    # precedence correctly makes the choice of base immaterial.
+    "cut-moved-contest": lambda w: moved_withdraw(w, True, False, True, cut=True, nourl=True,
+                                                  names=None, window="failure"),
 }
 # The read of 2ad6d9e: fixed cases that pin a judgment the range need not draw.
 FIX2_PASS = {
@@ -2521,7 +2524,10 @@ def missing_blob(w):
 def race_held(w):
     """The decision's `mo-race`: a second session of the same person runs a stopped
     `withdraw` (of X, which this clone has not fetched) between two requests of `publish
-    A2`, A2 covered by a review the hold lists: when both have ended, A2 has no success."""
+    A2`, A2 covered by a review the hold lists. Under One call at a time in a clone it
+    answers `busy` there and runs once `publish A2` has ended: the world is the uncut one,
+    and A2 keeps the success that publish posted before the hold (the hold holds up open
+    heads as the stopped call reads them)."""
     a = w.change(w.base, "A", {"topic": "mo-race-a"})
     w.review(a)
     w.publish(a)
@@ -2610,7 +2616,93 @@ NINTH_DRAWN = (
 )
 
 
+def alternative_world(w, *, published):
+    """G has two ways. H shares its tree, but only G can use the integration through A.
+    Removing the conflict ancestor hides that second way from the clone alone."""
+    s1 = w.on_main({"item": "initial"}, "S1")
+    work = w.change(s1, "W", {"item": "local", "work": "work"})
+    first = w.review(work)
+    s2 = w.on_main({"item": "remote"}, "S2")
+    proposed, conflicts = merge(w.dev, work, s2)
+    assert conflicts == {"item"}
+    a = commit(w.dev, "A", edit(w.dev, proposed, {"item": "resolved"}), work, s2)
+    w.review(a, integration=first)
+    g = w.change(a, "G", {"more": "g"})
+    w.review(g, start=a)
+    twin = commit(w.dev, "H", tree(w.dev, g), s2)
+    w.review(twin)
+    w.publish(twin)
+    # Exercise the publisher itself. An open PR would be corrected by withdraw first.
+    w.send(g, branch="topic")
+    requests = []
+    if published:
+        start = len(w.server.requests)
+        w.publish(g, pull=False)
+        requests = [name for _, name in w.server.requests[start:]]
+    removed = w.remove_object(w.dev, blobs(w.dev, s1)["item"])
+    return work, g, twin, removed, requests
+
+
+def unanswered_alternative(w, when):
+    """Section 1, Cannot tell is `pending` (a world of the GPT rounds, kept under the
+    invariant): G, a branch head with no pull request, is covered two ways, by H's full
+    review (H has G's tree on S2) and by A's integration review continued by a delta to G,
+    and the clone loses S1's `item` blob, the conflict ancestor A's merge needs. `withdraw
+    H` marks H's review. Run before `publish G` (`before`, `held`), the clone cannot walk G
+    whole while a mark stands: G green on S2 gets `pending` with the fetch, or the hold's
+    where a stopped `withdraw W` holds G's reviews (`held`). The other moments ran the
+    withdrawals inside `publish G` in the same clone: they answer `busy` there (One call at
+    a time in a clone) and run again once it has ended, while another poster's status
+    still lands inside the call (`failure`, `overlap`, `reuse`) or the server leaves a read
+    unanswered (`cut`). Once the blob is back, one `publish` of G judges it whole again."""
+    work, g, twin, removed, requests = alternative_world(
+        w, published=when in ("before", "held", "retry")
+    )
+
+    def withdrawals():
+        # The commands of this clone: H withdrawn, and with `held` a stopped `withdraw W`.
+        with w.server.as_actor("other"):
+            w.withdraw(twin)
+            if when in ("held", "race-held"):
+                # A separate stopped withdrawal lists both ways, including the hidden one.
+                w.server.arm("statuses", 1, after_post=True)
+                w.withdraw(work)
+
+    def intervene():
+        with w.server.as_actor("other"):
+            w.withdraw(twin)
+            if when == "overlap":
+                def fail_before_pending():
+                    with w.server.as_actor("withdrawer"):
+                        w.server.put(g, "failure", "concurrent withdrawal")
+                w.server.before_post = fail_before_pending
+            if when == "failure":
+                w.server.put(g, "failure", "concurrent withdrawal")
+            if when == "reuse":
+                w.server.put(g, "pending", "evidence missing, fetch and publish again")
+
+    if when in ("before", "held"):
+        withdrawals()
+        if not (w.stands(w.dev) and w.blind(w.dev, g)):
+            raise RuntimeError(f"alternative-{when}: G is not blind with a mark standing")
+    elif when == "retry":
+        w.server.hold(requests.index("statuses") + 1, intervene)
+    else:
+        w.server.after_post = lambda *_: intervene()
+        if when == "cut":
+            w.server.arm("statuses", 2, after_post=True)
+    w.publish(g, pull=False)
+    w.server.before_post = w.server.after_post = None
+    if when not in ("before", "held"):
+        withdrawals()
+    w.put_back(w.dev, removed)
+    if when not in ("held", "race-held"):
+        w.publish(g, pull=False)
+
+
 CASES = {
+    **{"alternative-" + when: (lambda w, when=when: unanswered_alternative(w, when))
+       for when in ("before", "held", "retry", "race", "race-held", "cut", "failure", "overlap", "reuse")},
     "A": linear, "B": own_squash, "intbase": shallow_integration, "legacy": legacy,
     "move": movement, "movedirect": lambda w: movement(w, True), "multi": multi,
     "partial": partial, "shallow": shallow, "shallowint": shallow_integration,
@@ -2630,6 +2722,7 @@ CASES = {
 # file system, /tmp under /private); Linux judges every case, and the range and the
 # mutations run there too. Each with why the system decides it.
 SYSTEM = {
+    "alternative-before": "a clone's loose object taken out: what its git walks without it",
     "partial": "a partial clone: which objects the clone's git holds and fetches lazily",
     "shallow": "a shallow clone: the boundary the clone's own git keeps",
     "shallowint": "a shallow clone's own merge for an integration review",

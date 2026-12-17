@@ -10,12 +10,13 @@ from contextlib import contextmanager
 # `action` is "read", "post", "unread" (a request that failed; `state` then names the
 # method), "refused" (a POST the server answered and did not record; `state` is the state
 # it asked for), "compare" (`state` the branch, `base` the merge base it answered) or
-# "heads" (a `branch_heads` answered: `heads` the branches it named). `heads` is, for a
+# "heads" (a `branch_heads` answered: `heads` the branches it named); a compare also has
+# `ahead` (its `ahead_by`) and `tip` (the branch's tip it answered against). `heads` is, for a
 # post, the branches of R whose head the commit was then. `status` is, for a post, the
 # verify/verdict status it recorded, and for a read the newest verify/verdict status the
 # read showed (the same object while it stands).
-StatusEvent = namedtuple("StatusEvent", "action commit actor state heads status base",
-                         defaults=((), None, None))
+StatusEvent = namedtuple("StatusEvent", "action commit actor state heads status base ahead tip",
+                         defaults=((), None, None, None, None))
 
 # Section 2: statuses of other contexts that other posters put on the same commits.
 CONTEXTS = ("ci/build", "ci/lint")
@@ -316,7 +317,11 @@ class Server:
         # GitHub's ahead_by is exact: the commits of the head that the branch lacks.
         ahead = len(between(self.repo, branch, head, env=self.env))
         named = bases[self.seed % len(bases)]
-        self.status_events.append(StatusEvent("compare", head, self.actor, branch, base=named))
+        # `tip`: the branch's tip it answered against (section 1, One observation per head:
+        # a head is judged at the compare the call made, against that tip).
+        tip = git(self.repo, "rev-parse", "refs/heads/" + branch, env=self.env)
+        self.status_events.append(StatusEvent("compare", head, self.actor, branch, base=named,
+                                              ahead=ahead, tip=tip))
         if self.after_compare:
             callback, self.after_compare = self.after_compare, None
             callback()
@@ -405,7 +410,6 @@ class Server:
         commits than the query lists) it is the last commit listed, here the head's first
         parent when the pull request has another commit of its own."""
         self.request("open_heads")
-        self.listed.append((self.actor, len(self.status_events)))
         heads = []
         for pr in self.open():
             listed = pr["head"]
@@ -419,6 +423,9 @@ class Server:
             if self.lists_urls:
                 entry["target_url"] = self.newest(listed).get("target_url")
             heads.append(entry)
+        # A rollup observes only the state on the commit it actually lists.
+        self.listed.append((self.actor, len(self.status_events),
+                            frozenset(row["head"] for row in heads if row["head"] == row["commit"])))
         return heads
 
     def open(self):

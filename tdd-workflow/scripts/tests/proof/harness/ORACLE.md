@@ -15,7 +15,7 @@ description, the rule's chosen receipts, ancestry of H, or text matching.
   marker blob shows both input tokens. Either can be the starting value for
   the committed resolution. An unrelated edit is an ordinary transition.
   A local merge driver can hide a conflict by showing no change at all.
-* READY transitions compose in review order at a shared path and blob.
+* READY transitions compose to closure at a shared path and blob regardless of review order.
   Different paths can have different witnesses. An unchanged path imported
   from main supplies no evidence.
 * NEEDS_FIX is pending. A review carries those findings only if it names
@@ -210,9 +210,15 @@ Nothing is reported apart: a red is a red (the eighth pass).
 **Answers by their meaning.** `unread` holds only when a request of the call failed or
 the server refused a POST of it; `unconfirmed` only when a POST of the call is not
 confirmed (refused or failed after its first post, or no read after its last post
-showed that post); `withdrawn` only when a failure stands on the commit or its coverage
-needs a review withdrawn in that clone. Withdrawn (c) excuses a success left standing
-with `unconfirmed` or `unread` only when that meaning holds.
+showed that post). A `failure` `publish` posts, and its `withdrawn`, hold only where a
+failure stood already (among the statuses before the call, or another poster's before
+this one: *Final*) or where the commit's cover here is shown to need a review withdrawn
+in that clone (covered with no review marked and not with what withdrawals took), and
+never on a commit the clone cannot walk whole while a mark or a hold stands (*Cannot tell
+is `pending`*, below). A publisher cannot justify its own failure. `held` holds where a
+standing hold lists a review the cover needs, or may need where the clone cannot walk
+the commit whole. Withdrawn (c) excuses a success left standing with `unconfirmed` or
+`unread` only when that meaning holds.
 
 **What a withdrawal withdraws** ((b)), from the world: every review of every way the
 commit is covered, with each re-read of a NEEDS_FIX among them (since the decision on
@@ -417,7 +423,9 @@ takes the delta, and G (H's tree on A) published afterwards answers `withdrawn`.
 published at L, then another poster's newer `success` on H without a URL, or naming a
 base off H's history; the older one still names L, so H2 is failed.
 `open-head-moved-no-url` (F6): G's newest `success` names none and is passed over; G is
-judged at L. `cut-moved-contest` (F5, the cut-off class): that `success` lands once over
+judged at L. `cut-moved-contest` (F5, the cut-off class) starts with the URL-less success
+too, so the first decision depends on the earlier named base before any final
+failure can supersede that question. A second such `success` lands once over
 the first `failure` the withdrawal posts on G, and the withdrawal is cut and run again;
 the rerun judges G at L as the uncut call does. `landed-duplicate` (F7): H lands and is
 withdrawn; H2, its tree on L, is judged at L from its statuses before the call.
@@ -556,10 +564,10 @@ base and the commit whose merge base with the base has the base's tree, with eve
 that commit is covered there; rule 2, a merge whose second parent is under the base and
 whose tree is git's clean merge, with every way its first parent is covered at its merge
 base with the base; rule 3, the same with a READY integration review from the merge's
-tree (conflict markers and all) to the commit's. The recursion through rules 2 and 3 is
-bounded at 64 merges (`MERGE_DEPTH`). `oracle.Facts` asks git each fact of the remote's
+tree (conflict markers and all) to the commit's. Rules 2 and 3 count at most 128 two-parent
+commits in the difference from the base, including the merge itself. `oracle.Facts` asks git each fact of the remote's
 commits once. `World.covering` is the one judgment: with no marks, what a withdrawal takes
-(`World.takes`, the union over the judged bases, with each re-read of a taken NEEDS_FIX);
+(`World.takes`, the union over the judged bases, including only re-reads in the lineage of an actual way);
 with marks, whether an open head or a failed one is covered without what was withdrawn.
 It replaces `counted_courses`, `course_list`, `course_level`, `used_at`, `in_turn`,
 `chosen`, `missing_at` and `rests_on`: nothing is chosen, so `takes` is one set.
@@ -664,8 +672,9 @@ review, listing exactly the receipt files there, with `{commit, reason, at, revi
 unanswered}`; never written again; removed only by a whole `withdraw` of the same commit
 (`withdrawn`). A clone that holds reviews and not the commit stops: `withdrawn` there is
 red. A call whose first request that failed was a read of the commit's statuses or of
-`compare` after its first post, before any mark, leaves a hold where the clone holds a
-review. A hold a call made inside this one wrote or removed is that call's.
+`compare` after its first post, before a successful named history read, owes a hold in a clone with a
+review, regardless of marks written. Later history failures belong to readback.
+Concurrent calls at the same path have separate entries in the stack. A hold a call made inside this one wrote or removed is that call's.
 
 **While a hold stands (`held`).** `publish` never ends with a success the newest on a
 commit covered here with the marks and not with the held reviews as well, at the base
@@ -705,7 +714,10 @@ newest success: a head whose newest is a hold's `pending` never lands (`World.ga
 commit, reason, reviews and the cure, the exact sentence of section 4 with the full
 commit id. Every `pending` a call posts is a hold's (a `pending` where no hold stood
 before or after the call is `held`'s red), described exactly as section 4 says, with the
-first 12 hex digits of a standing hold's commit.
+first 12 hex digits of a standing hold's commit; or, on a commit the clone cannot walk
+whole while a mark or a hold stands, the fetch's, `Review evidence missing after
+withdrawal. Fetch the history and publish again.` (*Cannot tell is `pending`*: that
+description anywhere else is `cannot-tell`'s red).
 
 **The kill class.** Where the uncut call wrote or removed a hold, the call is rebuilt and
 its process killed before each of its writes of a marker or a hold, in turn (a Python
@@ -727,7 +739,7 @@ it needs no withdrawn review and no hold holds it up, leaves; each refuses the h
 landing. A head whose newest is `pending` needs a withdrawn review only where it is
 covered here with nothing marked and not with the marks. No other difference is accepted.
 
-**Depth.** Two properties for every world, since the oracle's ways have no bound:
+**Depth.** Two properties for every world within the per-difference bound:
 `one-mark`, after `withdraw X` ends `withdrawn` in a world as made with no hold standing,
 each review r it marked alone (every marker of the clone moved aside, r's put back, then
 all restored and checked byte for byte; a failed restore is an error of the world),
@@ -736,8 +748,7 @@ marked; and `publish-named-taken`, a `withdraw X` that ends `withdrawn` right af
 `publish X` that published, in the same clone, marks every review that `publish` named.
 Section 6's `depth-by-route` and `depth-flag-kept` are pinned on unit tests, not on the
 harness's worlds (`unit:test_proof_witnesses...`, run in a process of their own with the
-mutant in the rule's place; `run.py`, `unit_problems`): the oracle's ways have no bound,
-so it cannot see MERGE_DEPTH, and a world deep enough to cross it (the builder's
+mutant in the rule's place; `run.py`, `unit_problems`): the real Git graph deep enough to cross the bound (the builder's
 `dp-two-routes` and `dp-shallow-first`, 130 merges) is beyond its search of every set of
 marks. Those tests run the builder's worlds through `publish F` and `withdraw F` and hold
 the two properties above on what the rule answers, and nothing else, so that a mutant red
@@ -779,3 +790,68 @@ published, the object is put back, the same call runs again and each head it lis
 same), rename detection, submodules and multi-slot conflict regions are not modelled. Mode 2 is
 left out because a marker region need not identify a single slot. The runner
 prints; nothing in the tree records a run.
+
+## Added for the invariant (INTERFACE section 1, the orchestrator, 2026-12-17)
+
+Seven GPT rounds (`1493b770` to `d509ae0e`) each found a new combination, most of them a
+second command in the same clone between two requests of the first. The invariant cuts
+that surface, and the oracle judges the five things that follow from it, from the text.
+What those rounds added to the oracle for the cut surface is gone: the header graph of
+`commit_metadata` and its budget (`header_gaps`; the server's `commit_metadata` with it),
+the probe that merged in a disposable store to tell a surviving alternative from a lost
+one (`unresolved`, `hidden_original`), the recovery check that asked for "a way lost
+during this call" (`publish_pending`), and the failure event's snapshot of what was taken.
+
+**One call at a time in a clone (`lock`).** `World.ask` keeps, per clone (the real path
+of its common git directory), the `publish` or `withdraw` that holds its lock. A call
+made there while one holds it must answer `busy`, and `busy` holds only then: with no
+request to the server, no status posted and no file of the git directory changed, and a
+`reason` that names the holder's pid and command. A call that ran while another held the
+lock, answering anything but `busy`, is red. The lock file is the one file besides marks
+and holds a call may write in the git directory (`writes`); the oracle reads nothing from
+it. A world that would make a review in a clone while a command holds its lock is built
+wrongly and stops with an error (review-end takes the lock too). The between class
+(`World.between`): where the second command answers `busy`, it runs again once the first
+has ended, as its caller would, and the world is compared with the uncut one (the two
+run one after the other); across clones, or with a push, the two orders end in different
+worlds and nothing is compared (`run.judge`). `withdraw-inside-republish`,
+`rd4-second-withdraw-stale`, `mo-race` and the same-clone `between` cases are such
+worlds; `publish-reads-marks-once` (section 6) is no fault under the lock and the lock's
+own mutation replaces it.
+
+**One observation per head.** `publish` is judged by its newest as it first read it
+(`first`) and last read it (`observed`), at the base its own `compare` gave. `withdraw`
+judges each open head as the call read it, at the base its newest `success` naming one
+under it names, else at the base the call's own `compare` of it gave, as it lands on the
+tip that compare answered against (`World.compared`, finding 4 of the ruling on
+`d509ae0e`); where the call read the open heads' list, a head it did not show is the
+next call's (finding 5: `check`, `nothing_more`, `blind_heads`).
+
+**A `success` the gate cannot take claims nothing.** A `success` naming a base under the
+head that is no longer its one merge base (`World.passed`) owes no correction: no check
+that asks for one (`held`, `withdrawn-b`, `withdrawn-c`, `kept`) judges it (finding 6).
+
+**Cannot tell is `pending` (`cannot-tell`).** A clone is blind on a commit it holds and
+cannot walk whole at the base it is judged at (`World.lacks`: a shallow or partial clone,
+or an object taken out) while a mark or a hold stands there. `publish` blind posts no
+`success` and never answers `published` or `ungoverned`; where its newest as it first read
+it was a `success` the gate can take (`World.takeable`), it answers `pending`, or `held`
+where a hold stands, and a `pending` is the newest as it last read it, unless a failure
+stood (*Final*) or its `unconfirmed` or `unread` holds; where none was, it does not answer
+`pending`; nor does it anywhere it is not blind. `withdraw` leaves each open head it
+judged, green with a takeable `success`, that the clone holds and cannot walk whole while
+a mark or a hold stands when it ends, `pending` as it last read it, and lists it in
+`pending` (`blind_heads`); a failure among its statuses as the call read them is final
+instead, and a head whose request failed or was refused is the next call's. Such heads
+are not *Held* (ii)'s to judge, and `republish` lists none (it is not shown covered).
+The fixed cases are `alternative-*` (the GPT rounds' world: a conflict ancestor's blob
+taken out, the full review of G's tree withdrawn): `before` and `held` are blind with a
+mark standing; the other moments run the withdrawals inside `publish G` in the same
+clone, which answer `busy` and run after it.
+
+**An answer keeps its stop (`keeps-stop`).** Every answer of `covers`, `publish` and
+`withdraw`, `busy` included, has an `unanswered` list. It names a question at least where
+a read of the call went unanswered (a POST whose answer was lost is `unconfirmed`'s),
+where `withdraw` wrote a hold, where the outcome is `incomplete`, `unread` or `pending`,
+and where `withdraw` gave a blind head `pending`, whatever stronger outcome stands beside
+it (finding 8).

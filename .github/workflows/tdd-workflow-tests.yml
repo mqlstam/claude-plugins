@@ -28,14 +28,11 @@ jobs:
         # witnesses run in tdd-workflow-proof.yml.
         include:
           - os: ubuntu-latest
-            # An estimate until GitHub has run it: 963 s on the worker under load at 4a675f9,
-            # of which the fixed cases took 705 s. Set to twice the first GitHub measurement.
-            timeout: 30
+            # This job took 16m06s at 3d08e7a (run 49799353355). Twice that rounds up to 33 minutes.
+            timeout: 33
           - os: macos-latest
-            # An estimate until GitHub has run it: 7 minutes of the other tests plus the
-            # fixed cases the system decides (cases.SYSTEM; at 01973fa all fixed cases took
-            # 1562 s of 1988, job 151786586738). Set to twice the first measurement.
-            timeout: 30
+            # This job took 21m54s at 3d08e7a (run 49799353355). Twice that rounds up to 44 minutes.
+            timeout: 44
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout }}
     steps:

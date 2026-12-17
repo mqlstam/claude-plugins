@@ -65,6 +65,14 @@ PROPERTIES = {
                         # and only a whole call of the same commit ends the hold
     "never-silent",     # section 1, Held (iv): every answer names the clone's standing
                         # holds, and a hold's `pending` names its withdrawal and the cure
+    "lock",             # section 1, One call at a time in a clone: a command run while
+                        # another holds the clone's lock answers `busy` having read, posted
+                        # and written nothing, and only then
+    "cannot-tell",      # section 1, Cannot tell is `pending`: a green head the call judges
+                        # and cannot walk whole, with a mark or a hold standing, gets
+                        # `pending` with the fetch, never `failure` or `success`
+    "keeps-stop",       # section 1, An answer keeps its stop: every answer lists what the
+                        # call could not answer, beside any stronger outcome
     "one-mark",         # stopped-withdrawal-decision.md section 5: after `withdraw X`,
                         # `covers(X)` with one review it took marked names only reviews it took
     "publish-named-taken",  # the same section: `withdraw X` right after `publish X` marks
@@ -132,10 +140,6 @@ def evidence(reviews, withdrawn):
                 sources = r.markers.get(path, (old,))
                 for source in sources:
                     start(path, source, {r.id})
-                # A clean import of another file does not erase this path's history.
-                for (a, b), ids in list(ready[path].items()):
-                    if b in sources:
-                        start(path, a, ids | {r.id})
 
         if r.continued in pending:
             earlier, origins = pending[r.continued]
@@ -153,6 +157,19 @@ def evidence(reviews, withdrawn):
                     ready[path].setdefault((old, r.after.get(path)), set()).update(ids)
         else:
             pending[r.id] = r, starts
+    # Only READY transitions (including explicitly completed NEEDS_FIX courses)
+    # participate. Replacements can arrive after the delta they now support.
+    for edges in ready.values():
+        changed = True
+        while changed:
+            changed = False
+            for (a, b), left in list(edges.items()):
+                for (start, end), right in list(edges.items()):
+                    if b == start:
+                        ids = edges.setdefault((a, end), set())
+                        size = len(ids)
+                        ids.update(left | right)
+                        changed |= len(ids) != size
     return ready
 
 
@@ -193,9 +210,8 @@ def landing(repo, tip, head):
     })
 
 
-# The design's section 4: the recursion over first parents in rules 2 and 3 is bounded at
-# 64 merges (the unmerged branch's MERGE_DEPTH).
-MERGE_DEPTH = 64
+# §4 allows 128 two-parent commits in the difference, including the merge itself.
+MERGE_DEPTH = 128
 
 
 class Facts:
@@ -357,7 +373,7 @@ class Ways:
         mask = self.chains(start, target, self.usable(self.mask(marks)))
         return None if mask is None else self.ids(mask)
 
-    def at(self, commit, base, live):
+    def at(self, commit, base, live, *, can_merge=None, can_visit=None):
         """(covered, the reviews of every way) of `commit` at `base` with the reviews of
         `live` unmarked."""
         usable = self.usable(live)
@@ -370,11 +386,13 @@ class Ways:
 
         facts = self.facts
 
-        def ways(commit, base, depth):
+        def ways(commit, base):
             key = (commit, base)
             if key in memo:
                 return memo[key]
             memo[key] = (False, 0)
+            if can_visit and not can_visit(commit, base):
+                return memo[key]
             if not facts.is_ancestor(base, commit):
                 return memo[key]
             mine, origin = facts.tree(commit), facts.tree(base)
@@ -394,15 +412,16 @@ class Ways:
                 forked = facts.merge_base(under, base)
                 if forked is None or facts.tree(forked) != origin:
                     continue
-                held, below = ways(under, forked, depth)
+                held, below = ways(under, forked)
                 if held:
                     covered, mask = True, mask | below | chain
             # Rules 2 and 3: a merge of the default branch.
             parents = facts.parents(commit)
-            if len(parents) == 2 and depth > 0 and facts.is_ancestor(parents[1], base):
+            if (len(parents) == 2 and facts.is_ancestor(parents[1], base)
+                    and sum(len(facts.parents(c)) == 2 for c in facts.between(base, commit)) <= MERGE_DEPTH):
                 forked = facts.merge_base(parents[0], base)
-                held, below = ways(parents[0], forked, depth - 1) if forked else (False, 0)
-                if held:
+                held, below = ways(parents[0], forked) if forked else (False, 0)
+                if held and (can_merge is None or can_merge(*parents)):
                     merged, clean = facts.merged(*parents)
                     if clean and merged == mine:
                         covered, mask = True, mask | below
@@ -414,7 +433,7 @@ class Ways:
             memo[key] = (covered, mask)
             return memo[key]
 
-        return ways(commit, base, MERGE_DEPTH)
+        return ways(commit, base)
 
 
 def explain(missing):
@@ -655,7 +674,9 @@ def final(before, events, actor, head, newest, answer):
         return ("publish posted on a commit whose first read showed a failure as the "
                 "newest verify/verdict")
     if "failure" in before:
-        if before[0] == "success":
+        if outcome in ("published", "ungoverned"):
+            return "merge authorized despite prior final failure"
+        if before[0] in ("success", "pending"):
             # A success hides a failure: post no success, put the failure back.
             if any(e.action == "post" and e.state == "success" for e in mine):
                 return "publish over a failure hidden under a success posted success"
@@ -673,12 +694,6 @@ def final(before, events, actor, head, newest, answer):
                         f"back and answer withdrawn (got {outcome}, newest {newest!r})")
         elif newest == "success":
             return "publish left success over a previous failure"
-    elif (outcome == "ungoverned" and newest == "failure"
-          and not any(e.action == "post" for e in mine)):
-        # Section 1, Governed: where R is not governed `publish` posts nothing, so a
-        # withdrawal landing during the call leaves its failure standing, and the answer
-        # says why nothing was posted.
-        return None
     elif not cut and any(e.action == "post" and e.commit == head and e.state == "failure"
                          and e.actor != actor for e in events):
         # A call that was cut off is judged by its rerun (section 1, Cut off). Final's one

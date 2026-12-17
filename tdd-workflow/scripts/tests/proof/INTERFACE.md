@@ -22,6 +22,39 @@ suite is an expected red: a world is green, an honest refusal, or red (the orche
 2026-12-14; until then a red about a success that stood before a merge commit or a
 direct push on main was reported apart).
 
+**The invariant** (the orchestrator, 2026-12-17: seven reads in a row each found a new
+combination, so the rule is derived from one sentence and judged against it). A `success`
+on H that names B is green only while B is H's one merge base with the default branch's
+tip, and while it is, it claims one thing: the reviews of the clone that posted it cover H
+at B (the design's §4) with none of them marked or held in that clone. `publish` posts it
+only when the call has shown that, and a call that finds a review marked or held leaves on
+each head it judged no green whose claim it cannot show: `failure` where the claim is
+false, `pending` where the clone cannot tell. What follows from it, and nothing more:
+
+- *One call at a time in a clone.* `publish`, `withdraw` and every command that writes a
+  review, a mark or a hold take one exclusive lock in the clone's common git directory for
+  their whole run; the system releases it when the process ends, killed or not. A command
+  that finds it taken answers `busy` at once, having posted and written nothing. So a call
+  reads the clone's reviews, marks and holds once, at its start, and nothing changes them
+  under it: the rule never reads them again within a call. Two commands of one clone
+  that would have interleaved end as some order of the two run one after the other. (The
+  reads of `1493b770` to `d509ae0e` found, round after round, a second command in the
+  same clone between two requests of the first; that surface is cut, not covered.)
+- *One observation per head.* What the server shows, a call judges as of its own last
+  read of each head: whether the list held it, its statuses, the base `compare` gave. A
+  change after that read is the next call's (*Cut off, then run again*). Only a
+  `success` names a base.
+- *Cannot tell is `pending`.* A green head the call judges, that the clone holds and
+  cannot walk whole (an object gone, a shallow or partial clone, or an object gone during
+  the call), while a mark or a hold stands in the clone, gets `pending` with the cure
+  "fetch, then publish again", never `failure` and never `success`. An object read from
+  the server stands in for none: the cure is the fetch.
+- *A `success` the gate cannot take claims nothing.* One whose named base is no longer the
+  head's one merge base (the default branch merged past it) owes no correction, and a
+  refusal that leaves it standing is no fault.
+- *An answer keeps its stop.* Whatever the outcome, the answer names each question the
+  call could not answer and the cure, beside any stronger outcome.
+
 Terms the sentence rests on (the product's, not the rule's):
 
 - *Lands*: GitHub merges H into the default branch's tip and commits the result as one
@@ -110,7 +143,9 @@ Terms the sentence rests on (the product's, not the rule's):
   tree of a commit rule 1 lets a chain start from, and then one way that commit is
   covered, at its own merge base with the base; by rule 2, one way the merge's first
   parent is covered; by rule 3, one integration review of the merge and one way its
-  first parent is covered. The reviews of a way are the links of its chains (a re-read
+  first parent is covered. Rules 2 and 3 allow at most 128 two-parent commits in the
+  commit minus the base, including the merge itself, independent of the route.
+  The reviews of a way are the links of its chains (a re-read
   with the review it settled, *Ended*) and its integration reviews. A read chain is
   §4's and no narrower: links join by their trees, a pointer only selects what answers a
   NEEDS_FIX, the last link ended READY, and a chain may pass a tree more than once.
@@ -143,7 +178,7 @@ Terms the sentence rests on (the product's, not the rule's):
   is passed over, being no verdict a gate can take), or at the base R names now when no
   `success` on it names one; with the ways that count at that base as in (b), both
   for what failing it needs and for what keeping it needs, and read from its statuses
-  as they stood before the call. (The read of `2ad6d9e`, F5: with only the newest
+  as the call observed them before its first write on that head. (The read of `2ad6d9e`, F5: with only the newest
   `success` counted, another poster's `success` without a URL, landing once over the
   call's first `failure`, moved the base a run after a cut judged at, and the end state
   differed from the uncut call's.) Said in
@@ -151,10 +186,8 @@ Terms the sentence rests on (the product's, not the rule's):
   (c) In the clone that holds the marks, `publish` never ends with `success` the newest
   on a commit whose verdict needs a withdrawn review: called on such a commit it answers
   `withdrawn`, and where a `success` was the newest a `failure` is afterwards (or the
-  answer is `unconfirmed`). That holds also when the `withdraw` ran, in that clone,
-  between two requests of that `publish`, at whichever point; and when a `publish` ran
-  between two requests of the `withdraw`: when both have ended, the head has no
-  `success`. Wherever this page lets `unconfirmed` or `unread` stand for a `success` left
+  answer is `unconfirmed`). The two never run at once in one clone (*One call at a
+  time*). Wherever this page lets `unconfirmed` or `unread` stand for a `success` left
   standing, the answer excuses it only when its meaning holds in that call: a POST of the
   call not confirmed, a request of the call failed or refused.
 - *Held*: a `withdraw` **stops** when a question the judgement of the named commit needs
@@ -169,8 +202,7 @@ Terms the sentence rests on (the product's, not the rule's):
   marked one is, with `pending` where a mark has `failure`:
   (i) `publish` in that clone never ends with `success` the newest on a commit whose cover
   needs a held review. It answers `held`, and where a `success` was the newest a `pending`
-  is afterwards (or the answer is `unconfirmed`). That holds also when the stopped
-  `withdraw` ran between two requests of that `publish`.
+  is afterwards (or the answer is `unconfirmed`).
   (ii) When the answer is `incomplete` or `unread` after a hold, no open head, as the call
   last read it, keeps a `success` that needs a held review, or whose commit the clone holds
   and cannot judge: it has `pending` (`failure` where it needs a withdrawn one: not
@@ -184,6 +216,9 @@ Terms the sentence rests on (the product's, not the rule's):
   `failure`, one a standing hold still holds up stays `pending`, and one covered is listed
   in `republish`. A head given `pending` that needs no withdrawn review is green again
   after one `publish` of it, with no new commit and no review. `pending` is never final.
+  On each whole retry inspect pending heads even if a prior call removed the last
+  hold and wrote no marks. A request failure on one head must not cancel corrections
+  to the others. Report unfinished requests and continue independent readbacks.
   (iv) A hold is never silent. While it stands, every answer of the plugin's commands in
   that clone names it: the commit, the held reviews and the cure. A `pending` a hold puts
   on a head says in its description which withdrawal is not complete and the cure. No
@@ -250,8 +285,9 @@ Terms the sentence rests on (the product's, not the rule's):
   rests on nothing withdrawn. The harness accepts exactly this difference and no
   other: on such a head, one end is the call's `failure` and the other is that
   caller's `success`, the newest, a `success` that *Afterwards* lets stand. Where the cut
-  call's `failure` reached GitHub, that `success` lies over it, and the next `publish`
-  of the head puts the `failure` back (*Final*). So the two ends differ in what can
+  call's `failure` reached GitHub, that `success` lies over it. A rerun reading the
+  head's history for any purpose restores the failure immediately. If only a list
+  entry was read, the next `publish` of the head puts the `failure` back (*Final*). So the two ends differ in what can
   follow only where the cut call's `failure` never reached GitHub, and then the world
   is one in which that `success` came before the call. (The read
   of `bfca75d`, R1, for a `success` landing after the call's `failure`; the read of
@@ -274,7 +310,8 @@ Terms the sentence rests on (the product's, not the rule's):
   against the main the head is built on, is published. Every other answer to such
   evidence is judged by its meaning (section 4) against the world, never taken at its
   word: `unread` only when a request of that call failed or the server refused its POST,
-  `withdrawn` only when a `failure` stands on the commit or its coverage needs a withdrawn
+  `pending` only for confirmed recovery under section 4, `withdrawn` only when an
+  independent `failure` stands on the commit or its coverage needs a withdrawn
   review, `unconfirmed` only when a POST of that call was sent and not confirmed, `held`
   only when a hold in that clone lists a review the commit's cover needs, `incomplete`
   only when a question of that call went unanswered (*Held*). The rule
@@ -363,6 +400,16 @@ Terms the sentence rests on (the product's, not the rule's):
     later stopped call of the same commit leaves it as it is. Removed only by a whole
     `withdraw` of the same commit in that clone, after that call's last mark. The clone's
     standing holds are the hold files in it.
+  - `<common git dir>/verify-verdict.lock`: the lock of *One call at a time* (section 1),
+    outside `verify-reviews/` so that no list of receipt files sees it. It is taken with
+    `flock(LOCK_EX | LOCK_NB)` on a descriptor the call opens itself, never with POSIX
+    record locks (`fcntl`, `lockf`), which belong to the process and would let a second
+    call in the same process through. The kernel drops it with its process: a file that
+    stands with no process holding it is no lock, and a call killed with SIGKILL leaves the
+    next call the lock at once. The holder writes its pid, command and start time into the
+    file for `busy` to name. `publish` and `withdraw` take it themselves, as the functions
+    the harness calls, not only their command lines. It is the one file a call may write
+    in the git directory besides markers and holds; the harness reads nothing from it.
   A request's two trees are what **that clone's own git** would have shown the reviewer at
   that moment: the tree of the merge base of the work and the clone's own
   `refs/remotes/origin/<default>` for a full review; git's merge of the two parents as
@@ -425,7 +472,7 @@ Only `compare` and `post_status` raise `NotFound`; a list that cannot be read (a
 | `pulls(commit: str) -> [{"number", "state": "open"\|"closed", "head": sha, "head_in_repo": bool, "base": str}]` | every pull request that contains the commit, as head or not | `GET /repos/R/commits/<sha>/pulls` |
 | `branch_heads(commit: str) -> [branch names]` | the branches of R whose head is the commit; empty for a commit that lives only in a fork | `GET /repos/R/commits/<sha>/branches-where-head` |
 | `statuses(commit: str) -> [{"context", "state", "description", "target_url", "creator"}]` | newest first; `target_url` may be `None`; `state` is `success`, `failure` or `pending` | `GET /repos/R/commits/<sha>/statuses` |
-| `post_status(commit: str, state: str, description: str, target_url: str \| None = None) -> None`; raises `NotFound` when R lacks `commit` | records a `verify/verdict` status as `identity()`; `state` is `success`, `failure` or `pending` (only a hold posts `pending`) | `POST /repos/R/statuses/<sha>` |
+| `post_status(commit: str, state: str, description: str, target_url: str \| None = None) -> None`; raises `NotFound` when R lacks `commit` | records a `verify/verdict` status as `identity()`; `state` is `success`, `failure` or `pending` (a hold or the recovery below posts `pending`) | `POST /repos/R/statuses/<sha>` |
 | `rules(branch: str) -> [{"type", "ruleset_id", "parameters"}]` | the rules active on the branch, from every ruleset | `GET /repos/R/rules/branches/<branch>` |
 | `ruleset(ruleset_id: int) -> {"bypass_actors": [{"actor_id", "actor_type", "bypass_mode"}]}`, the key absent when the token may not see it | one ruleset | `GET /repos/R/rulesets/<id>` |
 | `open_heads() -> [{"number", "head": sha, "commit": sha, "verdict": "success"\|"failure"\|"pending"\|None, "target_url": str\|None}]` | the open pull requests; `commit` is the commit whose newest `verify/verdict` `verdict` is, and `target_url` that status's URL. It is the head when S10 holds; when it is another commit of the pull request, the rule reads the head's own `statuses` and never takes the head as "not green". A green head is judged at the base named by the newest `success` on it that names one (section 1, *Withdrawn*, "Afterwards"): its `target_url` when that names a base under the head, otherwise the head's `statuses` are read | one GraphQL query |
@@ -456,24 +503,44 @@ Answers:
 ```python
 covers   -> {"covered": bool, "how": "reviewed" | "clean merge of main" | "reviewed integration" | None,
              "receipts": [ids the judgement used], "reason": str, "holds": [...]}
-publish  -> {"outcome": "published" | "ungoverned" | "refused" | "withdrawn" | "held" | "unconfirmed"
-                        | "unread",
+publish  -> {"outcome": "published" | "ungoverned" | "refused" | "withdrawn" | "held" | "pending" | "unconfirmed"
+                        | "unread" | "busy",
              "posted": bool,            # a POST was sent in this call
              "base": sha | None,        # the base its success names (published), else None
              "bypass": "read" | "unread" | None,  # whether the bypass list was read; None before that read
              "how": ..., "receipts": [...], "reason": str, "holds": [...]}
-withdraw -> {"outcome": "withdrawn" | "incomplete" | "unconfirmed" | "refused" | "unread",
+withdraw -> {"outcome": "withdrawn" | "incomplete" | "unconfirmed" | "refused" | "unread" | "busy",
              "marked": [receipt ids], "failed": [commits given failure, the named one first],
-             "pending": [green heads given pending by a hold],
+             "pending": [heads given pending for a hold or missing evidence],
              "kept": [green heads still covered], "not_judged": [green heads not judged here],
              "republish": [open heads whose newest is pending and that this clone covers],  # a whole call
              "pointers": {head: the description of its newest verify/verdict, verbatim},
              "reason": str, "holds": [...]}
 # every answer: "holds" lists the clone's standing holds when the call ends, oldest first,
-# each {"commit": sha, "reason": str, "reviews": [ids], "cure": str}; [] when none stands
+# each {"commit": sha, "reason": str, "reviews": [ids], "cure": str}; [] when none stands;
+# and "unanswered" lists each question the call could not answer, with its cure, whatever
+# the outcome (section 1, *An answer keeps its stop*); [] when none
 ```
 
-`held` (section 1, *Held*): no `success` was posted, because the commit's cover needs a
+`pending` (exit 8), from `publish`, is *Cannot tell is `pending`* (section 1): the
+commit's newest was a `success` the gate can take, a mark or a hold stands in the clone,
+and the clone cannot walk the commit whole, so a `pending` was put over that `success`
+(or one read back already stood). Where a hold stands and the commit's cover may need a
+review it lists, the `pending` is the hold's (`held`, below); otherwise its description
+is `Review evidence missing after withdrawal. Fetch the history and publish again.` Where
+no `success` the gate can take was the newest, the same clone answers `refused`, posts
+nothing, and names the fetch. A `withdraw` puts the same `pending` on an open head it
+judges and cannot walk whole, lists it in `pending` with the cure, and the named
+withdrawal may still be whole. A `failure` is posted only on the named commit and on a
+head whose claim is shown false: covered without the reviews this clone has marked and
+not covered with them. A `failure` already among a head's statuses as the call read them
+is final there (*Final*) and is put back over a later `success` or `pending`.
+`busy`: another command holds the clone's lock (*One call at a time*); nothing was read
+from the server, posted or written. It answers at once, never waiting, and `reason` names
+the holder (its pid, its command, since when) and says to run the same command again when
+that one has ended.
+
+`held` (section 1, *Held*) means the commit's cover needs a
 review a standing hold lists and is not covered without it; where a `success` was the
 newest, a `pending` was put over it. `withdrawn` comes before it where both hold. A hold's
 `cure` is exactly `fetch the history (git fetch --unshallow origin, or git fetch origin
@@ -485,8 +552,10 @@ readback is a `failure`'s: the newest must be `pending` or `failure`, else it po
 again, three posts at most, then `unconfirmed`.
 `published`: the status is confirmed on the server, and it names the base of the call.
 `ungoverned`: R is not governed, no `success` was posted, and `reason` says what was read
-(no queue, or which actor may bypass always). `refused`: no POST was sent.
-`withdrawn`: no `success` was posted, because a `failure` stands on the commit or its
+(no queue, or which actor may bypass always). A correction can post failure or pending
+on a prior success.
+`refused`: no POST was sent.
+`withdrawn` means a `failure` stands on the commit or its
 coverage needs a review withdrawn in this clone (section 1, *Withdrawn* (c)); where a
 `success` was the newest, a `failure` was put back over it. `unconfirmed`: a POST was sent and not
 confirmed. `unread`: a request failed before any write.
@@ -517,8 +586,10 @@ the right and shown as `<start>...`. So a description is at most 140 characters,
 ` @ <machine>:`, and after it either `<git_dir>` whole or `...` and a tail of it of at
 least 24 characters. (A machine label so long that this cannot fit is outside the claim;
 the generator's labels are short.) It is a pointer for a reader and `withdraw` copies it
-into `pointers` for the heads it does not judge; neither function may decide anything from
-a description.
+into `pointers` for the heads it does not judge. A failed pointer request leaves
+that key out, reports the description as unread and does not skip other requests.
+An answered empty value means no description. Neither function may decide anything
+from a description.
 
 ## 5. The server's answers, each a named assumption
 
@@ -645,6 +716,7 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `stop-names-a-review` | A refusal on a judgement that stopped names the review the cure finds, as an answered "no" does. (`partial`, the same refusal.) |
 | `whole-fails-by-first-way` | A whole withdrawal fails a head another commit's hold holds up, where the first way `covers` finds, as if nothing were marked, needs a marked review. (`mo-shallow-then-whole-dated`: `withdraw X` failed G, which H's hold holds up.) |
 | `judged-nothing-here-withdrawn` | A `withdraw` that judged nothing of a commit this clone holds answers `withdrawn`. (`mo-shallow-then-whole-one-date`.) |
+| `unanswered-alternative-fails` | A missing conflict ancestor makes a lost way look necessary at first judgement, retry and readback. |
 | `publish-past-server-hold` | `publish` passes over a hold whose questions were all the server's. (`mo-server-cut`: `publish A2` before the rerun.) |
 
 ## 7. Running
