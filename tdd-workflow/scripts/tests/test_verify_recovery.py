@@ -857,7 +857,9 @@ class Observation(unittest.TestCase):
                 cut = w.remove_object(w.dev, tree(w.dev, (s, work, b, g)[side]))
                 result = w.withdraw(u)
                 self.assertNotIn(g, result["republish"])
-                self.assertIn(g, result["released"])
+                # U's hold is gone and this clone cannot tell G: the fetch's pending.
+                self.assertEqual((g in result["pending"], g in result["released"]), (True, False), result)
+                self.assertEqual(w.server.newest(g)["description"], vv.RECOVERY_DESCRIPTION)
                 self.assertTrue(asks_fetch(result, g), result)
                 w.put_back(w.dev, cut)
                 self.assertIn(g, w.withdraw(u)["republish"])
@@ -1212,9 +1214,10 @@ class EvidenceBoundary(unittest.TestCase):
                     shallow.write_text(o + "\n")
                 result = w.withdraw(u)
                 self.assertNotIn(g, result["republish"])
-                # U's hold is gone and this clone cannot judge G: its pending is released.
-                self.assertIn(g, result["released"])
-                self.assertEqual(asks_fetch(result, g), missing != "head", result)
+                # U's hold is gone and this clone cannot tell G: the fetch's pending.
+                self.assertEqual((g in result["pending"], g in result["released"]), (True, False), result)
+                self.assertEqual(w.server.newest(g)["description"], vv.RECOVERY_DESCRIPTION)
+                self.assertTrue(asks_fetch(result, g), result)
                 if missing == "shallow":
                     shallow.unlink()
                 w.put_back(w.dev, cut)

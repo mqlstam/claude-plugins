@@ -3615,7 +3615,10 @@ def _withdraw_locked(
 
             for head_oid, url, read, state in work:
                 how, hold, read, stops = judge(head_oid, url, read)
-                if read is None and how in ("not_judged", "absent") and (state == "success" or own_pending):
+                if read is None and (
+                    (how in ("not_judged", "absent") and state == "success")
+                    or (own_pending and state == "pending" and how in ("not_judged", "absent", "held", "cannot"))
+                ):
                     # Its pointer, or whose `pending` it carries, comes from its own statuses,
                     # the call's last read of it, which it is judged from.
                     try:
@@ -3645,11 +3648,18 @@ def _withdraw_locked(
                 elif how == "kept":
                     (republish if state == "pending" else kept).append(head_oid)
                 elif state == "pending" and own_pending and _pointer(read or []) == own_pending:
-                    # The `pending` names a withdrawal that is complete: a standing hold that
-                    # holds the head up gives its own; else the head is released, to be
-                    # published again where it was.
+                    # The `pending` names a withdrawal that is complete. A standing hold that
+                    # holds the head up gives its own; a head this clone cannot tell (its
+                    # commit absent, or a walk not whole) gets the fetch's (*Cannot tell is
+                    # `pending`*); one it walked whole and does not cover is not its own, and
+                    # is released, to be published again where it was.
                     if how in ("held", "cannot") and hold is not None:
                         to_pend.append((head_oid, hold))
+                    elif how in ("cannot", "absent") or stops:
+                        to_pend.append((head_oid, None))
+                        if how == "absent":
+                            questions.append({"question": f"at open head {head_oid[:12]}, commit {head_oid[:12]} "
+                                              "is not in this clone", "cure": cure})
                     else:
                         to_release.append(head_oid)
                 elif how in ("held", "cannot"):
