@@ -39,7 +39,7 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1296,9 +1296,12 @@ def clone_lock(common_dir: Path, command: str) -> Iterator[str | None]:
     would let a second call of the same process through. Yields None while held; to a
     command that finds it taken, at once and without waiting, why it is `busy`: the
     holder's pid, command and start time from `verify-verdict.lock`, the label the holder
-    writes, or that the holder is unknown where the label is gone."""
+    writes and empties before it lets the lock go, or that the holder is unknown where the
+    label is gone, empty or unreadable, or names a process that has ended (a holder killed,
+    or a lock some other tool took)."""
     label = common_dir / "verify-verdict.lock"
     fd = os.open(common_dir, os.O_RDONLY)
+    held = False
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1309,16 +1312,37 @@ def clone_lock(common_dir: Path, command: str) -> Iterator[str | None]:
             except (OSError, ValueError):
                 holder = None
             named = (
-                f"pid {holder.get('pid', '?')}, `{holder.get('command', '?')}`, since {holder.get('since', '?')}"
-                if isinstance(holder, dict)
-                else "holder unknown (its label verify-verdict.lock is gone or unreadable)"
+                f"pid {holder['pid']}, `{holder.get('command', '?')}`, since {holder.get('since', '?')}"
+                if isinstance(holder, dict) and _alive(holder.get("pid"))
+                else "holder unknown (its label verify-verdict.lock is gone, empty or unreadable, "
+                "or names a process that has ended)"
             )
             yield f"another command holds this clone's lock: {named}; run the same command again when that one has ended"
             return
+        held = True
         label.write_text(json.dumps({"pid": os.getpid(), "command": command, "since": _now_utc()}), encoding="utf-8")
         yield None
     finally:
-        os.close(fd)
+        try:
+            if held:
+                # A label left unemptied names an ended process, which `busy` reads as unknown.
+                with suppress(OSError):
+                    label.write_text("", encoding="utf-8")
+        finally:
+            os.close(fd)
+
+
+def _alive(pid) -> bool:
+    """Whether a process of that id runs now; signal 0 sends nothing, it only asks."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True  # it runs, as another user
+    except (OSError, OverflowError):
+        return False
+    return True
 
 
 def _receipt_of(rid: str, request: dict, receipt: dict) -> _Receipt | None:

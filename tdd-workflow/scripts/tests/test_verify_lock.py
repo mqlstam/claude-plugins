@@ -4,6 +4,7 @@ answers while it is held, and the interleavings of the d509ae0e read (findings 1
 and 7) that it cuts."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import signal
@@ -87,6 +88,51 @@ class LockTest(unittest.TestCase):
             holder.stdin.close()
             self.assertEqual(holder.wait(timeout=30), 0)
             self.assertEqual(vs.publish(str(w.dev), x, w.server, machine="desktop")["outcome"], "published")
+
+        _run_world(run)
+
+    def _foreign_lock(self, w):
+        """The lock of w.dev's clone, taken by a tool other than the plugin, which writes no
+        label; it holds until the test ends."""
+        fd = os.open(vv.GitPort.common_git_dir(str(w.dev)), os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_a_lock_another_tool_takes_after_a_call_names_no_ended_call(self):
+        """A call empties its label before it lets the lock go: once `publish` has ended, a
+        lock another tool takes on the common git directory makes the next call `busy`, the
+        holder unknown, never the call that ended (the read of 65a2f3b, F5)."""
+
+        def run(w):
+            x = _reviewed(w)
+            self.assertEqual(vs.publish(str(w.dev), x, w.server, machine="desktop")["outcome"], "published")
+            self.assertEqual((vv.GitPort.common_git_dir(str(w.dev)) / "verify-verdict.lock").read_text(), "")
+            self._foreign_lock(w)
+            asked = len(w.server.requests)
+            busy = vs.withdraw(str(w.dev), x, "bad review", w.server, machine="desktop")
+            self.assertEqual(busy["outcome"], "busy", busy)
+            self.assertIn("holder unknown", busy["reason"])
+            self.assertEqual(len(w.server.requests), asked)
+
+        _run_world(run)
+
+    def test_a_killed_holders_label_names_no_holder(self):
+        """A holder killed with SIGKILL empties nothing: its label still names it. While
+        another tool holds the lock, `busy` reads that the named process has ended and names
+        the holder as unknown (the read of 65a2f3b, F5)."""
+
+        def run(w):
+            x = _reviewed(w)
+            holder = self._hold(w, f"withdraw {x}")
+            holder.send_signal(signal.SIGKILL)
+            self.assertEqual(holder.wait(timeout=30), -signal.SIGKILL)
+            label = vv.GitPort.common_git_dir(str(w.dev)) / "verify-verdict.lock"
+            self.assertEqual(json.loads(label.read_text())["pid"], holder.pid)
+            self._foreign_lock(w)
+            busy = vs.publish(str(w.dev), x, w.server, machine="desktop")
+            self.assertEqual(busy["outcome"], "busy", busy)
+            self.assertIn("holder unknown", busy["reason"])
+            self.assertNotIn(f"pid {holder.pid}", busy["reason"])
 
         _run_world(run)
 
