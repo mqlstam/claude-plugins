@@ -7,6 +7,7 @@ import random
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 from collections import defaultdict
 from contextlib import contextmanager
@@ -1377,14 +1378,82 @@ class World:
         return bool(self.markers(repo) or self.holds(repo))
 
     def blind(self, repo, head, base=None):
-        """Section 1, Cannot tell is `pending`: the clone holds the commit and cannot walk it
-        whole (an object gone, a shallow or partial clone: `lacks`) at `base`."""
-        return self.in_clone(repo, head) and bool(self.lacks(repo, head, base))
+        """Section 1, Cannot tell is `pending`: the clone holds the commit, no way it walks
+        whole shows it with no review of it marked or held there, and it cannot walk the
+        rest (`walk`), at `base` (each merge base R names, where none is given)."""
+        if not self.in_clone(repo, head) or self.cut_kind(repo) is None:
+            return False
+        bases = [base] if base else git(self.remote, "merge-base", "--all", self.server.tip,
+                                        head).split()
+        gone = self.markers(repo) | self.held(repo)
+        return any(self.walk(repo, head, b, gone) == (False, False) for b in bases)
+
+    def walk(self, repo, head, base, gone):
+        """Section 1, Cannot tell is `pending`, from the world (`Ways.at`), never from the
+        rule's answer: (shown, whole) for `head` at `base` in this clone. `shown`: one way
+        covers it with no review of `gone` (the clone's marks and holds) that the clone walks
+        whole. `whole`: the clone walks the commit whole: every question the traversal asks,
+        with every review read as unmarked and with `gone` marked, is answered from its
+        objects alone. A question is answered where both whole walks of the count answer
+        (`count_here`), the clone holds the tree of each commit a way is judged at, and git
+        merges each merge of rules 2 and 3 from the clone's objects alone, in a store of its
+        own that borrows them (a result it writes is never one the clone holds). An object
+        missing where no question asks for it unshows nothing and leaves the walk whole."""
+        if self.count_here(repo, base, head) is None:
+            return False, False
+        clone = self.home[repo]
+        ways = self.ways_of(self.place(repo))
+        known, asked = {}, []
+
+        def holds(oid):
+            if oid not in known:
+                known[oid] = not invoke(clone, "cat-file", "-e", oid,
+                                        codes=range(256)).returncode
+            return known[oid]
+
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            git(scratch, "init", "-q", "--bare")
+            env = {**os.environ,
+                   "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(git_dir(clone) / "objects")}
+            merged = {}
+
+            def merges(left, right):
+                if (left, right) not in merged:
+                    result = invoke(scratch, "merge-tree", "--write-tree", left, right,
+                                    codes=range(256), env=env)
+                    merged[left, right] = (result.returncode in (0, 1)
+                                           and bool(result.stdout.strip()))
+                return merged[left, right]
+
+            def visit(commit, origin):
+                return holds(self.facts.tree(commit)) and holds(self.facts.tree(origin))
+
+            def asks(answer):
+                # The whole traversal goes on as the world's graph has it; what the clone
+                # could not answer on the way is kept.
+                def question(*args):
+                    asked.append(answer(*args))
+                    return True
+                return question
+
+            shown = ways.at(head, base, ways.mask(gone), can_merge=merges, can_visit=visit)[0]
+            for live in (ways.mask(()), ways.mask(gone)):
+                ways.at(head, base, live, can_merge=asks(merges), can_visit=asks(visit))
+        return shown, all(asked)
+
+    def covers_here(self, repo, head, base, gone):
+        """Whether this clone shows `head` covered at `base` with `gone` marked: by its ways
+        where it walks the commit whole, else by a way it walks whole (`walk`)."""
+        if self.cut_kind(repo) is None:
+            return self.covering(repo, head, base, gone)[0]
+        shown, whole = self.walk(repo, head, base, gone)
+        return self.covering(repo, head, base, gone)[0] if whole else shown
 
     def cannot_tell(self, repo, head, answer, events, actor, before, first, observed, blind,
                     base):
         """Section 1, Cannot tell is `pending`, and section 4's `pending`, for one `publish`:
-        where the clone cannot walk the commit whole while a mark or a hold stands (`blind`),
+        where the clone cannot tell while a mark or a hold stands (`blind`: no way it walks
+        whole shows the commit, and it cannot walk the rest),
         no `success` is posted and none is published; where the newest as the call first read
         it (`first`) was a `success` the gate can take, the call answers `pending` (or `held`,
         the hold's, where a hold stands), and a `pending` is the newest as it last read it
@@ -1655,14 +1724,8 @@ class World:
         it is neither and an object was taken out of it (the eleventh block's cut,
         `mo-missing-blob`); None when it lacks none."""
         clone = self.home[repo]
-        if invoke(clone, "config", "--get", "remote.origin.promisor",
-                  codes=(0, 1)).stdout.strip() == "true":
-            kind = "partial"
-        elif git(clone, "rev-parse", "--is-shallow-repository") == "true":
-            kind = "shallow"
-        elif self.taken_out:
-            kind = "object-gone"
-        else:
+        kind = self.cut_kind(repo)
+        if kind is None:
             return None
         bases = [base] if base else git(self.remote, "merge-base", "--all", self.server.tip, head).split()
         gone = set().union(*(git(self.remote, "rev-list", base).split() for base in bases))
@@ -1678,6 +1741,18 @@ class World:
         objects = git(clone, "rev-list", "--objects", "--missing=print", "--no-walk",
                       *sorted(needed))
         return kind if any(line.startswith("?") for line in objects.splitlines()) else None
+
+    def cut_kind(self, repo):
+        """How this clone can lack an object: `partial`, `shallow`, `object-gone` (neither,
+        while an object `remove_object` took out is not put back), or None: it holds every
+        object R reaches from what it holds."""
+        clone = self.home[repo]
+        if invoke(clone, "config", "--get", "remote.origin.promisor",
+                  codes=(0, 1)).stdout.strip() == "true":
+            return "partial"
+        if git(clone, "rev-parse", "--is-shallow-repository") == "true":
+            return "shallow"
+        return "object-gone" if self.taken_out else None
 
     def marked_success(self, repo, head, answer, command, events=(), actor=None, *,
                        observed=None):
@@ -2019,7 +2094,18 @@ class World:
         self.compared = {e.commit: (e.base, e.tip) for e in events
                          if e.actor == actor and e.action == "compare"}
         read_list = any(who == actor for who, _, _ in self.server.listed[listed:])
-        stops, blind = self.blind_heads(repo, head, answer, events, actor, seen, last)
+        # A failure another poster put on a head before the call's last read of it, not
+        # over a failure of the call's own: final there (*Final*).
+        independent, own_failure = set(), set()
+        for i, event in enumerate(events):
+            if event.action != "post" or event.state != "failure":
+                continue
+            if event.actor == actor:
+                own_failure.add(event.commit)
+            elif event.commit not in own_failure and i < (last_at(event.commit) or 0):
+                independent.add(event.commit)
+        stops, blind = self.blind_heads(repo, head, answer, events, actor, seen, last,
+                                        independent)
         self.pendings(repo, "withdraw", head, events, actor,
                       set(holds_before) | set(self.holds(repo)), blind=blind)
         self.outcomes.append(("withdraw", repo.name, head, answer["outcome"],
@@ -2128,17 +2214,6 @@ class World:
                 c for c in holds_before.keys() | holds_after.keys()
                 if holds_before.get(c) != holds_after.get(c)}
         if answered:
-            # A failure that arrived after the first observation counts only if
-            # independent, before the correction, and visible by this head's last read.
-            independent = set()
-            own_failure = set()
-            for i, event in enumerate(events):
-                if event.action != "post" or event.state != "failure":
-                    continue
-                if event.actor == actor:
-                    own_failure.add(event.commit)
-                elif event.commit not in own_failure and i < (last_at(event.commit) or 0):
-                    independent.add(event.commit)
             # A history read for a pointer carries the same evidence as
             # any other read. A list alone cannot reveal an older failure.
             for other, history in seen.items():
@@ -2185,14 +2260,15 @@ class World:
         self.compared = compared_before
         return answer
 
-    def blind_heads(self, repo, head, answer, events, actor, seen, last):
+    def blind_heads(self, repo, head, answer, events, actor, seen, last, independent):
         """Section 1, Cannot tell is `pending`, for one `withdraw`: each open head the call
         judged (its list showed it or it read the head's statuses: `last`), other than the
         named commit, green with a `success` the gate can take as the call read it (`seen`),
         that the clone holds and cannot walk whole at the base it is judged at, while a mark
         or a hold stands there when the call ends, is left `pending` as the call last read
         it, never `failure` and never `success`, and listed in the answer's `pending`; a
-        `failure` among its statuses as the call read them is final there instead (*Final*).
+        `failure` among its statuses as the call read them, or another poster's before its
+        last read of it (`independent`), is final there instead (*Final*).
         A head whose request of the call failed or was refused is the next call's. Returns
         those heads, and every head the call judged green that the clone cannot walk whole
         while a mark or a hold stands, the gate able to take its `success` or not: the
@@ -2207,7 +2283,7 @@ class World:
                     or other in self.rewritten or not self.in_clone(repo, other)):
                 continue
             judged = self.judged_open(other, seen)
-            if judged is None or judged[1].conflict or not self.lacks(repo, other, judged[0]):
+            if judged is None or judged[1].conflict or not self.blind(repo, other, judged[0]):
                 continue
             blind.add(other)
             if (not self.takeable(other, status, self.compared.get(other, (None,))[0])
@@ -2216,8 +2292,9 @@ class World:
                 continue
             found.add(other)
             self.mark("cannot-tell-withdraw")
-            if any(s["context"] == "verify/verdict" and s["state"] == "failure"
-                   for s in seen.get(other, [])):
+            if other in independent or any(s["context"] == "verify/verdict"
+                                           and s["state"] == "failure"
+                                           for s in seen.get(other, [])):
                 continue
             now = newest_verdict(self.left(other, last)).get("state")
             if now != "pending" and not contested(events, actor, other):
@@ -2336,10 +2413,10 @@ class World:
                         or not self.in_clone(repo, other)):
                     continue
                 judged = self.judged_open(other, seen)
-                # A head the clone cannot walk whole is not shown covered (Cannot tell).
+                # Covered as this clone shows it: by a way it walks whole where it cannot
+                # walk the commit whole (Cannot tell).
                 if (judged and not judged[1].conflict
-                        and not self.lacks(repo, other, judged[0])
-                        and self.covering(repo, other, judged[0], marks | held)[0]):
+                        and self.covers_here(repo, other, judged[0], marks | held)):
                     due.add(other)
             if set(answer["republish"]) != due:
                 self.red(f"withdraw {head[:10]} answered republish="

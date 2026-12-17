@@ -44,11 +44,15 @@ false, `pending` where the clone cannot tell. What follows from it, and nothing 
   read of each head: whether the list held it, its statuses, the base `compare` gave. A
   change after that read is the next call's (*Cut off, then run again*). Only a
   `success` names a base.
-- *Cannot tell is `pending`.* A green head the call judges, that the clone holds and
-  cannot walk whole (an object gone, a shallow or partial clone, or an object gone during
-  the call), while a mark or a hold stands in the clone, gets `pending` with the cure
-  "fetch, then publish again", never `failure` and never `success`. An object read from
-  the server stands in for none: the cure is the fetch.
+- *Cannot tell is `pending`.* The claim is shown by one way that the clone walks whole,
+  with no review of it marked or held; an object missing elsewhere does not unshow it. It
+  is false only when the clone walks the commit whole and finds it covered with every
+  review read as unmarked and not covered with the marks. When the call finds no such
+  way and cannot walk the rest (an object gone, a shallow or partial clone, or an object
+  gone during the call), while a mark or a hold stands in the clone, the clone cannot
+  tell: a green head the call judges gets `pending` with the cure "fetch, then publish
+  again", never `failure` and never `success`. An object read from the server stands in
+  for none: the cure is the fetch.
 - *A `success` the gate cannot take claims nothing.* One whose named base is no longer the
   head's one merge base (the default branch merged past it) owes no correction, and a
   refusal that leaves it standing is no fault.
@@ -524,13 +528,14 @@ withdraw -> {"outcome": "withdrawn" | "incomplete" | "unconfirmed" | "refused" |
 
 `pending` (exit 8), from `publish`, is *Cannot tell is `pending`* (section 1): the
 commit's newest was a `success` the gate can take, a mark or a hold stands in the clone,
-and the clone cannot walk the commit whole, so a `pending` was put over that `success`
+and the clone cannot tell (no way walked whole with nothing marked or held, and the
+rest not walkable), so a `pending` was put over that `success`
 (or one read back already stood). Where a hold stands and the commit's cover may need a
 review it lists, the `pending` is the hold's (`held`, below); otherwise its description
 is `Review evidence missing after withdrawal. Fetch the history and publish again.` Where
 no `success` the gate can take was the newest, the same clone answers `refused`, posts
 nothing, and names the fetch. A `withdraw` puts the same `pending` on an open head it
-judges and cannot walk whole, lists it in `pending` with the cure, and the named
+judges and cannot tell, lists it in `pending` with the cure, and the named
 withdrawal may still be whole. A `failure` is posted only on the named commit and on a
 head whose claim is shown false: covered without the reviews this clone has marked and
 not covered with them. A `failure` already among a head's statuses as the call read them
@@ -651,8 +656,7 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `fork-by-pr-list` | `publish` recognises a fork's head only by the head repository of the pull requests listed for the commit, and does not ask whether the commit is the head of a branch of R. (Step 1 as first built.) |
 | `withdraw-this-run-only` | `withdraw` compares the open heads only against the marks it wrote in this call, and skips that step when it wrote none. (Step 1 as first built.) |
 | `publish-newest-only` | `publish` looks only at the newest `verify/verdict` of a commit, before its post and after it: a `failure` under a newer `success` is not seen. |
-| `publish-leaves-overwritten` | A `publish` whose first read of the statuses finds a `failure` under a newer `success` answers `withdrawn` and posts nothing: the `success` stays the newest. (The rule as it stood until the cut-off class was specified: a `publish` cut off between its post and its second read, run again, left a withdrawn head green.) |
-| `publish-reads-marks-once` | `publish` reads this clone's marks once, before its post: a commit whose coverage a mark removes is refused without a look at its statuses, and a mark written between the judgement and the post is not seen. (Step 1 at `39c321d`: a `withdraw` in the same clone between two requests of a `publish` left the head green with both answering success.) |
+| `publish-leaves-overwritten` | Wherever `publish` finds a `failure` under a newer `success` (its refusals, step 4, its correction, step 6) it answers `withdrawn` and posts nothing: the `success` stays the newest. (The rule as it stood until the cut-off class was specified: a `publish` cut off between its post and its second read, run again, left a withdrawn head green.) |
 | `reread-as-delta` | A review that continues a NEEDS_FIX joins the chain only when it starts from the tree that review ended on; a re-read, which shows the same diff again, joins only where the NEEDS_FIX was the chain's first link. (Step 1 at `39c321d`: the course full NEEDS_FIX, delta NEEDS_FIX, re-read READY was refused.) |
 | `reread-any-trees` | A review that continues a NEEDS_FIX and ends READY settles it whatever diff it was shown: the equality of its two trees with that review's is not checked. (A form the rule must never take.) |
 | `reread-closes-course` | A READY re-read at the end of a course makes the course READY: whether each earlier NEEDS_FIX was continued is not checked once the last one is settled. (A form the rule must never take.) |
@@ -661,8 +665,7 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `reread-outlives-its-link` | A re-read's place is read over the receipts that are not withdrawn: when the review it settled is marked and the re-read is not, the re-read covers by itself wherever it starts from the chain's first tree. (Step 1 at `12926df`, the delta read's D1: a head published on a NEEDS_FIX review and its re-read stayed green after a delta that continued the same review was withdrawn.) |
 | `cure-reviews-head` | The review a refusal names carries no commit: for a commit that is not the checkout's HEAD it names a review of HEAD. (Step 1 at `12926df`, the delta read's D2: `publish <SHA>` of a pull request's head that was fetched and not checked out.) |
 | `withdraw-undermarks` | `withdraw` leaves unmarked a READY review that another review of the commit's coverage continues. (A form the rule must never take; the suite read at `12926df`, F2, planted it and it passed every world then.) |
-| `since-judged-unconfirmed` | `publish`, finding after its post that a review of its judgement was marked in this clone since, answers `unconfirmed` and leaves its `success`. (Suite read F3.) |
-| `here-leaves-success` | `publish` on a head whose own `success` stands and whose coverage a mark of this clone removes answers `withdrawn` without putting a `failure` back. (Suite read F12: no world reached that branch.) |
+| `here-leaves-success` | `publish` on a head whose own `success` stands and whose claim it cannot show answers its correction's outcome (`withdrawn`, `held` or `pending`) without putting the correction over the `success`. (Suite read F12: no world reached that branch.) |
 | `here-answers-unread` | The same head: `publish` answers `unread` and leaves the `success`. (Suite read F12.) |
 | `complete-answered-unread` | `publish` answers `unread` and posts nothing on a head it judged covered, with no request failed. (Suite read F1.) |
 | `complete-answered-withdrawn` | The same, answering `withdrawn`. (Suite read F1.) |
@@ -682,7 +685,6 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `withdraw-overmarks` | `withdraw` marks every receipt of the place. (The read of the fixes, S1, planted it and it passed every world.) |
 | `withdraw-overfails` | `withdraw` fails every green open head that its marks would leave covered or not. (S1, planted.) |
 | `withdraw-at-current-base-only` | `withdraw` judges the commit only at the base GitHub names now, never at a base a `success` on it names. (The read of `6292351`, F1: after a merge back moved the commit's merge base it marked nothing, and a second head on the same review landed.) |
-| `open-head-at-current-base` | `withdraw` judges a green open head at the base GitHub names now, not at the base its newest `success` names, so a head whose merge base a merge back moved keeps a green status on a withdrawn review. (The builder's world at `7bae021`.) |
 | `open-head-foreign-base-unjudged` | `withdraw` leaves unjudged a green open head whose newest `success` names a base that is not under it, instead of judging it at the base R names now as a `success` that names none. (The suite writer at `efc8ff3`: the page and the rule read such a URL two ways.) |
 | `withdraw-at-named-bases-only` | `withdraw` judges the commit only at the bases its `success`es name, never at the base GitHub names now. (The read of `2ad6d9e`, F2: with H sent and not published, after a merge back, the delta from the new base stayed unmarked and a second head landed on it.) |
 | `withdraw-newest-success-only` | `withdraw` reads only the commit's newest `success` for the bases to judge at. (The read of `2ad6d9e`, F4: a newer `success` without a URL hid the one that named the old base.) |
@@ -708,16 +710,22 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `hold-released-early` | A whole call removes the hold before its marks. (`mo-cut`.) |
 | `hold-released-by-any` | A stopped rerun, or another commit's whole withdrawal, removes the hold. (`mo-shallow-then-whole`, stopped twice.) |
 | `hold-on-the-judged-part` | The hold lists only the reviews that end on the commit's tree. (`mo-shallow-then-whole`: `publish W2` succeeded on `full(W)`.) |
-| `held-heads-kept` | A stopped call gives no `pending` to the heads a hold may hold up. (`mo-sibling-taken`.) |
-| `held-heads-failed` | A stopped call gives `failure` where *Held* gives `pending`. (`mo-sibling-released`: the head could never be published again.) |
-| `publish-rereads-no-hold` | `publish`'s step 6 reads the marks again and not the holds. (`mo-race`.) |
+| `held-heads-kept` | A stopped call gives no `pending` to the heads it cannot tell while its hold stands: they are kept. (`mo-sibling-taken`; red for Cannot tell.) |
+| `held-heads-failed` | A stopped call gives `failure` where Cannot tell gives the oldest hold's `pending`. (`mo-sibling-released`: the head could never be published again.) |
 | `unread-writes-no-hold` | A `withdraw` whose server read of its bases fails after its first post writes no hold. (`mo-server-cut`: a `publish` before the rerun succeeded on a review the whole call takes.) |
 | `tree-by-its-id` | The tree a commit names is read as held whether or not this clone holds it. (`partial`, the `--filter=tree:0` reader: `publish` refused naming a full review that clone cannot make; the builder's work of 12-16, seed 31.) |
 | `stop-names-a-review` | A refusal on a judgement that stopped names the review the cure finds, as an answered "no" does. (`partial`, the same refusal.) |
 | `whole-fails-by-first-way` | A whole withdrawal fails a head another commit's hold holds up, where the first way `covers` finds, as if nothing were marked, needs a marked review. (`mo-shallow-then-whole-dated`: `withdraw X` failed G, which H's hold holds up.) |
 | `judged-nothing-here-withdrawn` | A `withdraw` that judged nothing of a commit this clone holds answers `withdrawn`. (`mo-shallow-then-whole-one-date`.) |
-| `unanswered-alternative-fails` | A missing conflict ancestor makes a lost way look necessary at first judgement, retry and readback. |
 | `publish-past-server-hold` | `publish` passes over a hold whose questions were all the server's. (`mo-server-cut`: `publish A2` before the rerun.) |
+| `cannot-tell-fails` | A claim covered as if nothing were marked, whose judgement with the marks git did not answer, is read as false and gets a `failure` where *Cannot tell is `pending`* gives `pending`. (`alternative-before`, `alternative-held`: a clone's loose object taken out.) |
+| `no-lock` | `publish` and `withdraw` take no lock: a second command in the clone runs beside the first. (`withdraw-inside-publish`, `publish-inside-withdraw`, `withdraw-inside-republish`, `rd4-second-withdraw-stale`, `mo-race`: a withdrawn head stays green.) |
+| `lock-per-worktree` | The lock lies in the git directory of the worktree a call runs in, not in the common one: a call in a linked worktree runs beside one in the clone. (The same-clone between worlds, whose second session works in a linked worktree.) |
+| `lock-posix-record` | The lock is a POSIX record lock (`lockf`): a second call of the same process gets through, and the first call's lock goes when the second closes its descriptor. |
+| `busy-posts` | A `withdraw` that finds the clone busy posts its `failure` before it answers `busy`. |
+| `cannot-tell-publishes` | A claim covered as if nothing were marked, whose judgement with the marks git did not answer, is read as shown: `publish` posts its `success`, `withdraw` keeps the head. (`alternative-before`, `alternative-held`.) |
+| `stop-dropped` | An answer other than `unread` names none of the questions the call left unanswered. (Finding 8; `alternative-before`: the `pending` of a claim that cannot be told names no question.) |
+| `readback-leaves-failure` | `publish`'s step 6, finding a `failure` among H's statuses after its POST (another clone's withdrawal between step 4's read and the POST), answers `unconfirmed` and puts nothing back. (`withdraw-inside-publish-across`, `cut-publish-full`, seed 377.) |
 
 ## 7. Running
 

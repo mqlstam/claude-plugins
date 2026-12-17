@@ -816,8 +816,11 @@ has ended, as its caller would, and the world is compared with the uncut one (th
 run one after the other); across clones, or with a push, the two orders end in different
 worlds and nothing is compared (`run.judge`). `withdraw-inside-republish`,
 `rd4-second-withdraw-stale`, `mo-race` and the same-clone `between` cases are such
-worlds; `publish-reads-marks-once` (section 6) is no fault under the lock and the lock's
-own mutation replaces it.
+worlds, and the lock's mutations (section 6: `no-lock`, `lock-per-worktree`,
+`lock-posix-record`, `busy-posts`) are red on them. Nothing changes a clone's marks or holds
+while a call holds its lock, so a call that reads them once is no fault: the rows
+`publish-reads-marks-once`, `publish-rereads-no-hold` and `since-judged-unconfirmed` are
+gone.
 
 **One observation per head.** `publish` is judged by its newest as it first read it
 (`first`) and last read it (`observed`), at the base its own `compare` gave. `withdraw`
@@ -831,9 +834,18 @@ next call's (finding 5: `check`, `nothing_more`, `blind_heads`).
 head that is no longer its one merge base (`World.passed`) owes no correction: no check
 that asks for one (`held`, `withdrawn-b`, `withdrawn-c`, `kept`) judges it (finding 6).
 
-**Cannot tell is `pending` (`cannot-tell`).** A clone is blind on a commit it holds and
-cannot walk whole at the base it is judged at (`World.lacks`: a shallow or partial clone,
-or an object taken out) while a mark or a hold stands there. `publish` blind posts no
+**Cannot tell is `pending` (`cannot-tell`).** From the world, never from the rule's answer
+(`World.walk`, `Ways.at` with the clone's questions): a way is *shown* when it covers the
+commit with no review of it marked or held and the clone answers every question of it;
+the clone walks the commit *whole* when it answers every question the traversal asks with
+every review read as unmarked and with the marks and holds. A question is answered where
+both whole walks of the count answer there, the clone holds the tree of each commit a way
+is judged at, and git merges each merge of rules 2 and 3 from the clone's objects alone,
+in a store of its own that borrows them. An object no question asks for (an irrelevant
+intermediate tree) unshows nothing and leaves the walk whole. A clone (partial, shallow,
+or with an object taken out) is blind on a commit it holds when no way is shown and it
+cannot walk the rest, while a mark or a hold stands there; with a shown way `published`
+is right, and a claim is false only on a commit walked whole. `publish` blind posts no
 `success` and never answers `published` or `ungoverned`; where its newest as it first read
 it was a `success` the gate can take (`World.takeable`), it answers `pending`, or `held`
 where a hold stands, and a `pending` is the newest as it last read it, unless a failure
@@ -843,7 +855,8 @@ judged, green with a takeable `success`, that the clone holds and cannot walk wh
 a mark or a hold stands when it ends, `pending` as it last read it, and lists it in
 `pending` (`blind_heads`); a failure among its statuses as the call read them is final
 instead, and a head whose request failed or was refused is the next call's. Such heads
-are not *Held* (ii)'s to judge, and `republish` lists none (it is not shown covered).
+are not *Held* (ii)'s to judge, and `republish` lists a pending head the clone cannot walk
+whole only where a way it walks whole shows it (`World.covers_here`).
 The fixed cases are `alternative-*` (the GPT rounds' world: a conflict ancestor's blob
 taken out, the full review of G's tree withdrawn): `before` and `held` are blind with a
 mark standing; the other moments run the withdrawals inside `publish G` in the same
