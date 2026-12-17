@@ -236,11 +236,16 @@ class Recovery(unittest.TestCase):
             for head in (g, h):
                 w.review(head)
                 w.publish(head)
+            inner_answers = []
+
             def inner(*_):
                 with w.server.as_actor("other"):
-                    w.withdraw(g)
+                    inner_answers.append(w.withdraw(g)["outcome"])
             w.server.after_post = inner
-            w.withdraw(h)
+            self.assertEqual(w.withdraw(h)["outcome"], "withdrawn")
+            # One call at a time in a clone: the second answers busy, then runs whole.
+            self.assertEqual(inner_answers, ["busy"])
+            self.assertEqual(w.withdraw(g)["outcome"], "withdrawn")
             for head in (g, h):
                 self.assertEqual(w.server.verdict(head), "failure")
         self.world(run)
@@ -351,7 +356,8 @@ class Recovery(unittest.TestCase):
                     w.server.hold(names.index("statuses") + 1, take)
                     w.publish(g, pull=False)  # the withdrawal inside it, in the same clone, answers busy
                     take()
-                    self.assertEqual(w.publish(g, pull=False)["outcome"], "pending")
+                    # Cannot tell while U's hold stands: the hold's pending.
+                    self.assertEqual(w.publish(g, pull=False)["outcome"], "held")
                 else:
                     w.withdraw(twin)
                 self.assertEqual(w.server.verdict(g), "pending")
@@ -405,7 +411,7 @@ class Recovery(unittest.TestCase):
             w.rule = NeedlessPending
             w.publish(g, pull=False)
 
-        self.assertTrue(any(p.prop == "report" and "pending without" in p.why
+        self.assertTrue(any(p.prop == "cannot-tell" and "answered pending" in p.why
                             for p in _run_world(run).problems))
 
     def test_oracle_counts_the_difference_including_the_merge(self):
@@ -484,8 +490,9 @@ class Recovery(unittest.TestCase):
                     self.assertEqual(w.publish(g, pull=False)["outcome"], "held")
                 elif mode == "unrelated":
                     w.withdraw(twin)
+                    # G's way needs the cut blob; U's hold stands: cannot tell, the hold's pending.
                     answer = w.publish(g, pull=False)
-                    self.assertEqual((answer["outcome"], answer["posted"]), ("refused", False))
+                    self.assertEqual((answer["outcome"], answer["posted"]), ("held", True))
                     return
                 elif mode.startswith("final"):
                     w.withdraw(work if mode == "final" else twin)
@@ -631,8 +638,9 @@ class Recovery(unittest.TestCase):
             w.send(g, branch="topic")
             w.publish(g, pull=False)
             cut = w.remove_object(w.dev, blobs(w.dev, s)["item"])
+            # G's way needs the cut blob and U's hold stands: cannot tell, the hold's pending.
             answer = w.publish(g, pull=False)
-            self.assertEqual((answer["outcome"], answer["posted"]), ("refused", False))
+            self.assertEqual((answer["outcome"], answer["posted"]), ("held", True))
             w.put_back(w.dev, cut)
             self.assertEqual(w.publish(g, pull=False)["outcome"], "published")
         self.world(run)
@@ -770,9 +778,13 @@ class Observation(unittest.TestCase):
                 w.publish(g)
                 cut = w.remove_object(w.dev, o)
                 w.withdraw(target)
-                self.assertEqual(w.server.verdict(g), "pending" if related else "success")
+                # Unrelated too: G's way runs through O, and a mark stands (*Cannot tell*).
+                self.assertEqual(w.server.verdict(g), "pending")
                 w.put_back(w.dev, cut)
-                w.withdraw(target)
+                result = w.withdraw(target)
+                if not related:
+                    self.assertIn(g, result["republish"])
+                    self.assertEqual(w.publish(g, pull=False)["outcome"], "published")
                 self.assertEqual(w.server.verdict(g), "failure" if related else "success")
             with self.subTest(related=related):
                 self.world(run)
@@ -805,10 +817,13 @@ class Observation(unittest.TestCase):
                 w.reorder = reorder
                 s, _, _, g = self.integration(w, hold_first=True, substitute=True)
                 self.assertEqual(w.publish(g, pull=False)["outcome"], "published")
-                w.remove_object(w.dev, blobs(w.dev, s)["item"])
+                cut = w.remove_object(w.dev, blobs(w.dev, s)["item"])
+                # The substitute's way is not walked whole while the hold stands: its pending.
                 answer = w.publish(g, pull=False)
-                self.assertEqual((answer["outcome"], answer["posted"]), ("refused", False))
-                self.assertEqual(w.server.verdict(g), "success")
+                self.assertEqual((answer["outcome"], answer["posted"]), ("held", True))
+                self.assertEqual(w.server.verdict(g), "pending")
+                w.put_back(w.dev, cut)
+                self.assertEqual(w.publish(g, pull=False)["outcome"], "published")
             with self.subTest(reorder=reorder):
                 self.world(run, seed=17)
 
@@ -1028,12 +1043,16 @@ class EvidenceBoundary(unittest.TestCase):
                         self.assertEqual(w.publish(t, pull=False)["outcome"], "held")
                     else:
                         w.withdraw(x)
-                    self.assertEqual(w.server.verdict(t), "success" if action == "unrelated" else "pending")
+                    # Unrelated too: no way walked whole while X's mark stands (*Cannot tell*).
+                    self.assertEqual(w.server.verdict(t), "pending")
                     w.put_back(w.dev, cut)
                     if action == "hold":
                         self.assertEqual(w.publish(t, pull=False)["outcome"], "held")
                     else:
-                        w.withdraw(x)
+                        result = w.withdraw(x)
+                        if action == "unrelated":
+                            self.assertIn(t, result["republish"])
+                            self.assertEqual(w.publish(t, pull=False)["outcome"], "published")
                         self.assertEqual(w.server.verdict(t), "success" if action == "unrelated" else "failure")
                 with self.subTest(kind=kind, action=action):
                     self.world(run, seed=17)
@@ -1058,9 +1077,13 @@ class EvidenceBoundary(unittest.TestCase):
                     w.publish(g)
                     cut = w.remove_object(w.dev, q if missing == "commit" else blobs(w.dev, s)["item"])
                     w.withdraw(f)
-                    self.assertEqual(w.server.verdict(g), "success" if substitute else "pending")
+                    # The substitute's way is not walked whole either while F's mark stands.
+                    self.assertEqual(w.server.verdict(g), "pending")
                     w.put_back(w.dev, cut)
-                    w.withdraw(f)
+                    result = w.withdraw(f)
+                    if substitute:
+                        self.assertIn(g, result["republish"])
+                        self.assertEqual(w.publish(g, pull=False)["outcome"], "published")
                     self.assertEqual(w.server.verdict(g), "success" if substitute else "failure")
                 with self.subTest(missing=missing, substitute=substitute):
                     self.world(run)
@@ -1111,8 +1134,10 @@ class EvidenceBoundary(unittest.TestCase):
                         w.publish(g, pull=False)  # the withdrawal inside it, in the same clone, answers busy
                         w.server.after_post = None
                         take()
-                        self.assertEqual(w.publish(g, pull=False)["outcome"], "pending")
-                    self.assertEqual(w.server.newest(g)["description"], vv.RECOVERY_DESCRIPTION)
+                        self.assertEqual(w.publish(g, pull=False)["outcome"], "held")
+                    # Cannot tell while the first hold stands: that hold's pending.
+                    hold = next(iter(w.holds(w.dev)))
+                    self.assertEqual(w.server.newest(g)["description"], vv._pending_description(hold))
                     w.put_back(w.dev, cut)
                     self.assertEqual(w.publish(g, pull=False)["outcome"], "published")
                 with self.subTest(route=route, reorder=reorder):
@@ -1210,9 +1235,9 @@ class MissingCommit(unittest.TestCase):
                 if route == "open":
                     self.assertIn(g, w.withdraw(x)["pending"])
                 else:
-                    self.assertEqual(w.publish(g, pull=False)["outcome"],
-                                     "refused" if route == "unrelated" else "held")
-                self.assertEqual(w.server.verdict(g), "success" if route == "unrelated" else "pending")
+                    # Unrelated too: G's way needs W and a hold stands (*Cannot tell*).
+                    self.assertEqual(w.publish(g, pull=False)["outcome"], "held")
+                self.assertEqual(w.server.verdict(g), "pending")
                 w.put_back(w.dev, cut)
                 if route == "open":
                     self.assertIn(g, w.withdraw(x)["failed"])
@@ -1240,9 +1265,10 @@ class MissingCommit(unittest.TestCase):
                 else:
                     w.server.put(g, "success", "other", vv.target_url(w.server.name, b, g))
                 cut = w.remove_object(w.dev, q)
+                # Wrong too: the merge base is not walked without Q, and a hold stands.
                 answer = w.publish(g, pull=False)
-                self.assertEqual(answer["outcome"], "held" if held == "right" else "refused")
-                self.assertEqual(w.server.verdict(g), "pending" if held == "right" else "success")
+                self.assertEqual(answer["outcome"], "held")
+                self.assertEqual(w.server.verdict(g), "pending")
                 w.put_back(w.dev, cut)
                 self.assertEqual(w.publish(g, pull=False)["outcome"],
                                  "held" if held == "right" else "published")
@@ -1272,15 +1298,16 @@ class MissingCommit(unittest.TestCase):
                 x = commit(w.dev, "X", tree(w.dev, work), s)
                 w.send(x)
                 w.publish(g, pull=False)
-                self.stop(w, b)
+                u = self.stop(w, b)
                 if opened:
                     w.server.add_pull(g)
                 cut = w.remove_object(w.dev, work)
                 w.withdraw(x)
+                # Not walked whole, so not false yet; U's hold stands: its pending.
                 if opened:
-                    self.assertEqual(w.server.newest(g)["description"], vv.RECOVERY_DESCRIPTION)
+                    self.assertEqual(w.server.newest(g)["description"], vv._pending_description(u))
                 else:
-                    self.assertEqual(w.publish(g, pull=False)["outcome"], "refused")
+                    self.assertEqual(w.publish(g, pull=False)["outcome"], "held")
                 w.put_back(w.dev, cut)
                 self.assertEqual(w.publish(g, pull=False)["outcome"], "withdrawn")
             with self.subTest(opened=opened):
@@ -1358,10 +1385,13 @@ class ObservationCut(unittest.TestCase):
             self.stop(w, b)
             w.review(g)
             w.publish(g, pull=False)
-            w.remove_object(w.dev, work)
+            cut = w.remove_object(w.dev, work)
+            # G's base is not verified without W, and the hold stands: cannot tell.
             answer = w.publish(g, pull=False)
-            self.assertEqual(answer["outcome"], "refused", answer)
-            self.assertEqual(w.server.verdict(g), "success")
+            self.assertEqual(answer["outcome"], "held", answer)
+            self.assertEqual(w.server.verdict(g), "pending")
+            w.put_back(w.dev, cut)
+            self.assertEqual(w.publish(g, pull=False)["outcome"], "published")
         self.world(run)
 
     def contest(self, w, head, base):
@@ -1397,7 +1427,9 @@ class ObservationCut(unittest.TestCase):
                 w.remove_object(w.dev, u)
                 w.remove_object(w.dev, work)
                 w.withdraw(u)
-                self.assertEqual(w.server.verdict(g), "success" if urls else "failure")
+                # G cannot be told while U's hold stands: its pending shows the failure under
+                # it, which is final (*Final*), whatever the listing gave.
+                self.assertEqual(w.server.verdict(g), "failure")
             with self.subTest(urls=urls):
                 self.world(run)
 
