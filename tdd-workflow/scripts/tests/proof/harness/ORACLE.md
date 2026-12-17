@@ -870,10 +870,80 @@ where `withdraw` wrote a hold, where the outcome is `incomplete`, `unread` or `p
 and where `withdraw` gave a blind head `pending`, whatever stronger outcome stands beside
 it (finding 8).
 
+## Added for the read of 0378cc0 (F3, F8-F10, F12; the directory lock, F2)
+
+**Whole is the walk with the marks (F8).** `World.walk` answers six things: a way shown
+(it covers the commit with no review marked or held, walked whole); whether that walk,
+with the marks and the holds, is whole; whether the walk with the marks, the holds lifted,
+is whole (the walk that tells `held` from `false`) and whether it finds a way; whether one
+way covers it as if nothing were marked (that way walked whole; the rest of that walk need
+not be); and whether that unmarked walk is whole too. The clone tells the commit when a
+way is shown, or the walk with the marks finds a way (held), or that walk is whole and
+either a way covers it as if unmarked (false) or the unmarked walk is whole (nothing here
+covers it); otherwise it cannot tell (`Walk.told`). A first form walked "whole" with the
+holds masked as well, and so read a clone that tells `held` as blind (`alternative-held`).
+0378cc0 asked the unmarked walk to be whole as well, which made a clone that can tell a
+false claim (one way covers it as if unmarked, and some other way it cannot walk) blind.
+Marks and holds are those that stood as the call read the clone (INTERFACE e73,
+`World.held_as_read`): a hold the call itself ends counts.
+
+**An answer keeps its stop, widened (F9).** Wherever no way the clone walks shows a commit
+the call judged, and its walk with the marks and holds meets an object the clone lacks, or
+the clone cannot tell the commit (`Walk.asks`), the answer names a question, whatever its
+outcome, `refused` and `held` included: for `publish`, the commit at the base its
+`compare` gave; for `withdraw`, each open head it compared (`blind_heads`). A `held` whose
+walk with the holds lifted is whole still names what the walk with them did not get
+answered. Such a `held` stands where the cover may need a held review (What is refused,
+`World.may_need_held`): no way the clone walks shows the commit, its walk with the holds
+meets an object the clone lacks, and the walk with them lifted finds a way; the complete
+graph's cover need not need it. `held-asks` is the world: G, a resolved conflict merge,
+has a twin H whose full review a stopped `withdraw H` holds, and an integration way read
+after the hold, which needs a blob taken out. The cure's own walk is not the oracle's: the
+refusal that names the question its cure met is held by the unit witness
+`test_proof_witnesses.CureQuestionWitnessTest` (the builder's world).
+
+**Objects that change inside a call (F4, F10).** Section 1: git may answer one question
+of a call and not another (the lock holds the plugin's commands, not git's).
+`World.move_inside` arms a change for the next command: an object the case took out comes
+back (`back`), or one it holds goes (`out`), before the call's n-th git process of one
+verb, at `bounded.run`, the rule's port to git (the world wraps it for that call alone),
+or before its n-th request to the server. The world picks the object and the n-th process
+or request; it never reads the rule's code or its state. Uncut, the call runs with no
+change and counts them (`trace`); each rebuild makes the change before one of them, and
+the rebuild that turns red is built once more and judged with the objects as they were
+before the change (`objects_before`): an answer is right when it is right in either state,
+since the rule may have asked every question before the change or after it (`run.judge`).
+Both judgements, where both are red, are its reds. The world's own change of the object's
+file is no write of the call (`writes`). The fixed cases `objects-{git,request}-{back,out}`
+put F4's world under it: G, the resolution of a conflict merge of S2 into W, covered by
+W's full review and G's integration review; X withdrawn; S1's `item`, the blob git's merge
+of W and S2 needs, moved. With the blob back before the second merge, the walk with the
+marks shows G after the live walk could not: G is shown, never failed (the mutation of
+F4's old branch is red there). The request hook cannot reach that moment: `_judge_claim`
+makes no request between its walks.
+
+**Held (iii), released (F3, F12).** A whole `withdraw` judges each open head whose newest,
+as it read it, is its own hold's `pending` (`released_heads`): where the clone cannot
+tell it, the fetch's `pending`, listed in `pending`; covered here, it is
+`republish`'s; covered as if unmarked and not with the marks, `failure`; held up by a
+standing hold of another commit, that hold's `pending`, not released; else not this
+clone's to judge, the `pending` `withdrawal of <c12> complete: publish <h12> again where it
+was published` (`oracle.released_pending`), listed in `released`, which lists exactly
+those. Every `withdraw` answer has a `released` list, empty while its hold stands (a whole call that ends `unread` or `unconfirmed` after removing it may have released some).
+`hold-released` (Y, another clone's head fetched into the cut clone, released after
+the history comes back) and `hold-held-on` (X held on by a second hold, W's, when H's
+withdrawal completes) are the worlds.
+
+**The lock is the directory's (F2).** A call that finds the lock held while the world
+has removed its label (`World.remove_label`, `withdraw-inside-publish-unlabelled`) still
+answers `busy`; its `reason` then names the holder as unknown, so the oracle asks for the
+holder's pid and command only where the label stood. The oracle reads nothing from the
+label.
+
 **macOS, one case per reason (the orchestrator, 2026-12-17).** The macOS unit job sets
 `TDD_WORKFLOW_SYSTEM_ONLY=1` (one step, on macOS alone; `SystemOnlyTest` holds, where
-the tests run, that Linux has no such variable and macOS has it) and judges only
-`cases.SYSTEM` there; Linux judges every case. `SYSTEM` keeps one case for each way the
+the tests run, that Linux has no such variable and macOS under GitHub Actions has it) and
+judges only `cases.SYSTEM` there; Linux, and a developer's Mac, judge every case. `SYSTEM` keeps one case for each way the
 system decides: the file system (real paths, symbolic links, worktree and bare layouts, a
 checkout's files, a file written at a kill), the machine's identity, and each kind of
 answer the runner's own git gives from what a clone holds (a shallow boundary, a shallow

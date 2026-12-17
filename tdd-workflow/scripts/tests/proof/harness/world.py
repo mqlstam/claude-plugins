@@ -9,14 +9,15 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from oracle import (KINDS, PROPERTIES, Facts, Red, Review, Ways, answered_posts, contested,
                     described, explain, final, given_failure, hold_cure, hold_pending, landing,
                     posts_of, published_where, put_back_refused, refused_first, refused_report,
-                    rejected_left_out, shown, status_key, unconfirmed_holds)
+                    rejected_left_out, released_pending, shown, status_key,
+                    unconfirmed_holds)
 from server import (REFUSALS, NotFound, Refused, Server, Unread, between, blobs, exists, git,
                     invoke, merge, tree)
 
@@ -89,6 +90,15 @@ def cuts(methods, seed):
                  else ("unanswered",))
         result.extend((method, seen[method], mode) for mode in modes)
     return result
+
+
+def git_verb(argv):
+    """The verb of a git command line: its first word after git's own options."""
+    rest = list(argv[1:])
+    while rest and rest[0].startswith("-"):
+        if rest.pop(0) in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") and rest:
+            rest.pop(0)
+    return rest[0] if rest else None
 
 
 def git_dir(clone):
@@ -202,9 +212,29 @@ def killed_at(root, number):
         KILL.update(previous)
 
 
+class Walk(namedtuple("Walk", "shown live_whole whole marks_way free_way free_whole")):
+    """How a clone walks a commit at a base (`World.walk`). It tells the claim when a way
+    shows it (no review of it marked or held), or the walk with the marks (the holds lifted,
+    as `held` is judged) finds a way (held), or that walk is whole and either a way covers
+    it as if nothing were marked (false) or the unmarked walk is whole too (nothing here
+    covers it). Otherwise it cannot tell (section 1, Cannot tell is `pending`)."""
+
+    @property
+    def told(self):
+        return self.shown or self.marks_way or (self.whole and (self.free_way
+                                                                or self.free_whole))
+
+    @property
+    def asks(self):
+        """Section 1, An answer keeps its stop (the read of 0378cc0, F9): no way shows it,
+        and the walk with the marks and holds met an object the clone lacks, or the clone
+        cannot tell it: an answer on this commit names a question, whatever its outcome."""
+        return not self.shown and (not self.live_whole or not self.told)
+
+
 class World:
     def __init__(self, root, seed, rule, reader_shift=0, cut=None, label=None, cure=None,
-                 verdict=None, reorder=False):
+                 verdict=None, reorder=False, objects_before=False):
         self.root, self.seed = root, seed
         self.rand = random.Random(seed)
         # The world's name (a seed or a fixed case's): what the draws made apart from the
@@ -264,6 +294,9 @@ class World:
         # by the real path of its common git directory, and how many calls answered `busy`.
         self.running = {}
         self.busy_answers = 0
+        # The clones whose lock label the world removed while a command held the lock
+        # (`remove_label`): a `busy` there names the holder as unknown.
+        self.unlabelled = set()
         # Section 1, One observation per head: while a `withdraw` is judged, each head's last
         # `compare` of that call, as (base, the tip it answered against).
         self.compared = {}
@@ -288,6 +321,12 @@ class World:
         # The objects `remove_object` took out of a clone and `put_back` has not restored:
         # only then can a clone that is neither partial nor shallow lack one (`lacks`).
         self.taken_out = set()
+        # The class that changes a clone's objects inside a call (`move_inside`): the change
+        # armed for the next command, and, in the rebuild that judges the answer with the
+        # objects as they were before the change (`objects_before`), the change undone when
+        # the call has ended.
+        self.moving = None
+        self.objects_before = objects_before
         self.last_command = None
         # The kill class: the write the next `withdraw` is killed before (attempt), and how
         # many writes of markers and holds the last `withdraw` made.
@@ -421,6 +460,100 @@ class World:
             raise RuntimeError(f"the object {oid} was not put back")
         self.taken_out.discard(oid)
         self.mark("object-restored")
+
+    def move_inside(self, repo, removed, hook, direction):
+        """Section 1, Cannot tell is `pending`: "git may answer differently within one call"
+        (the lock holds the plugin's commands, not git's). The class that changes the
+        clone's objects inside the next command: `removed` is what `remove_object` returned,
+        and `direction` says whether the object comes `back` inside the call (taken out now)
+        or goes `out` (put back now, so that inside the call only its one loose file goes).
+        `hook` is where: `request`, before the call's n-th request to the server (`server`
+        is the rule's port to GitHub), or a git verb, before the call's n-th git process of
+        that verb, at `bounded.run`, the rule's port to git. The world picks the object and
+        the n-th request or process; it never reads the rule's code or its state. Uncut, the
+        call runs with no change and its requests or processes of the verb are counted
+        (`trace`); each rebuild makes the change before one of them (self.cut is
+        ("objects", n, "<hook> <direction>")), and is judged twice: with the objects as the
+        call left them and, in a rebuild of its own, as they were before the change. An
+        answer right in either is right (run.judge): the rule may have asked every
+        question it asked before the change, or after it."""
+        if direction == "out":
+            self.put_back(repo, removed)
+        elif self.in_clone(repo, removed[1]):
+            raise RuntimeError(f"the object {removed[1]} is in the clone: take it out first")
+        self.moving = dict(repo=repo, removed=removed, hook=hook, direction=direction)
+
+    @contextmanager
+    def moved(self, exempt):
+        """The change `move_inside` armed, made inside the call this wraps (`ask`); the
+        path of the object's file goes into `exempt`, the world's own write."""
+        move, self.moving = self.moving, None
+        if move is None:
+            yield
+            return
+        repo, (path, oid, data), hook = move["repo"], move["removed"], move["hook"]
+        exempt.add(os.path.relpath(path, git_dir(self.home[repo])))
+        back = move["direction"] == "back"
+        cut = self.cut if self.cut and self.cut[0] == "objects" else None
+        made = []
+
+        def change(undo=False):
+            if back != undo:
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(data)
+                self.taken_out.discard(oid)
+            else:
+                path.unlink()
+                self.taken_out.add(oid)
+            if not undo:
+                made.append(hook)
+                self.mark(f"objects-{move['direction']}-at-{'request' if hook == 'request' else 'git'}")
+
+        actor, asked = self.server.actor, len(self.server.requests)
+        port = self.rule.bounded
+        run, counted = port.run, [0]
+
+        def git_process(argv, *args, **kwargs):
+            if argv[:1] == ["git"] and git_verb(argv) == hook:
+                counted[0] += 1
+                if cut and counted[0] == cut[1]:
+                    change()
+            return run(argv, *args, **kwargs)
+
+        if hook == "request":
+            if cut:
+                self.server.hold(cut[1], change)
+        else:
+            port.run = git_process
+        try:
+            yield
+        finally:
+            port.run = run
+        if hook == "request":
+            counted[0] = sum(1 for who, _ in self.server.requests[asked:] if who == actor)
+        if cut:
+            if not made:
+                self.server.holds = [h for h in self.server.holds if h[2] is not change]
+                raise RuntimeError(f"the call made no {hook} #{cut[1]}: the change never came")
+            if self.objects_before:
+                change(undo=True)
+        else:
+            self.trace = [("objects", n, f"{hook} {move['direction']}")
+                          for n in range(1, counted[0] + 1)]
+        self.subject = "objects"
+
+    def remove_label(self, repo):
+        """Section 2: the lock's label (`verify-verdict.lock` in the clone's common git
+        directory), removed by hand or by a tool that tidies up, while a command may hold
+        the lock. The lock is the directory's, so a call made then still answers `busy`;
+        with the label gone it names the holder as unknown."""
+        key = self.place(repo)[1]
+        label = os.path.join(key, LOCK)
+        if os.path.exists(label):
+            os.unlink(label)
+            self.mark("label-removed")
+        if self.running.get(key):
+            self.unlabelled.add(key)
 
     def clone(self, *options):
         dest = self.root / f"reader{len(self.clones)}"
@@ -829,8 +962,9 @@ class World:
         asked, posted = len(self.server.requests), len(self.server.status_events)
         if locking and not holder:
             self.running[key] = command
+        exempt = set()
         try:
-            with self.caller():
+            with self.caller(), self.moved(exempt):
                 answer = getattr(self.rule, command)(str(repo), *args, **kwargs)
         except Exception as exc:
             # The server's errors, and the rule's own `Unanswered` (a question git did not
@@ -848,6 +982,7 @@ class World:
         finally:
             if locking and not holder:
                 del self.running[key]
+                self.unlabelled.discard(key)
         after = self.snapshot(repo)
         self.keeps_stop(command, repo, answer, self.server.status_events[posted:], before, after)
         if locking and answer.get("outcome") == "busy":
@@ -862,8 +997,9 @@ class World:
                          f"{len(self.server.requests) - asked} request(s) to the server, "
                          f"{len(self.server.status_events) - posted} status event(s) and "
                          "changing its git directory", "lock")
-            elif not (str(os.getpid()) in (answer.get("reason") or "")
-                      and holder in (answer.get("reason") or "")):
+            elif key not in self.unlabelled and not (
+                    str(os.getpid()) in (answer.get("reason") or "")
+                    and holder in (answer.get("reason") or "")):
                 self.red(f"{command} answered busy without naming the holder ({holder}, pid "
                          f"{os.getpid()}): {answer.get('reason')!r}", "lock")
             # Section 1, Held (iv): every answer in the clone names its standing holds.
@@ -881,8 +1017,9 @@ class World:
         def own(path):
             return os.path.dirname(path) == "verify-reviews" and path.endswith(FINAL)
 
-        # Section 2: the lock file, the one other file a call may write in the git dir.
-        added, gone = added - {LOCK}, gone - {LOCK}
+        # Section 2: the lock file, the one other file a call may write in the git dir; and
+        # the object the world moved inside the call (`move_inside`).
+        added, gone = added - {LOCK} - exempt, gone - {LOCK} - exempt
 
         if command == "withdraw":
             # Its markers and holds, judged by what withdraw() checks of them.
@@ -894,7 +1031,7 @@ class World:
         # A loose object is named by its content: git freshens one it computes again (an
         # alternate's file gets a new time), which writes nothing.
         wrote = sorted((added - allowed) | {path for path in gone if root / path not in self.removed}
-                       | {path for path in before.keys() & after.keys()
+                       | {path for path in before.keys() & after.keys() - exempt
                           if path != LOCK and before[path] != after[path] and not (
                               path.startswith("objects/")
                               and before[path][::2] == after[path][::2])})
@@ -1034,6 +1171,17 @@ class World:
                     and e.commit == head]
         base = compared[-1] if compared else None
         blind = not missing and self.stands(repo) and self.blind(repo, head, base)
+        # Section 1, An answer keeps its stop (the read of 0378cc0, F9): where the clone's own
+        # walk of the commit, at the base the call's `compare` gave, shows no way and meets
+        # an object the clone lacks, or cannot tell it, the answer names a question,
+        # whatever its outcome, `refused` and `held` included.
+        if (base and not missing and answer["outcome"] != "raised"
+                and not answer.get("unanswered")
+                and self.asks(repo, head, base)):
+            self.red(f"publish {head[:10]} ({answer['outcome']}) named no question unanswered, "
+                     f"yet no way {self.home[repo].name} walks shows it at {base[:10]} and "
+                     f"its walk with the marks and holds is not whole, or cannot tell it",
+                     "keeps-stop")
         self.pendings(repo, "publish", head, events, actor, holds_before | set(self.holds(repo)),
                       blind={head} if blind else set())
         self.cannot_tell(repo, head, answer, events, actor, before, first, observed, blind, base)
@@ -1343,7 +1491,8 @@ class World:
             # section 4, `pending`); `withdrawn` comes before it where both hold.
             if withdrawn:
                 yield "report", "answered held where withdrawn holds, which comes before it"
-            elif not (self.needs_held(repo, head) or (blind and self.holds(repo))):
+            elif not (self.needs_held(repo, head) or (blind and self.holds(repo))
+                      or self.may_need_held(repo, head)):
                 yield "what-is-refused", ("answered held, yet no standing hold in this clone "
                                           "lists a review its cover needs")
 
@@ -1377,33 +1526,50 @@ class World:
         """Section 1, The invariant: whether a mark or a hold stands in the clone."""
         return bool(self.markers(repo) or self.holds(repo))
 
-    def blind(self, repo, head, base=None):
+    def blind(self, repo, head, base=None, held=None):
         """Section 1, Cannot tell is `pending`: the clone holds the commit, no way it walks
-        whole shows it with no review of it marked or held there, and it cannot walk the
-        rest (`walk`), at `base` (each merge base R names, where none is given)."""
+        whole shows it with no review of it marked or held there (`held`: what the holds
+        list as the call read the clone, `held_as_read`; else as they stand now), and it
+        cannot walk the rest (`walk`), at `base` (each merge base R names, where none is
+        given)."""
         if not self.in_clone(repo, head) or self.cut_kind(repo) is None:
             return False
         bases = [base] if base else git(self.remote, "merge-base", "--all", self.server.tip,
                                         head).split()
-        gone = self.markers(repo) | self.held(repo)
-        return any(self.walk(repo, head, b, gone) == (False, False) for b in bases)
+        held = self.held(repo) if held is None else held
+        return any(not self.walk(repo, head, b, self.markers(repo), held).told for b in bases)
 
-    def walk(self, repo, head, base, gone):
+    def asks(self, repo, head, base=None, held=None):
+        """Section 1, An answer keeps its stop (F9): whether an answer on `head` at `base`
+        (each merge base R names, where none is given) names a question, from this clone's
+        own walk (`Walk.asks`), with the holds as the call read them (`held`)."""
+        if not self.in_clone(repo, head) or self.cut_kind(repo) is None:
+            return False
+        bases = [base] if base else git(self.remote, "merge-base", "--all", self.server.tip,
+                                        head).split()
+        held = self.held(repo) if held is None else held
+        return any(self.walk(repo, head, b, self.markers(repo), held).asks for b in bases)
+
+    def walk(self, repo, head, base, marks, held=()):
         """Section 1, Cannot tell is `pending`, from the world (`Ways.at`), never from the
-        rule's answer: (shown, whole) for `head` at `base` in this clone. `shown`: one way
-        covers it with no review of `gone` (the clone's marks and holds) that the clone walks
-        whole. `whole`: the clone walks the commit whole: every question the traversal asks,
-        with every review read as unmarked and with `gone` marked, is answered from its
-        objects alone. A question is answered where both whole walks of the count answer
+        rule's answer: how this clone walks `head` at `base` (`Walk`). `shown`: one way
+        covers it with no review of `marks` or `held` (the clone's marks and what its holds
+        list) and the clone walks that way whole; `live_whole`: that walk, with the marks
+        and the holds, is whole. `whole`: the walk with `marks` marked and
+        the holds lifted, which tells `held` from `false`, is whole, every question it asks
+        answered from the clone's objects alone ("whole" is the walk with the marks: the
+        read of 0378cc0, F8); `marks_way`: that walk finds a way. `free_way`: one way covers
+        it with every review read as unmarked, walked whole (the rest of that walk need not
+        be); `free_whole`: that walk is whole too. A question is answered where both whole walks of the count answer
         (`count_here`), the clone holds the tree of each commit a way is judged at, and git
         merges each merge of rules 2 and 3 from the clone's objects alone, in a store of its
         own that borrows them (a result it writes is never one the clone holds). An object
         missing where no question asks for it unshows nothing and leaves the walk whole."""
         if self.count_here(repo, base, head) is None:
-            return False, False
+            return Walk(False, False, False, False, False, False)
         clone = self.home[repo]
         ways = self.ways_of(self.place(repo))
-        known, asked = {}, []
+        known = {}
 
         def holds(oid):
             if oid not in known:
@@ -1428,26 +1594,38 @@ class World:
             def visit(commit, origin):
                 return holds(self.facts.tree(commit)) and holds(self.facts.tree(origin))
 
-            def asks(answer):
+            def whole(live):
                 # The whole traversal goes on as the world's graph has it; what the clone
                 # could not answer on the way is kept.
-                def question(*args):
-                    asked.append(answer(*args))
-                    return True
-                return question
+                asked = []
 
-            shown = ways.at(head, base, ways.mask(gone), can_merge=merges, can_visit=visit)[0]
-            for live in (ways.mask(()), ways.mask(gone)):
+                def asks(answer):
+                    def question(*args):
+                        asked.append(answer(*args))
+                        return True
+                    return question
+
                 ways.at(head, base, live, can_merge=asks(merges), can_visit=asks(visit))
-        return shown, all(asked)
+                return all(asked)
+
+            return Walk(
+                shown=ways.at(head, base, ways.mask(set(marks) | set(held)),
+                              can_merge=merges, can_visit=visit)[0],
+                live_whole=whole(ways.mask(set(marks) | set(held))),
+                whole=whole(ways.mask(marks)),
+                marks_way=ways.at(head, base, ways.mask(marks), can_merge=merges,
+                                  can_visit=visit)[0],
+                free_way=ways.at(head, base, ways.mask(()), can_merge=merges,
+                                 can_visit=visit)[0],
+                free_whole=whole(ways.mask(())))
 
     def covers_here(self, repo, head, base, gone):
         """Whether this clone shows `head` covered at `base` with `gone` marked: by its ways
         where it walks the commit whole, else by a way it walks whole (`walk`)."""
         if self.cut_kind(repo) is None:
             return self.covering(repo, head, base, gone)[0]
-        shown, whole = self.walk(repo, head, base, gone)
-        return self.covering(repo, head, base, gone)[0] if whole else shown
+        walk = self.walk(repo, head, base, gone)
+        return self.covering(repo, head, base, gone)[0] if walk.whole else walk.shown
 
     def cannot_tell(self, repo, head, answer, events, actor, before, first, observed, blind,
                     base):
@@ -1510,6 +1688,18 @@ class World:
             return False
         marks = self.markers(repo)
         return self.necessary(repo, head, base, held, prior=marks)
+
+    def may_need_held(self, repo, head):
+        """Section 1, What is refused: a cover that may need a held review, where the clone
+        cannot walk it (the read of 0378cc0, F9): no way the clone walks shows the commit at
+        the merge base R names, its walk with the marks and the holds meets an object the
+        clone lacks, and its walk with the holds lifted finds a way."""
+        base = self.one_base(head)
+        held = self.held(repo)
+        if base is None or not held or not self.in_clone(repo, head):
+            return False
+        walk = self.walk(repo, head, base, self.markers(repo), held)
+        return not walk.shown and not walk.live_whole and walk.marks_way
 
     def held_success(self, repo, head, answer, events, actor, observed):
         """Section 1, Held (i): `publish` in a clone where a hold stands never ends with
@@ -1799,6 +1989,21 @@ class World:
             found[path.name[:-len(".hold.json")]] = data if isinstance(data, dict) else None
         return found
 
+    def held_as_read(self, repo, before):
+        """Section 1, Cannot tell, "stands as the call read the clone" (INTERFACE e73): every
+        review a hold lists that stood when the call read the clone (`before`: each hold's
+        bytes then, by commit; a hold the call itself ends counts, since it judges before
+        it removes it) or stands now."""
+        found = set(self.held(repo))
+        for data in before.values():
+            try:
+                parsed = json.loads(data)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                found.update(r for r in parsed.get("reviews") or () if isinstance(r, str))
+        return found
+
     def held(self, repo):
         """Section 1, Held: every review a standing hold in the clone lists."""
         return {rid for data in self.holds(repo).values() if data
@@ -1864,6 +2069,9 @@ class World:
         for e in events:
             if e.actor != actor or e.action != "post" or e.state != "pending":
                 continue
+            if command == "withdraw" and e.status["description"] == released_pending(
+                    head, e.commit):
+                continue  # Held (iii): judged by `released_heads`
             if e.status["description"] == RECOVERY:
                 if e.commit not in blind:
                     self.red(f"{command} {head[:10]} posted the fetch's pending on "
@@ -2105,6 +2313,7 @@ class World:
             elif event.commit not in own_failure and i < (last_at(event.commit) or 0):
                 independent.add(event.commit)
         stops, blind = self.blind_heads(repo, head, answer, events, actor, seen, last,
+                                        holds_before,
                                         independent)
         self.pendings(repo, "withdraw", head, events, actor,
                       set(holds_before) | set(self.holds(repo)), blind=blind)
@@ -2260,7 +2469,8 @@ class World:
         self.compared = compared_before
         return answer
 
-    def blind_heads(self, repo, head, answer, events, actor, seen, last, independent):
+    def blind_heads(self, repo, head, answer, events, actor, seen, last, before,
+                    independent):
         """Section 1, Cannot tell is `pending`, for one `withdraw`: each open head the call
         judged (its list showed it or it read the head's statuses: `last`), other than the
         named commit, green with a `success` the gate can take as the call read it (`seen`),
@@ -2269,21 +2479,39 @@ class World:
         it, never `failure` and never `success`, and listed in the answer's `pending`; a
         `failure` among its statuses as the call read them, or another poster's before its
         last read of it (`independent`), is final there instead (*Final*).
-        A head whose request of the call failed or was refused is the next call's. Returns
-        those heads, and every head the call judged green that the clone cannot walk whole
-        while a mark or a hold stands, the gate able to take its `success` or not: the
-        heads the fetch's `pending` may go on."""
-        if answer["outcome"] == "raised" or not self.stands(repo):
+        A head whose request of the call failed or was refused is the next call's. Marks
+        and holds stand as the call read the clone (INTERFACE e73: `before`, each hold's
+        bytes then; a hold the call itself ends counts). Returns those heads, and every head
+        the call judged green that the clone cannot walk whole while a mark or a hold
+        stands, the gate able to take its `success` or not, and every head it read with
+        such a hold's `pending` that the clone cannot tell or no longer holds (Held (iii),
+        judged in `released_heads`): the heads the fetch's `pending` may go on."""
+        if answer["outcome"] == "raised" or not (self.stands(repo) or before):
             return set(), set()
-        found, blind = set(), set()
+        held = self.held_as_read(repo, before)
+        holds_pending = {hold_pending(commit_id) for commit_id in before}
+        found, blind, asking = set(), set(), set()
         for pull in self.server.open():
             other = pull["head"]
             status = newest_verdict(seen.get(other, []))
-            if (other == head or other not in last or status.get("state") != "success"
-                    or other in self.rewritten or not self.in_clone(repo, other)):
+            if other == head or other not in last or other in self.rewritten:
+                continue
+            if (status.get("state") == "pending"
+                    and status.get("description") in holds_pending):
+                judged = self.judged_open(other, seen)
+                if not self.in_clone(repo, other) or (
+                        judged and not judged[1].conflict
+                        and self.blind(repo, other, judged[0], held)):
+                    blind.add(other)
+                continue
+            if status.get("state") != "success" or not self.in_clone(repo, other):
                 continue
             judged = self.judged_open(other, seen)
-            if judged is None or judged[1].conflict or not self.blind(repo, other, judged[0]):
+            if judged is None or judged[1].conflict:
+                continue
+            if other in self.compared and self.asks(repo, other, judged[0], held):
+                asking.add(other)
+            if not self.blind(repo, other, judged[0], held):
                 continue
             blind.add(other)
             if (not self.takeable(other, status, self.compared.get(other, (None,))[0])
@@ -2304,9 +2532,15 @@ class World:
             if other not in (answer.get("pending") or ()):
                 self.red(f"withdraw {head[:10]} ({answer['outcome']}) did not list "
                          f"{other[:10]} in pending, which it cannot walk whole", "cannot-tell")
-        if found and not answer.get("unanswered"):
-            self.red(f"withdraw {head[:10]} ({answer['outcome']}) gave pending to "
-                     f"{[c[:10] for c in sorted(found)]}, which {self.home[repo].name} cannot "
+        # Section 1, An answer keeps its stop (the read of 0378cc0, F9): each head the call
+        # judged (its own `compare` of it) that no way the clone walks shows, where its walk
+        # with the marks and holds meets an object the clone lacks or it cannot tell the
+        # head (`Walk.asks`), names a question in the answer, whatever its outcome and
+        # whatever the head got.
+        asked = found | asking | {other for other in blind if other in self.compared}
+        if asked and not answer.get("unanswered"):
+            self.red(f"withdraw {head[:10]} ({answer['outcome']}) judged "
+                     f"{[c[:10] for c in sorted(asked)]}, which {self.home[repo].name} cannot "
                      "walk whole, and named no question unanswered", "keeps-stop")
         return found, blind
 
@@ -2393,7 +2627,9 @@ class World:
         if after and (stands or stopped or outcome in ("incomplete", "unread", "unconfirmed")):
             self.held_heads(repo, head, outcome, events, actor, seen, last, independent,
                             interrupted | stops)
-        given = {e.commit for e in answered_posts(events, actor) if e.state == "pending"}
+        # A head released (Held (iii)) is listed in `released`, not in `pending`.
+        given = {e.commit for e in answered_posts(events, actor) if e.state == "pending"
+                 and e.status["description"] != released_pending(head, e.commit)}
         listed = answer.get("pending")
         if not isinstance(listed, list) or not given <= set(listed):
             self.red(f"withdraw {head[:10]} ({outcome}) gave pending to "
@@ -2423,6 +2659,95 @@ class World:
                          f"{[c[:10] for c in answer['republish']]}, where the open heads "
                          f"pending and covered here are {[c[:10] for c in sorted(due)]}",
                          "report")
+        if not isinstance(answer.get("released"), list):
+            self.red(f"withdraw {head[:10]} ({outcome}) answered without a `released` list",
+                     "report")
+        elif outcome == "withdrawn":
+            self.released_heads(repo, head, answer, events, actor, seen, last, before)
+        elif answer["released"] and (stands or outcome == "incomplete"):
+            self.red(f"withdraw {head[:10]} ({outcome}) released "
+                     f"{[c[:10] for c in answer['released']]} while its hold stands: only a "
+                     "whole call does", "report")
+
+    def released_heads(self, repo, head, answer, events, actor, seen, last, before):
+        """Section 1, Held (iii), for a whole `withdraw` (the read of 0378cc0, F3 and F12;
+        INTERFACE e72, e73): each open head whose newest, as the call read it, is the
+        `pending` this commit's hold put is judged as a green one, against the call's marks
+        and the holds still standing, by this clone's walk (`covers_here`), in this order:
+        covered (listed in `republish`, judged there); held up by a standing hold, another
+        commit's (that hold's `pending`, and not in `released`); not held by the clone, or
+        one it cannot tell with the marks and holds as it read them (`before`: its own hold
+        counts), the fetch's `pending`, listed in `pending`; not covered with the marks while
+        covered as if nothing were marked (`failure`); else not this clone's to judge: the
+        `pending` that says the withdrawal is complete (`released_pending`), listed in
+        `released`. A head whose request of the call failed or was refused, or contested,
+        is passed over."""
+        marks, held, standing = self.markers(repo), self.held(repo), self.holds(repo)
+        as_read = self.held_as_read(repo, before)
+        own = hold_pending(head)
+        due = set()
+
+        def red(why):
+            self.red(f"withdraw {head[:10]} (withdrawn) {why}", "held")
+
+        for pull in self.server.open():
+            other = pull["head"]
+            if (other == head or other not in last or other in self.rewritten
+                    or newest_verdict(seen.get(other, [])).get("description") != own
+                    or contested(events, actor, other)
+                    or any(e.commit == other and e.actor == actor
+                           and e.action in ("unread", "refused") for e in events)):
+                continue
+            now = newest_verdict(self.left(other, last))
+
+            def recovery():
+                # Cannot tell: the fetch's `pending`, listed in `pending`, never released.
+                if (now.get("state"), now.get("description")) != ("pending", RECOVERY):
+                    red(f"left {now.get('description')!r} the newest on {other[:10]}, pending "
+                        f"for its hold, which {self.home[repo].name} cannot tell: the "
+                        "fetch's pending")
+                if other not in (answer.get("pending") or ()):
+                    red(f"did not list {other[:10]} in pending, which "
+                        f"{self.home[repo].name} cannot tell")
+
+            if not self.in_clone(repo, other):
+                self.mark("held-head-absent")
+                recovery()
+                continue
+            judged = self.judged_open(other, seen)
+            if judged is None or judged[1].conflict:
+                continue
+            base = judged[0]
+            if self.covers_here(repo, other, base, marks | held):
+                continue
+            if self.covers_here(repo, other, base, marks):
+                self.mark("held-by-another-hold")
+                if now.get("state") != "pending" or now.get("description") not in {
+                        hold_pending(commit_id) for commit_id in standing}:
+                    red(f"left {now.get('description')!r} the newest on {other[:10]}, which "
+                        "a standing hold of another commit holds up: that hold's pending")
+                continue
+            if self.blind(repo, other, base, as_read):
+                self.mark("held-head-blind")
+                recovery()
+                continue
+            if self.covers_here(repo, other, base, ()):
+                if now.get("state") != "failure":
+                    red(f"left {now.get('state')!r} the newest on {other[:10]}, pending for "
+                        "its hold and needing a withdrawn review: failure")
+                continue
+            due.add(other)
+            self.mark("released")
+            if (now.get("state"), now.get("description")) != (
+                    "pending", released_pending(head, other)):
+                red(f"left {now.get('description')!r} the newest on {other[:10]}, whose "
+                    "pending its hold put this clone cannot judge: "
+                    + repr(released_pending(head, other)))
+        if set(answer["released"]) != due:
+            self.red(f"withdraw {head[:10]} answered released="
+                     f"{[c[:10] for c in answer['released']]}, where the heads its hold's "
+                     f"pending stood on and this clone cannot judge are "
+                     f"{[c[:10] for c in sorted(due)]}", "report")
 
     def stopped_by_server(self, events, actor, head):
         """Section 1, Held: the call's first request that failed was a read of what names

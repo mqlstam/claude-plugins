@@ -112,6 +112,14 @@ def hold_pending(commit):
             "then publish")
 
 
+def released_pending(commit, head):
+    """Section 1, Held (iii): the description of the `pending` a whole `withdraw` of `commit`
+    puts over its own hold's `pending` on `head`, which is not the clone's to judge,
+    exactly."""
+    return (f"withdrawal of {commit[:12]} complete: publish {head[:12]} again where it was "
+            "published")
+
+
 def evidence(reviews, withdrawn):
     """For each endpoint keep the starting blobs it accounts for, path by path: per path,
     {(start, end): the reviews that evidence rests on}, the union over every way it is

@@ -45,11 +45,16 @@ false, `pending` where the clone cannot tell. What follows from it, and nothing 
   change after that read is the next call's (*Cut off, then run again*). Only a
   `success` names a base.
 - *Cannot tell is `pending`.* The claim is shown by one way that the clone walks whole,
-  with no review of it marked or held; an object missing elsewhere does not unshow it. It
-  is false only when the clone walks the commit whole and finds it covered with every
-  review read as unmarked and not covered with the marks. When the call finds no such
+  with no review of it marked or held; an object missing elsewhere does not unshow it, and
+  a way the walk with the marks finds with no review held shows it whatever an earlier
+  walk met. It is false only when one way covers it with every review read as unmarked
+  (that way walked whole; the rest of that walk need not be) and the walk with the marks
+  and holds is whole and finds no way (the read of `0378cc0`, F4 and F8: "whole" is the
+  walk with the marks, and git may answer differently within one call, since the lock
+  holds the plugin's commands and not git's). When the call finds no such
   way and cannot walk the rest (an object gone, a shallow or partial clone, or an object
-  gone during the call), while a mark or a hold stands in the clone, the clone cannot
+  gone during the call), while a mark or a hold stands in the clone as the call read it
+  (a hold the call itself ends counts: it judges before it removes it), the clone cannot
   tell: a green head the call judges gets `pending` with the cure "fetch, then publish
   again", never `failure` and never `success`. An object read from the server stands in
   for none: the cure is the fetch.
@@ -218,7 +223,17 @@ Terms the sentence rests on (the product's, not the rule's):
   whole `withdraw` judges an open head whose newest is `pending` as it judges a green one,
   against its marks and the holds still standing: one that needs a withdrawn review gets
   `failure`, one a standing hold still holds up stays `pending`, and one covered is listed
-  in `republish`. A head given `pending` that needs no withdrawn review is green again
+  in `republish`. A head whose newest is a `pending` this call's own hold put, that the
+  clone cannot tell (*Cannot tell is `pending`*; that hold stood when the call read the
+  clone, also where nothing stands after it), gets `pending` with the fetch's
+  description and is listed in `pending`. One the clone walks whole, that the call
+  neither fails, nor lists in `republish`, nor finds held by a standing hold, is not
+  this clone's to judge: the call posts over it `pending` with the description
+  `withdrawal of <c12> complete: publish <h12> again where it was published` and lists
+  it in `released`. One a standing hold of another commit holds up gets that hold's
+  `pending`, so that its description names a withdrawal that is not complete (the read
+  of `0378cc0`, F3 and F12: a hold's `pending` outlived its hold, naming a finished
+  withdrawal, and no answer named the head). A head given `pending` that needs no withdrawn review is green again
   after one `publish` of it, with no new commit and no review. `pending` is never final.
   On each whole retry inspect pending heads even if a prior call removed the last
   hold and wrote no marks. A request failure on one head must not cancel corrections
@@ -404,15 +419,28 @@ Terms the sentence rests on (the product's, not the rule's):
     later stopped call of the same commit leaves it as it is. Removed only by a whole
     `withdraw` of the same commit in that clone, after that call's last mark. The clone's
     standing holds are the hold files in it.
-  - `<common git dir>/verify-verdict.lock`: the lock of *One call at a time* (section 1),
-    outside `verify-reviews/` so that no list of receipt files sees it. It is taken with
-    `flock(LOCK_EX | LOCK_NB)` on a descriptor the call opens itself, never with POSIX
-    record locks (`fcntl`, `lockf`), which belong to the process and would let a second
-    call in the same process through. The kernel drops it with its process: a file that
-    stands with no process holding it is no lock, and a call killed with SIGKILL leaves the
-    next call the lock at once. The holder writes its pid, command and start time into the
-    file for `busy` to name. `publish` and `withdraw` take it themselves, as the functions
-    the harness calls, not only their command lines. It is the one file a call may write
+  - The lock of *One call at a time* (section 1) is the common git directory itself,
+    opened read-only by the call and locked with `flock(LOCK_EX | LOCK_NB)` on that
+    descriptor; never a POSIX record lock (`fcntl`, `lockf`), which belongs to the process
+    and would let a second call in the same process through. The kernel drops it with its
+    process, so a call killed with SIGKILL leaves the next call the lock at once, and no
+    file can be removed or replaced to let a second holder in: the directory stands as
+    long as the clone does (the read of `0378cc0`, F2: a lock file unlinked while held let
+    a second call create and lock a new one, which no check on the file can see). The
+    lock on that directory is this plugin's alone: git takes none (its locks are `.lock`
+    files made by exclusive create), and no tool of the plugin or of Endoxia (`scripts/`,
+    `.claude/`, the worktree tooling, `heavy-slot.sh`) flocks a git directory; they lock
+    files in it (the orchestrator's check, 2026-12-17). A foreign tool that did would
+    only make calls answer `busy`, naming the holder as unknown, never let two in. A
+    directory of its own (`verify-verdict.lock.d`) would not do: removed while held, it
+    has the file's hole. The plugin's tests hold that git's own writes in the clone
+    (commit, fetch, gc, worktree add) run while the lock is held, and that the lock is
+    still taken at once when they end. The
+    holder writes its pid, command and start time into `<common git dir>/verify-verdict.lock`
+    for `busy` to name; that file is only a label: removed, `busy` still holds and names
+    the holder as unknown. `publish` and `withdraw` take the lock themselves, as the
+    functions the harness calls, and their command lines ask GitHub nothing, a token
+    included, before the lock is theirs (F1). The label is the one file a call may write
     in the git directory besides markers and holds; the harness reads nothing from it.
   A request's two trees are what **that clone's own git** would have shown the reviewer at
   that moment: the tree of the merge base of the work and the clone's own
@@ -518,6 +546,7 @@ withdraw -> {"outcome": "withdrawn" | "incomplete" | "unconfirmed" | "refused" |
              "pending": [heads given pending for a hold or missing evidence],
              "kept": [green heads still covered], "not_judged": [green heads not judged here],
              "republish": [open heads whose newest is pending and that this clone covers],  # a whole call
+             "released": [open heads whose hold's pending this whole call replaced: publish them where they were published],
              "pointers": {head: the description of its newest verify/verdict, verbatim},
              "reason": str, "holds": [...]}
 # every answer: "holds" lists the clone's standing holds when the call ends, oldest first,

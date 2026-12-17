@@ -200,6 +200,12 @@ class Report:
                 lines.append(f"Cut-off {command}: {len(requests)} distinct requests cut, "
                              f"{sum(cuts.values())} cuts in {self.cut_worlds[command]} "
                              f"worlds: {listed}. Refusals: {scopes}.")
+            elif command == "objects":
+                kinds = Counter(mode for _, _, mode in cuts.elements())
+                lines.append(f"Objects inside a call: {sum(cuts.values())} runs in "
+                             f"{self.cut_worlds[command]} worlds, "
+                             + ", ".join(f"{mode} {n}" for mode, n in sorted(kinds.items()))
+                             + ".")
             else:
                 lines.append(f"Between, {command}: before each of requests 1-"
                              f"{max((n for _, n in requests), default=0)}, "
@@ -261,13 +267,14 @@ class Report:
         return "\n".join(lines) + "\n"
 
 
-def exercise(name, build, rule, reader_shift=0, cut=None, cure=None, reorder=False):
+def exercise(name, build, rule, reader_shift=0, cut=None, cure=None, reorder=False,
+             objects_before=False):
     with tempfile.TemporaryDirectory(prefix="review-world-", dir="/tmp") as root:
         # Keep host-level attributes and configuration out of every baseline world.
         os.environ.update(HOME=root, XDG_CONFIG_HOME=str(Path(root) / ".config"))
         seed = name if isinstance(name, int) else 0
         world = World(Path(root), seed, rule, reader_shift=reader_shift, cut=cut, label=name,
-                      cure=cure, reorder=reorder)
+                      cure=cure, reorder=reorder, objects_before=objects_before)
         try:
             build(world)
         except CureMade:
@@ -356,9 +363,20 @@ def judge(name, build, rule, *, rename, report=None):
     for cut in world.trace or ():
         method, occurrence, mode = cut
         label = (f"{world.subject}, before its request #{occurrence}" if method == "between"
+                 else "the object {1} before its {0} #{2}".format(*mode.split(), occurrence)
+                 if method == "objects"
                  else f"cut at {method}#{occurrence}"
                  + ("" if mode == "unanswered" else f" ({mode})"))
         other = exercise(name, build, rule, cut=cut)
+        if method == "objects" and other.problems:
+            # Section 1, Cannot tell: git may answer one question of a call before the change
+            # and the next after it. An answer is right when it is right with the objects
+            # as the call left them or as they were before the change (`World.move_inside`).
+            before = exercise(name, build, rule, cut=cut, objects_before=True)
+            if not before.problems:
+                other.problems = []
+            other.problems += [Red(red.prop, f"(with the objects as before it) {red.why}")
+                               for red in before.problems]
         common = next((i for i, (a, b) in enumerate(zip(world.events, other.events)) if a != b),
                       min(len(world.events), len(other.events)))
         trail = " | then " + " → ".join(other.events[common:]) if other.events[common:] else ""

@@ -900,7 +900,7 @@ def short_lists(w, listed=None):
     w.withdraw(k)
 
 
-def between(w, outer, across):
+def between(w, outer, across, label=True):
     """Section 1, Withdrawn (c), Final and One call at a time in a clone: a second session of
     the same person runs one whole command between two requests of another's, before each
     request in turn (the runner rebuilds the world once per request). `outer` names the
@@ -909,12 +909,16 @@ def between(w, outer, across):
     command answers `busy` and runs again once the first has ended, so the world is the
     uncut one (the two one after the other), and once both have ended that head has no
     success. Across clones each clone holds its own review of one commit, which one
-    withdraws and the other publishes, and the two interleave."""
+    withdraws and the other publishes, and the two interleave. Without `label`, the lock's
+    label is removed just before the second command runs (`World.remove_label`): in one
+    clone it answers `busy` all the same."""
     w.server.identities["session"] = w.server.actor
     answers = {}
 
     def session(command):
         def run():
+            if not label:
+                w.remove_label(w.dev)
             with w.server.as_actor("session"):
                 answers[command] = calls[command]()
         return run
@@ -957,6 +961,7 @@ SIXTH_PASS = {
     "publish-inside-withdraw": lambda w: between(w, "withdraw", False),
     "withdraw-inside-publish-across": lambda w: between(w, "publish", True),
     "publish-inside-withdraw-across": lambda w: between(w, "withdraw", True),
+    "withdraw-inside-publish-unlabelled": lambda w: between(w, "publish", False, label=False),
 }
 
 
@@ -2700,6 +2705,147 @@ def unanswered_alternative(w, when):
         w.publish(g, pull=False)
 
 
+def moved_inside(w, hook, direction):
+    """Section 1, Cannot tell is `pending`, where git answers differently within one call
+    (the read of 0378cc0, F4 and F10). G resolves the conflict of merging S2 into W and is
+    covered by W's full review continued by G's integration review, a way git's merge of W
+    and S2 judges; X, a change of its own on S2, is reviewed and published. `withdraw X`
+    marks X's review and judges G with that mark standing, while S1's `item`, the blob that
+    merge needs, comes back into the clone (`back`) or goes out of it (`out`) before one of
+    the call's git merges (`hook` merge-tree) or of its requests (`request`)
+    (`World.move_inside`). Whichever walk of G git answers whole decides: a way with no
+    review marked or held shows G, whatever an earlier walk of the call met; where none is
+    answered whole, G cannot be told and is held up. G needs no review X's withdrawal
+    takes, so it is never failed."""
+    s1 = w.on_main({"item": "initial"}, "S1")
+    work = w.change(s1, "W", {"item": "local", "work": "work"})
+    first = w.review(work)
+    s2 = w.on_main({"item": "remote"}, "S2")
+    proposed, conflicts = merge(w.dev, work, s2)
+    assert conflicts == {"item"}
+    g = commit(w.dev, "G", edit(w.dev, proposed, {"item": "resolved"}), work, s2)
+    w.review(g, integration=first)
+    w.publish(g)
+    x = w.change(s2, "X", {"x": "x"})
+    w.review(x)
+    w.publish(x)
+    removed = w.remove_object(w.dev, blobs(w.dev, s1)["item"])
+    w.move_inside(w.dev, removed, hook, direction)
+    w.withdraw(x)
+
+
+def hold_released(w):
+    """Section 1, Held (iii) (the read of 0378cc0, F3): Y, a change on S2 of another clone,
+    read and published there, is fetched into the cut clone, which holds no review of it.
+    The stopped `withdraw H` cannot tell Y and gives it its hold's `pending`. Once the
+    history is back, the whole `withdraw H` cannot judge Y (none of its reviews covers it,
+    none is withdrawn), and replaces that `pending` with one that says the withdrawal is
+    complete and lists Y in `released`; one `publish Y` where it was published makes it
+    green again."""
+    c, _ = shallow_world(w)
+    reader = w.clone()
+    y = w.change(c["S2"], "Y", {"apart": "mo-y"}, repo=reader)
+    w.review(y, repo=reader)
+    w.publish(y, repo=reader)
+    git(w.dev, "fetch", "-q", "origin", "refs/world/" + y)
+    w.withdraw(c["H"])
+    if w.server.newest(y).get("state") != "pending":
+        raise RuntimeError("hold-released: the stopped withdraw H gave Y no pending")
+    w.restore_history(w.dev)
+    w.withdraw(c["H"])
+    w.publish(y, repo=reader, pull=False)
+
+
+def hold_held_on(w):
+    """Section 1, Held (iii) (the read of 0378cc0, F12): X, a green head apart from H
+    covered by its own review, gets `pending` from the stopped `withdraw H`'s hold; a
+    stopped `withdraw W` writes a second hold, which lists X's review too. Once the
+    history is back, the whole `withdraw H` ends its hold while W's stands and holds X
+    up: X gets W's hold's `pending`, never one that names H's finished withdrawal, and is
+    not released. The whole `withdraw W` then lists X to publish again."""
+    c, _ = shallow_world(w, sibling=True)
+    w.withdraw(c["H"])
+    w.withdraw(c["W"])
+    w.restore_history(w.dev)
+    w.withdraw(c["H"])
+    w.withdraw(c["W"])
+    w.publish(c["X"], pull=False)
+
+
+def hold_ends_untold(w, missing):
+    """Section 1, Held (iii) and Cannot tell (INTERFACE e72, e73; the builder's
+    `test_recovery_after_missing_head_or_shallow_parent`): G, on Q and O, read and published;
+    a `withdraw U` the server stops at its first read of statuses writes U's hold and gives
+    G its `pending`. Then G (`head`) or Q (`parent`) is taken out of the clone, and the
+    whole `withdraw U` ends its hold: it cannot tell G (U's hold stood as it read the
+    clone), so G gets the fetch's `pending` and is listed in `pending`, never released. Put
+    back, `withdraw U` again lists G to publish again, and one `publish G` makes it green."""
+    q = w.change(w.base, "Q", {"q": "q"})
+    o = w.change(q, "O", {"o": "o"})
+    g = w.change(o, "G", {"g": "g"})
+    w.review(g)
+    w.publish(g)
+    u = w.change(w.base, "U", {"u": "u"})
+    w.send(u)
+    w.server.arm("statuses", 1)
+    w.withdraw(u)
+    if w.server.newest(g).get("state") != "pending":
+        raise RuntimeError("hold-ends-untold: the stopped withdraw U gave G no pending")
+    removed = w.remove_object(w.dev, g if missing == "head" else q)
+    w.withdraw(u)
+    w.put_back(w.dev, removed)
+    w.withdraw(u)
+    w.publish(g, pull=False)
+
+
+def held_asks(w):
+    """Section 1, An answer keeps its stop (the read of 0378cc0, F9): G, the resolution of a
+    conflict merge of S2 into W, has H's tree; H, on S2, is read in full and published. A
+    stopped `withdraw H` (the server cut after its first post, as in `mo-server-cut`) holds
+    H's review. W is then read in full and G as an integration of W's review, so no hold
+    lists them. With S1's `item`, the blob git's merge of W and S2 needs, taken out of the
+    clone, the walk with the hold sees G by neither way and meets an object the clone
+    lacks; the walk with the hold lifted covers G by H's review: `publish G` answers `held`
+    and names that question. Put back, the rerun of `withdraw H` completes, and G is
+    published on its integration."""
+    s1 = w.on_main({"item": "initial"}, "S1")
+    work = w.change(s1, "W", {"item": "local", "work": "work"})
+    s2 = w.on_main({"item": "remote"}, "S2")
+    proposed, conflicts = merge(w.dev, work, s2)
+    assert conflicts == {"item"}
+    g = commit(w.dev, "G", edit(w.dev, proposed, {"item": "resolved"}), work, s2)
+    twin = commit(w.dev, "H", tree(w.dev, g), s2)
+    w.review(twin)
+    w.publish(twin)
+    w.server.arm("statuses", 1, after_post=True)
+    w.withdraw(twin)
+    if not w.stands(w.dev):
+        raise RuntimeError("held-asks: the stopped withdraw H left no hold")
+    first = w.review(work)
+    w.review(g, integration=first)
+    w.send(g, branch="topic")
+    removed = w.remove_object(w.dev, blobs(w.dev, s1)["item"])
+    w.publish(g, pull=False)
+    w.put_back(w.dev, removed)
+    answer = w.withdraw(twin)
+    for head in answer.get("republish") or ():
+        w.publish(head, pull=False)
+    w.publish(g, pull=False)
+
+
+FIX7_PASS = {"hold-released": hold_released, "hold-held-on": hold_held_on,
+             "held-asks": held_asks,
+             **{f"hold-ends-untold-{missing}": (
+                 lambda w, missing=missing: hold_ends_untold(w, missing))
+                for missing in ("head", "parent")}}
+
+
+OBJECTS_PASS = {f"objects-{where}-{direction}": (
+    lambda w, hook=hook, direction=direction: moved_inside(w, hook, direction))
+    for where, hook in (("git", "merge-tree"), ("request", "request"))
+    for direction in ("back", "out")}
+
+
 CASES = {
     **{"alternative-" + when: (lambda w, when=when: unanswered_alternative(w, when))
        for when in ("before", "held", "retry", "race", "race-held", "cut", "failure", "overlap", "reuse")},
@@ -2711,7 +2857,7 @@ CASES = {
     "clone-driver": lambda w: conflict(w, driver=True),
     **ADDITIONS, **THIRD_PASS, **FOURTH_PASS, **FIFTH_PASS, **SIXTH_PASS, **SEVENTH_PASS,
     **EIGHTH_PASS, **NINTH_PASS, **FIX2_PASS, **FIX3_PASS, **FIX4_PASS, **FIX5_PASS,
-    **FIX6_PASS, **HOLD_PASS,
+    **FIX6_PASS, **HOLD_PASS, **OBJECTS_PASS, **FIX7_PASS,
     "shallow-side": lambda w: shallow_side(w, False),
     "shallow-side-whole": lambda w: shallow_side(w, True),
 }
