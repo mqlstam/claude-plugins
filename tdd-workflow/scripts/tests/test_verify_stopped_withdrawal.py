@@ -20,8 +20,8 @@ sys.path.insert(0, str(HERE))
 
 from logic_only import logic_only  # noqa: E402
 from test_verify_publish import _run_world, vs, vv  # noqa: E402
-from world import World, commit as hcommit  # noqa: E402
-from server import git as hgit, tree as htree  # noqa: E402
+from world import World, commit as hcommit, edit as hedit  # noqa: E402
+from server import blobs as hblobs, git as hgit, merge as hmerge, tree as htree  # noqa: E402
 
 SCRIPT = HERE.parent / "verify-state.py"
 REASON = "the read was wrong"
@@ -874,6 +874,45 @@ class AFinishedHoldsPendingTest(unittest.TestCase):
         w = _run_world(build)
         self.assertEqual([str(red) for red in w.problems], [])
 
+
+    def test_a_head_it_cannot_tell_gets_the_fetchs_pending_beside_another_hold(self):
+        """G, a resolved conflict covered here only by rule 3, carries U's hold's `pending`,
+        and X's hold, which lists G's reviews, stands too. With a blob git's merge needs gone,
+        the whole `withdraw U` cannot walk G, and the walk with the holds lifted finds no way
+        through a review X's hold lists: G gets the fetch's `pending`, not X's (the read of
+        65a2f3b, F4)."""
+
+        def build(w: World):
+            ancestor = w.on_main({"item": "old"}, "S")
+            work = w.change(ancestor, "W", {"item": "ours"})
+            review = w.review(work)
+            base = w.on_main({"item": "theirs"}, "B")
+            proposed, conflicts = hmerge(w.dev, work, base)
+            self.assertEqual(conflicts, {"item"})
+            g = hcommit(w.dev, "G", hedit(w.dev, proposed, {"item": "resolved"}), work, base)
+            w.review(g, integration=review)
+            self.assertEqual(_publish(w, g)["outcome"], "published")
+            u = w.change(base, "U", {"other": "unrelated"})
+            w.send(u)
+            w.server.arm("statuses", 1, after_post=True)
+            self.assertEqual(_withdraw(w, u)["outcome"], "unread")
+            x = w.change(base, "X", {"third": "elsewhere"})
+            w.send(x)
+            w.server.arm("statuses", 1, after_post=True)
+            self.assertEqual(_withdraw(w, x)["outcome"], "unread")
+            self.assertEqual(w.server.newest(g)["description"], vv._pending_description(u))
+            w.remove_object(w.dev, hblobs(w.dev, ancestor)["item"])
+            whole = _withdraw(w, u)
+            self.assertEqual((whole["outcome"], whole["pending"], whole["released"]), ("withdrawn", [g], []), whole)
+            self.assertEqual(w.server.newest(g)["description"], vv.RECOVERY_DESCRIPTION)
+            asked = [q for q in whole["unanswered"] if q["question"].startswith(f"at open head {g[:12]}")]
+            self.assertTrue(asked, whole["unanswered"])
+            self.assertEqual({q["cure"] for q in asked}, {vv._fetch_cure(f"publish {g}")})
+            self.assertIsNone(_hold(w, u))
+            self.assertIsNotNone(_hold(w, x))
+
+        w = _run_world(build)
+        self.assertEqual([str(red) for red in w.problems], [])
 
 if __name__ == "__main__":
     unittest.main()
