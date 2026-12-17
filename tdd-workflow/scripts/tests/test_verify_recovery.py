@@ -1534,3 +1534,25 @@ class ObjectBackWithinCall(unittest.TestCase):
                 # The instrument's own put-back is the one write the World sees in the call.
                 rest = [p for p in w.problems if p.prop != "writes"]
                 self.assertFalse(rest, rest)
+
+
+class RefusalKeepsItsStop(unittest.TestCase):
+    world = Recovery.world
+
+    def test_a_question_met_naming_the_cure_is_in_unanswered(self):
+        """A refusal whose cure meets what git does not answer (the merge of an unreviewed
+        integration, one blob of its side gone) names it in `unanswered`, with the fetch."""
+        def run(w):
+            s = w.on_main({"item": "old"}, "S")
+            work = w.change(s, "W", {"item": "ours"})
+            b = w.on_main({"item": "theirs"}, "B")
+            proposal, _ = merge(w.dev, work, b)
+            h = commit(w.dev, "H", edit(w.dev, proposal, {"item": "resolved"}), work, b)
+            w.send(h, branch="topic")
+            w.remove_object(w.dev, blobs(w.dev, work)["item"])
+            answer = w.publish(h, pull=False)
+            self.assertEqual(answer["outcome"], "refused", answer)
+            self.assertTrue(answer["unanswered"], answer)
+            self.assertTrue(all(q["cure"].startswith("fetch") and q["question"] in answer["reason"]
+                                for q in answer["unanswered"]), answer)
+        self.world(run)

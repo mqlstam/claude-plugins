@@ -1957,9 +1957,10 @@ def _cure(
     tracked_branch: str | None,
     default_branch: str | None,
     named_commit: str | None,
-) -> str:
+) -> tuple[str, tuple[str, ...]]:
     """What a refusal of `head` at `base` says to do (§4, "A refusal names the cure"): the
-    first of `_cure_candidates` the rule accepts, or why it accepts none.
+    first of `_cure_candidates` the rule accepts, or why it accepts none; and what git did
+    not answer on the way, each a question of the refusal (*An answer keeps its stop*).
 
     The command carries `--commit <named_commit>`: `publish` names H always, since without
     it review-start reads the working tree, which a changed or untracked file makes another
@@ -1998,13 +1999,13 @@ def _cure(
             cov = _covered_if_ready(sandbox, receipts, request, head, base)
             if cov.covered:
                 notes = "; ".join(n for n in (note, why) if n)
-                return f"the review that would be accepted: {steps}`{command}`" + (f" ({notes})" if notes else "")
+                return f"the review that would be accepted: {steps}`{command}`" + (f" ({notes})" if notes else ""), ()
             if cov.unanswered:
-                return lacking_refusal(cov.unanswered)
+                return lacking_refusal(cov.unanswered), tuple(cov.unanswered)
     except Unanswered as exc:
-        return lacking_refusal([str(exc)])
+        return lacking_refusal([str(exc)]), (str(exc),)
     # The last candidate is the full review: its reason is why no review is named.
-    return f"no review would be accepted here ({cov.reason})"
+    return f"no review would be accepted here ({cov.reason})", ()
 
 
 def refusal_before_review(
@@ -2042,7 +2043,7 @@ def refusal_before_review(
     # The same `covers` as `publish` step 3: a hold in the way is named with its cure (§8).
     free = _covered_if_ready(sandbox, _without_holds(receipts), request, commit, bases[0])
     held = _holding(receipts, free.receipts) if free.covered else []
-    cure = _cure(
+    cure, _ = _cure(  # review-start's refusal is its text, which names what git did not answer
         sandbox,
         receipts,
         commit,
@@ -2796,7 +2797,7 @@ def _publish_locked(
                         reason=lacking_refusal([str(exc)]),
                         unanswered=({"question": str(exc), "cure": _fetch_cure(f"publish {head}")},),
                     )
-                cure = _cure(
+                cure, questions = _cure(
                     sandbox,
                     receipts,
                     head,
@@ -2808,10 +2809,10 @@ def _publish_locked(
                     named_commit=head,
                 )
             else:
-                cure = (
+                cure, questions = (
                     "no review would be accepted here (not the head of a branch of R: push the "
                     "branch to R, then `publish` again)"
-                )
+                ), ()
             msg = f"{msg}; {cure}"
             nearest_id, nearest_paths = _nearest_receipt_diff(sandbox, receipts, sandbox.tree_of(head))
             return _refused(
@@ -2821,6 +2822,7 @@ def _publish_locked(
                 reason=msg,
                 nearest_receipt_id=nearest_id,
                 nearest_diff_paths=tuple(nearest_paths),
+                unanswered=tuple({"question": q, "cure": _fetch_cure(f"publish {head}")} for q in questions),
             )
 
     cov_receipts = tuple(cov.receipts)
