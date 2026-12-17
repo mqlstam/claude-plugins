@@ -26,10 +26,18 @@ for p in (str(SCRIPTS), str(HARNESS_DIR)):
         sys.path.insert(0, p)
 
 import verify_verdict as vv  # noqa: E402
+from logic_only import logic_only  # noqa: E402
 import cases as proof_cases  # noqa: E402
 import mutations as proof_mutations  # noqa: E402
 from server import NotFound as HarnessNotFound, Server as HarnessServer, Unread as HarnessUnread, git as hgit, merge as hmerge, tree as htree  # noqa: E402
 from world import World, commit as hcommit, edit as hedit, review_dir as hreview_dir  # noqa: E402
+
+
+# Why the tests marked with it judge alike on every system: each varies what the rule judges
+# over histories git has answered alike; git's shallow, partial and replaced objects, several
+# merge bases, a second clone, merge drivers and the place run on every system in the tests
+# left unmarked.
+JUDGEMENT = "the rule's judgement over histories git has answered"
 
 
 def _load_script(name: str, filename: str):
@@ -297,6 +305,7 @@ class NamedTestsSection11Test(unittest.TestCase):
             self.assertEqual(reds, [], f"{case_name} unexpectedly red: {reds}")
         return w
 
+    @logic_only(JUDGEMENT)
     def test_stale_clone_base(self):
         self._assert_case("read-A", mutation="tracking-ref-base", expect_red=True)
         self._assert_case("read-A")
@@ -305,10 +314,12 @@ class NamedTestsSection11Test(unittest.TestCase):
         self._assert_case("read-B", mutation="tracking-ref-base", expect_red=True)
         self._assert_case("read-B")
 
+    @logic_only(JUDGEMENT)
     def test_own_squash_after_integration(self):
         w = self._assert_case("read-C")
         self.assertIn("squash-after-merge", w.refusals)
 
+    @logic_only(JUDGEMENT)
     def test_full_then_delta(self):
         def flow(w: World):
             v1 = w.change(w.base, "v1", {"a": "v1"})
@@ -329,6 +340,7 @@ class NamedTestsSection11Test(unittest.TestCase):
         self._assert_case("intbase")
         self._assert_case("shallowint")
 
+    @logic_only(JUDGEMENT)
     def test_chain_through_integration_reparented(self):
         self._assert_case("legacy", mutation="integration-in-chain", expect_red=True)
         self._assert_case("legacy")
@@ -341,10 +353,12 @@ class NamedTestsSection11Test(unittest.TestCase):
         w = self._assert_case("partial")
         self.assertIn("partial", w.refusals)
 
+    @logic_only(JUDGEMENT)
     def test_main_took_the_same_content_as_a_squash(self):
         w = self._assert_case("move")
         self.assertEqual(w.problems, [])
 
+    @logic_only(JUDGEMENT)
     def test_main_gained_an_ancestor(self):
         def flow(w: World):
             a = w.change(w.base, "A", {"report": "report"})
@@ -357,6 +371,7 @@ class NamedTestsSection11Test(unittest.TestCase):
 
         _run_world(flow)
 
+    @logic_only(JUDGEMENT)
     def test_withdraw_reaches_the_review(self):
         self._assert_case("withdraw", mutation="withdraw-by-ancestry", expect_red=True)
         self._assert_case("withdraw")
@@ -402,6 +417,7 @@ class NamedTestsSection11Test(unittest.TestCase):
         w = _run_world(all_five)
         self.assertEqual(w.problems, [])
 
+    @logic_only(JUDGEMENT)
     def test_withdraw_from_a_clone_without_the_receipts(self):
         self._assert_case("withdraw-no-reviews", mutation="withdraw-needs-receipt", expect_red=True)
         w = self._assert_case("withdraw-no-reviews")
@@ -417,6 +433,7 @@ class NamedTestsSection11Test(unittest.TestCase):
             self._assert_case(case_name, mutation="merge-in-clone", expect_red=True)
             self._assert_case(case_name)
 
+    @logic_only(JUDGEMENT)
     def test_withdraw_marks_all_it_rests_on(self):
         for case_name in ("withdraw-clean-merge", "withdraw-delta-from-merge"):
             self._assert_case(case_name, mutation="withdraw-own-receipts", expect_red=True)
@@ -438,6 +455,7 @@ class NamedTestsSection11Test(unittest.TestCase):
         w_ok = _run_world(empty_on_clean_merge)
         self.assertEqual(w_ok.problems, [])
 
+    @logic_only(JUDGEMENT)
     def test_withdrawal_put_back(self):
         self._assert_case("withdraw-race", mutation="withdraw-reads-back-once", expect_red=True)
         self._assert_case("withdraw-race")
@@ -447,6 +465,7 @@ class NamedTestsSection11Test(unittest.TestCase):
         self._assert_case("publish-over-failure", mutation="publish-newest-only", expect_red=True)
         self._assert_case("publish-over-failure")
 
+    @logic_only(JUDGEMENT)
     def test_landed_on_another_base(self):
         mq = _load_script("merge_queue_for_v2", "merge-queue.py")
         wm = _load_script("wait_mergeable_for_v2", "wait-mergeable.py")
@@ -494,6 +513,7 @@ class NamedTestsSection11Test(unittest.TestCase):
             ok_code, ok_line = mq.await_merge("42", head, "o/r", 60, None, poll_s=1, base="main")
             self.assertEqual((ok_code, ok_line), (0, f"merged={merge_sha} pr=42"))
 
+    @logic_only(JUDGEMENT)
     def test_reader_named_by_shape(self):
         import re as _re
 
@@ -613,6 +633,7 @@ class NamedTestsSection11Test(unittest.TestCase):
         self.assertEqual(w0.outcomes, w1.outcomes)
         self.assertTrue(w0.outcomes)
 
+    @logic_only(JUDGEMENT)
     def test_far_ahead_and_unknown_commit(self):
         def flow(w: World):
             # 259 commits ahead of main (past GitHub's 250-commit single compare page).
@@ -663,6 +684,7 @@ class NamedTestsSection11Test(unittest.TestCase):
         w = _run_world(flow)
         self.assertEqual(w.problems, [])
 
+    @logic_only(JUDGEMENT)
     def test_fork_head(self):
         def flow(w: World):
             # 1. Fork PR head: compare answers, pulls is empty (S6), branch_heads is empty -> refused, no POST.
@@ -692,6 +714,7 @@ class NamedTestsSection11Test(unittest.TestCase):
         w = _run_world(flow)
         self.assertEqual(w.problems, [])
 
+    @logic_only(JUDGEMENT)
     def test_withdraw_again_completes(self):
         # §8 & §11: a withdraw cut off after writing marks (open_heads fails) is completed by
         # the next withdraw in that clone — both of the same commit and of another commit.
@@ -787,6 +810,7 @@ class NamedTestsSection11Test(unittest.TestCase):
             w = _run_world(fn)
             self.assertEqual(w.problems, [])
 
+    @logic_only(JUDGEMENT)
     def test_publish_cut_after_post_before_readback_reaches_uncut_end_state(self):
         def flow(w: World):
             a = w.change(w.base, "A", {"f": "v1"})
@@ -818,6 +842,7 @@ class NamedTestsSection11Test(unittest.TestCase):
         w = _run_world(flow)
         self.assertEqual(w.problems, [])
 
+    @logic_only(JUDGEMENT)
     def test_publish_puts_back_at_first_read(self):
         # §5 step 4 & §11: a failure under a newer success is an overwritten withdrawal;
         # publish puts failure back at step 4 using the same routine as step 6.
@@ -953,6 +978,7 @@ class NamedTestsSection11Test(unittest.TestCase):
             w = _run_world(fn)
             self.assertEqual(w.problems, [])
 
+    @logic_only(JUDGEMENT)
     def test_description_keeps_the_place(self):
         # §5 step 5 & INTERFACE.md §4: whole when it fits; else path cut from left down to
         # MIN_PATH_TAIL (24); if still too long, reader name cut from right as `<start>...`;
@@ -1033,6 +1059,7 @@ class NamedTestsSection11Test(unittest.TestCase):
         )
         self.assertEqual(len(desc_huge_host), vv.DESCRIPTION_LIMIT)
 
+    @logic_only(JUDGEMENT)
     def test_empty_commit_on_covered_head(self):
         def flow(w: World):
             a = w.change(w.base, "A", {"f": "v1"})
@@ -1044,6 +1071,7 @@ class NamedTestsSection11Test(unittest.TestCase):
         w = _run_world(flow)
         self.assertEqual(w.problems, [])
 
+    @logic_only(JUDGEMENT)
     def test_eight_liveness_flows(self):
         def flow(w: World):
             # 1. Review then commit
@@ -1098,6 +1126,7 @@ class NamedTestsSection11Test(unittest.TestCase):
         self.assertEqual(w.problems, [])
 
 
+    @logic_only(JUDGEMENT)
     def test_a_success_names_its_base(self):
         """Every `success` names, as its `target_url`, the compare of exactly the diff it
         covers: R as GitHub names it, step 2's merge base B (here not main's tip) and H. A
@@ -1126,6 +1155,7 @@ class NamedTestsSection11Test(unittest.TestCase):
 
         _run_world(flow)
 
+    @logic_only(JUDGEMENT)
     def test_published_again_after_the_base_moved(self):
         """A merge commit on main moves H's merge base without H moving. The `success` posted
         before names the old base and never counts as already published: `publish` posts
@@ -1206,6 +1236,7 @@ class NamedTestsSection11Test(unittest.TestCase):
             with self.subTest(name):
                 self.assertIsNone(vv.verdict_base(*args))
 
+    @logic_only(JUDGEMENT)
     def test_an_ungoverned_repository_gets_no_success(self):
         """No `merge_queue` rule on the default branch, or a ruleset that lets an actor bypass
         it other than through a pull request: exit 6, nothing posted, the plain line and the

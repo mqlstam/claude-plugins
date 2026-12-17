@@ -18,6 +18,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+from logic_only import logic_only  # noqa: E402
 from test_verify_publish import _run_world, vs, vv  # noqa: E402
 from world import World, commit as hcommit  # noqa: E402
 from server import git as hgit, tree as htree  # noqa: E402
@@ -126,6 +127,7 @@ def checked_withdraw(test: unittest.TestCase):
     return withdraw
 
 
+@logic_only("the bound counts the merges of a history git has answered: a count, the same on every system")
 class DepthIsTheQuestionsTest(unittest.TestCase):
     """Rules 2 and 3 are tried for a commit only when at most MERGE_DEPTH of the commits
     between its base and it have two parents: a property of the commit and its base, never

@@ -27,10 +27,18 @@ from test_verify_publish import (  # noqa: E402
     ADMIN_THROUGH_A_PR, QUEUE, _FakeHTTPResponse, _govern, _merge_back, _run_world, vs, vv,
 )
 import bounded  # noqa: E402  (the scripts directory, put on the path by the line above)
+from logic_only import logic_only  # noqa: E402
 from server import NotFound as HarnessNotFound, Unread as HarnessUnread  # noqa: E402
 from world import World, commit as hcommit, edit as hedit  # noqa: E402
 from server import git as hgit, merge as hmerge, tree as htree  # noqa: E402
 from test_verify_stopped_withdrawal import checked_withdraw  # noqa: E402
+
+
+# Why the scenarios marked with it judge alike on every system: each varies the reviews and
+# histories the rule judges, which git builds and answers alike; what the system decides here
+# (the ports, the token's pipe, a linked worktree, a changed checkout, the lock) runs on every
+# system in the tests left unmarked.
+JUDGEMENT = "the rule's judgement over reviews and histories git has answered"
 
 
 def _marks(w: World) -> set[str]:
@@ -49,6 +57,7 @@ class _TwoProperties:
         self.addCleanup(patcher.stop)
 
 
+@logic_only(JUDGEMENT)
 class RereadTest(_TwoProperties, unittest.TestCase):
     def test_reread_settles_a_second_needs_fix(self):
         """F1: a re-read of a NEEDS_FIX joins the chain where that review joined, at any
@@ -216,6 +225,7 @@ def _markers(w: World) -> dict[str, dict]:
             for p in (w.dev / ".git" / "verify-reviews").glob("*.withdrawn.json")}
 
 
+@logic_only(JUDGEMENT)
 class RunAgainTest(_TwoProperties, unittest.TestCase):
     def test_withdraw_run_again_marks_what_one_call_marks(self):
         """A marker names the commit whose withdrawal wrote it, and `withdraw` of a commit
@@ -343,6 +353,7 @@ class RunAgainTest(_TwoProperties, unittest.TestCase):
                 self.assertEqual([str(red) for red in w.problems], [])
 
 
+@logic_only(JUDGEMENT)
 class WithdrawAtNamedBasesTest(_TwoProperties, unittest.TestCase):
     def test_withdraw_judges_at_the_bases_its_successes_name(self):
         """`withdraw` judges the commit at the base GitHub names now and at each base a
@@ -449,6 +460,7 @@ def _one_traversal(test: unittest.TestCase, w: World, machine: str = "desktop") 
                     test.assertLessEqual(set(first.receipts), set(every.receipts), where)
 
 
+@logic_only(JUDGEMENT)
 class EveryWayTest(_TwoProperties, unittest.TestCase):
     """At each base it judges, `withdraw` takes every review of every way the commit is
     covered there, each review read as unmarked, and nothing else (landing-v2.md section 8,
@@ -625,6 +637,7 @@ class EveryWayTest(_TwoProperties, unittest.TestCase):
         self.assertEqual([str(red) for red in w.problems], [])
 
 
+@logic_only(JUDGEMENT)
 class UnderItTest(_TwoProperties, unittest.TestCase):
     """A way goes down through the commits under the named one: a chain from a covered
     commit above the base (rule 1b), a merge's first parent (rules 2 and 3), each with every
@@ -823,6 +836,7 @@ class UnderItTest(_TwoProperties, unittest.TestCase):
         self.assertEqual([str(red) for red in w.problems], [])
 
 
+@logic_only(JUDGEMENT)
 class OpenHeadAtItsNamedBaseTest(_TwoProperties, unittest.TestCase):
     def test_an_open_head_is_judged_where_its_success_was_judged(self):
         """A `success` is true or false at the base it names: `withdraw` judges a green open
@@ -1020,6 +1034,7 @@ class OpenHeadAtItsNamedBaseTest(_TwoProperties, unittest.TestCase):
         _run_world(flow, rule=vs)
 
 
+@logic_only(JUDGEMENT)
 class ReadbackFightsEverySuccessTest(_TwoProperties, unittest.TestCase):
     def test_a_success_over_the_calls_failure_is_fought(self):
         """Once the call has posted on a commit, no later read decides that a `success` on
@@ -1119,60 +1134,20 @@ class _Between:
 class PublishSeesWithdrawalTest(_TwoProperties, unittest.TestCase):
     def test_publish_sees_a_withdrawal_made_in_this_clone(self):
         """F2: a `withdraw` of another commit resting on the same review, run in the same clone
-        at each point between two requests of `publish`, answers `busy` there, having read,
-        posted and written nothing (INTERFACE "One call at a time"); run again once `publish`
-        has ended, it withdraws and the head has no `success`."""
+        before the first request of `publish` (the sample every system runs), answers `busy`
+        there, having read, posted and written nothing (INTERFACE "One call at a time"); run
+        again once `publish` has ended, it withdraws and the head has no `success`."""
+        self._race(lambda last: [0])
 
-        def setting(w: World):
-            a = w.change(w.base, "A", {"f": "v1"})
-            w.review(a)
-            w.open_pull(a)
-            # The same tree committed again on main: it rests on the same review.
-            h2 = hcommit(w.dev, "h2", htree(w.dev, a), w.base)
-            w.open_pull(h2)
-            return a, h2
+    @logic_only("once the lock has answered busy, the point it was run at changes only what the rule then judges")
+    def test_publish_sees_a_withdrawal_made_at_every_point(self):
+        """F2 as above, the `withdraw` run at each other point between two requests of
+        `publish` and after its last."""
+        self._race(lambda last: range(1, last + 1))
 
-        counted = {}
-
-        def count(w: World):
-            a, h2 = setting(w)
-            between = _Between(w.server, -1, None)
-            self.assertEqual(vs.publish(str(w.dev), h2, between, machine="desktop")["outcome"], "published")
-            counted["requests"] = between.requests
-
-        _run_world(count)
-        points = range(2 * counted["requests"] + 1)
-        self.assertGreater(len(points), 10)
-        for point in points:
-            answers = {}
-
-            def raced(w: World):
-                a, h2 = setting(w)
-                reviews = vv.GitPort.common_git_dir(str(w.dev)) / "verify-reviews"
-                answers["h2"] = h2
-
-                def withdraw_a():
-                    seen = (len(w.server.requests), sorted(p.name for p in reviews.iterdir()))
-                    answers["during"] = vs.withdraw(str(w.dev), a, "bad review", w.server,
-                                                    machine="desktop")
-                    answers["untouched"] = seen == (len(w.server.requests),
-                                                    sorted(p.name for p in reviews.iterdir()))
-
-                between = _Between(w.server, point, withdraw_a)
-                answers["publish"] = vs.publish(str(w.dev), h2, between, machine="desktop")
-                answers["withdraw"] = vs.withdraw(str(w.dev), a, "bad review", w.server, machine="desktop")
-                answers["newest"] = (w.server.verdict(a), w.server.verdict(h2))
-
-            with self.subTest(point=point):
-                _run_world(raced)
-                if point < points[-1]:  # the last point is after publish's last request
-                    self.assertEqual(answers["during"]["outcome"], "busy", answers)
-                    self.assertIn(f"pid {os.getpid()}, `publish {answers['h2']}`, since ",
-                                  answers["during"]["reason"], answers)
-                    self.assertTrue(answers["untouched"], answers)
-                self.assertEqual(answers["withdraw"]["outcome"], "withdrawn", answers)
-                self.assertEqual(answers["newest"][0], "failure", answers)
-                self.assertNotEqual(answers["newest"][1], "success", answers)
+    def test_a_withdrawal_after_publish_fails_the_head_at_the_next_publish(self):
+        """F2: a `withdraw` after `publish` made H green, H on a branch no pull request names:
+        the next `publish` of H posts its `failure`, and run again posts nothing more."""
 
         def marked_after_it_went_green(w: World):
             a = w.change(w.base, "A", {"f": "v1"})
@@ -1197,6 +1172,61 @@ class PublishSeesWithdrawalTest(_TwoProperties, unittest.TestCase):
 
         w = _run_world(marked_after_it_went_green)
         self.assertEqual([str(red) for red in w.problems], [])
+
+    def _race(self, points):
+        """The withdrawal run at each of `points(last)`, `last` the point after `publish`'s
+        last request."""
+
+        def setting(w: World):
+            a = w.change(w.base, "A", {"f": "v1"})
+            w.review(a)
+            w.open_pull(a)
+            # The same tree committed again on main: it rests on the same review.
+            h2 = hcommit(w.dev, "h2", htree(w.dev, a), w.base)
+            w.open_pull(h2)
+            return a, h2
+
+        counted = {}
+
+        def count(w: World):
+            a, h2 = setting(w)
+            between = _Between(w.server, -1, None)
+            self.assertEqual(vs.publish(str(w.dev), h2, between, machine="desktop")["outcome"], "published")
+            counted["requests"] = between.requests
+
+        _run_world(count)
+        last = 2 * counted["requests"]
+        self.assertGreater(last, 10)
+        for point in points(last):
+            answers = {}
+
+            def raced(w: World):
+                a, h2 = setting(w)
+                reviews = vv.GitPort.common_git_dir(str(w.dev)) / "verify-reviews"
+                answers["h2"] = h2
+
+                def withdraw_a():
+                    seen = (len(w.server.requests), sorted(p.name for p in reviews.iterdir()))
+                    answers["during"] = vs.withdraw(str(w.dev), a, "bad review", w.server,
+                                                    machine="desktop")
+                    answers["untouched"] = seen == (len(w.server.requests),
+                                                    sorted(p.name for p in reviews.iterdir()))
+
+                between = _Between(w.server, point, withdraw_a)
+                answers["publish"] = vs.publish(str(w.dev), h2, between, machine="desktop")
+                answers["withdraw"] = vs.withdraw(str(w.dev), a, "bad review", w.server, machine="desktop")
+                answers["newest"] = (w.server.verdict(a), w.server.verdict(h2))
+
+            with self.subTest(point=point):
+                _run_world(raced)
+                if point < last:  # the last point is after publish's last request
+                    self.assertEqual(answers["during"]["outcome"], "busy", answers)
+                    self.assertIn(f"pid {os.getpid()}, `publish {answers['h2']}`, since ",
+                                  answers["during"]["reason"], answers)
+                    self.assertTrue(answers["untouched"], answers)
+                self.assertEqual(answers["withdraw"]["outcome"], "withdrawn", answers)
+                self.assertEqual(answers["newest"][0], "failure", answers)
+                self.assertNotEqual(answers["newest"][1], "success", answers)
 
 
 class _ForgeOverHttp:
@@ -1394,6 +1424,7 @@ class OpenHeadsTest(unittest.TestCase):
 
 
 class RefusedPostTest(unittest.TestCase):
+    @logic_only(JUDGEMENT)
     def test_refused_post_is_not_unconfirmed(self):
         """F4: a POST GitHub answers without recording is `unread` with GitHub's code (a
         `success` or a first `failure`), or `unconfirmed` (a failure put back), never "may be
@@ -1491,6 +1522,7 @@ class RefusedPostTest(unittest.TestCase):
             with self.subTest(flow=flow.__name__):
                 _run_world(flow)
 
+    @logic_only(JUDGEMENT)
     def test_a_refusal_on_one_head_does_not_end_the_withdrawal(self):
         """INTERFACE §4, `Refused`, and §1 "Withdrawn" (a): a `failure` refused on one open
         head is named and the call goes on. The other heads get theirs, and the readback
@@ -1724,6 +1756,7 @@ class CureTest(unittest.TestCase):
         # Receipts the real `review-end` writes state this machine's real identifier.
         w.machines[w.dev] = vv.read_machine_id()
 
+    @logic_only(JUDGEMENT)
     def test_a_continued_needs_fix_is_answered(self):
         """A NEEDS_FIX that a delta or a re-read continues is answered, whatever that review
         ended: after the course F (NEEDS_FIX), D1 (delta, NEEDS_FIX), D2 (delta, READY), a
@@ -1785,6 +1818,7 @@ class CureTest(unittest.TestCase):
 
         _run_world(flow)
 
+    @logic_only(JUDGEMENT)
     def test_no_review_is_named_for_a_commit_no_branch_heads(self):
         """A refused commit that is no branch's head (under a branch's head, or a fork's
         head) gets no review named, since no review makes it publishable, and the refusal
@@ -1853,6 +1887,7 @@ class CureTest(unittest.TestCase):
 
         _run_world(flow)
 
+    @logic_only(JUDGEMENT)
     def test_several_merge_bases_name_no_review(self):
         """A head with several merge bases against the default branch is refused at step 2,
         before any review is asked about: the refusal carries the server's count and the
@@ -1889,6 +1924,7 @@ class CureTest(unittest.TestCase):
             with self.subTest(seed=seed):
                 _run_world(flow, seed=seed)
 
+    @logic_only(JUDGEMENT)
     def test_commit_dates_out_of_order_count_exactly(self):
         """A head with one merge base is counted exactly although commit dates are out of
         order: git's limited walk `B..H` stops by date, and where an imported history's
@@ -1933,6 +1969,7 @@ class CureTest(unittest.TestCase):
 
         _run_world(flow)
 
+    @logic_only(JUDGEMENT)
     def test_refusal_names_the_cure(self):
         """F7: publish's refusal names the review that would be accepted, from what the rule
         found: a delta from the nearest covered commit under the head; else a full review,
@@ -1979,6 +2016,7 @@ class CureTest(unittest.TestCase):
             with self.subTest(flow.__name__):
                 _run_world(flow)
 
+    @logic_only(JUDGEMENT)
     def test_the_named_review_makes_the_same_publish_publish(self):
         """D2 and D3 of the delta read: the cure is the cheapest review the rule accepts (an
         open NEEDS_FIX's delta, the integration review of an edited merge, a delta from the

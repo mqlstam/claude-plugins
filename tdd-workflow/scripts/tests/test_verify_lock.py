@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 
 import test_verify_recovery as recovery
+from logic_only import logic_only
 from test_verify_publish import SCRIPTS, _FakeHTTPResponse, _run_world, vs, vv
 from world import commit, tree
 
@@ -240,23 +241,18 @@ class CommandLineBeforeTheLockTest(unittest.TestCase):
 
 class CutInterleavingTest(unittest.TestCase):
     """Findings 1, 2, 3 and 7 of the d509ae0e read: a second command of the same clone ran
-    between two requests of the first. Started before each request of the first, it now
-    answers `busy` (World judges it: nothing read, posted or written, the holder named); run
-    again once the first has ended, the two end as one after the other, which World judges
-    too."""
+    between two requests of the first. Started before a request of the first, it now answers
+    `busy` (World judges it: nothing read, posted or written, the holder named); run again
+    once the first has ended, the two end as one after the other, which World judges too.
+    Here it is started before the first request, the sample every system runs;
+    `CutAtEveryRequestTest` starts it before each of the others."""
+
+    def requests(self, setting, first):
+        """The requests of the first command the second is started before."""
+        return [1]
 
     def interleave(self, setting, first, second, end):
-        counted = {}
-
-        def count(w):
-            state = setting(w)
-            asked = len(w.server.requests)
-            first(w, state)
-            counted["requests"] = len(w.server.requests) - asked
-
-        _run_world(count)
-        self.assertGreater(counted["requests"], 2)
-        for index in range(1, counted["requests"] + 1):
+        for index in self.requests(setting, first):
             def run(w):
                 state = setting(w)
                 answers = []
@@ -375,6 +371,25 @@ class CutInterleavingTest(unittest.TestCase):
             self.assertIn(state[1][:12], w.server.newest(state[0])["description"])
 
         self.interleave(setting, lambda w, s: w.publish(s[0], pull=False), second, end)
+
+
+@logic_only("once the lock has answered busy, which request it cut before changes only what the rule then judges")
+class CutAtEveryRequestTest(CutInterleavingTest):
+    """The same four findings, the second command started before each request of the first
+    after its first."""
+
+    def requests(self, setting, first):
+        counted = {}
+
+        def count(w):
+            state = setting(w)
+            asked = len(w.server.requests)
+            first(w, state)
+            counted["requests"] = len(w.server.requests) - asked
+
+        _run_world(count)
+        self.assertGreater(counted["requests"], 2)
+        return range(2, counted["requests"] + 1)
 
 
 if __name__ == "__main__":

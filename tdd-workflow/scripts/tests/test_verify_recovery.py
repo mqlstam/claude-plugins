@@ -4,6 +4,7 @@ import http.client
 import io
 import unittest
 
+from logic_only import logic_only
 from test_verify_publish import _run_world, vv
 from server import blobs, git, merge, tree
 from world import commit, edit
@@ -13,6 +14,12 @@ def asks_fetch(answer, head):
     """The answer names a question about the head whose cure is the fetch (*An answer keeps
     its stop*)."""
     return any(head[:12] in q["question"] and q["cure"].startswith("fetch") for q in answer["unanswered"])
+
+
+# Why the matrices below judge alike on every system: each varies what the rule judges over
+# histories git has already answered, and git's answers to a lost object and a shallow edge
+# are held where every system runs them, in `test_recovery_after_missing_head_or_shallow_parent`.
+MATRIX = "a matrix of the rule's judgement over histories git has answered"
 
 
 def conflict(w, *, integration=True, hold=False, opened=True, resolved=False):
@@ -39,6 +46,7 @@ def conflict(w, *, integration=True, hold=False, opened=True, resolved=False):
     return g, twin, blobs(w.dev, g if resolved else ancestor)["item"]
 
 
+@logic_only(MATRIX)
 class Recovery(unittest.TestCase):
     def world(self, build):
         w = _run_world(build)
@@ -736,6 +744,7 @@ class Recovery(unittest.TestCase):
         self.world(run)
 
 
+@logic_only(MATRIX)
 class Observation(unittest.TestCase):
     def world(self, run, seed=0):
         w = _run_world(run, seed=seed)
@@ -1012,6 +1021,7 @@ class EvidenceBoundary(unittest.TestCase):
     integration = Observation.integration
     stop = Observation.stop
 
+    @logic_only(MATRIX)
     def test_descendant_and_clean_first_parent(self):
         for kind in ("clean", "same", "delta", "long", "integration-cut"):
             for action in ("withdraw", "hold", "unrelated"):
@@ -1058,6 +1068,7 @@ class EvidenceBoundary(unittest.TestCase):
                 with self.subTest(kind=kind, action=action):
                     self.world(run, seed=17)
 
+    @logic_only(MATRIX)
     def test_first_parent_chain_necessity(self):
         for missing in ("blob", "commit"):
             for substitute in (False, True):
@@ -1089,6 +1100,7 @@ class EvidenceBoundary(unittest.TestCase):
                 with self.subTest(missing=missing, substitute=substitute):
                     self.world(run)
 
+    @logic_only(MATRIX)
     def test_history_precedes_scan_filters(self):
         for short in (True, False):
             for state in ("pending", "success"):
@@ -1109,6 +1121,7 @@ class EvidenceBoundary(unittest.TestCase):
                 with self.subTest(short=short, state=state):
                     self.world(run)
 
+    @logic_only(MATRIX)
     def test_redundant_hold_after_loss(self):
         for route in ("open", "retry", "readback"):
             for reorder in (False, True):
@@ -1144,6 +1157,7 @@ class EvidenceBoundary(unittest.TestCase):
                 with self.subTest(route=route, reorder=reorder):
                     self.world(run, seed=17)
 
+    @logic_only(MATRIX)
     def test_only_success_names_base(self):
         from unittest.mock import patch
         for urls in (False, True):
@@ -1208,6 +1222,7 @@ class EvidenceBoundary(unittest.TestCase):
             with self.subTest(missing=missing):
                 self.world(run)
 
+@logic_only(MATRIX)
 class MissingCommit(unittest.TestCase):
     world = Observation.world
     integration = Observation.integration
@@ -1377,6 +1392,7 @@ class MissingCommit(unittest.TestCase):
                 self.world(run)
 
 
+@logic_only(MATRIX)
 class ObservationCut(unittest.TestCase):
     world = MissingCommit.world
     twin_merge = MissingCommit.twin_merge
