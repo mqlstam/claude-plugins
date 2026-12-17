@@ -31,8 +31,9 @@ jobs:
             # This job took 16m06s at 3d08e7a (run 49799353355). Twice that rounds up to 33 minutes.
             timeout: 33
           - os: macos-latest
-            # This job took 21m54s at 3d08e7a (run 49799353355). Twice that rounds up to 44 minutes.
-            timeout: 44
+            # This job, after the system-only split, took 10m40s at 65a2f3b (run 50180293863).
+            # Twice that rounds up to 22 minutes.
+            timeout: 22
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout }}
     steps:
