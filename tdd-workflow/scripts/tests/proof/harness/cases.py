@@ -2840,6 +2840,98 @@ FIX7_PASS = {"hold-released": hold_released, "hold-held-on": hold_held_on,
                 for missing in ("head", "parent")}}
 
 
+def conflict_resolved(w):
+    """G, the resolution of a conflict merge of B into W, covered here only by rule 3: W's
+    full review and G's integration review of it. Returns S (whose `item` git's merge of
+    W and B needs), W, B and G."""
+    s = w.on_main({"item": "old"}, "S")
+    work = w.change(s, "W", {"item": "ours"})
+    review = w.review(work)
+    base = w.on_main({"item": "theirs"}, "B")
+    proposed, conflicts = merge(w.dev, work, base)
+    assert conflicts == {"item"}
+    g = commit(w.dev, "G", edit(w.dev, proposed, {"item": "resolved"}), work, base)
+    w.review(g, integration=review)
+    return s, work, base, g
+
+
+def stopped_by_server(w, subject, parent, changes):
+    """An unrelated commit, sent, whose `withdraw` the server stops after its first post:
+    its hold stands in the clone."""
+    c = w.change(parent, subject, changes)
+    w.send(c)
+    w.server.arm("statuses", 1, after_post=True)
+    w.withdraw(c)
+    if not w.holds(w.dev).get(c):
+        raise RuntimeError(f"the stopped withdraw {subject} left no hold")
+    return c
+
+
+def green_after_own_hold(w):
+    """Section 1, Cannot tell is `pending`, as the call leaves the clone (the read of
+    65a2f3b, F3; the reader's `green_after_own_hold.py`): G is covered only by rule 3; a
+    stopped `withdraw U` leaves the clone's one hold; another poster puts a `success` the
+    gate can take on G; one blob git's merge needs is taken out. The whole `withdraw U`
+    marks nothing and ends its hold: nothing stands as it leaves the clone, so G keeps
+    its `success`, and the answer names the merge it could not walk."""
+    s, _work, base, g = conflict_resolved(w)
+    w.send(g, branch="topic")
+    w.server.add_pull(g)
+    u = stopped_by_server(w, "U", base, {"other": "unrelated"})
+    one = git(w.remote, "merge-base", w.server.tip, g).strip()
+    w.server.put(g, "success", "published elsewhere",
+                 f"https://github.com/{w.server.full_name()}/compare/{one}...{g}")
+    removed = w.remove_object(w.dev, blobs(w.dev, s)["item"])
+    w.withdraw(u)
+    w.put_back(w.dev, removed)
+    w.publish(g, pull=False)
+
+
+def cross_clone_release(w):
+    """Section 1, Held (iii) and (iv) (the read of 65a2f3b, F1; the reader's
+    `cross_clone_release.py`): dev's stopped `withdraw U` puts its hold's `pending` on G.
+    A second clone, which holds a review of its own and never held a hold of U, runs
+    `withdraw U` whole: it releases nothing, since the hold that put G's `pending` is not
+    its own, whatever the description says. `publish G` in dev answers `held`; dev's whole
+    `withdraw U` releases G, and dev publishes it again."""
+    g = w.change(w.base, "G", {"g": "gee"})
+    w.review(g)
+    w.publish(g)
+    other = w.clone()
+    k = w.change(w.base, "K", {"k": "kay"}, repo=other)
+    w.review(k, repo=other)
+    u = stopped_by_server(w, "U", w.base, {"u": "you"})
+    for oid in (u, g):
+        git(other, "fetch", "-q", "origin", oid)
+    w.withdraw(u, repo=other)
+    w.publish(g, pull=False)
+    w.withdraw(u)
+    w.publish(g, pull=False)
+
+
+def released_other_hold_blind(w):
+    """Section 1, Held (iii)'s order (the read of 65a2f3b, F4, as e77 has it; the reader's
+    `released_other_hold_blind.py`): G, covered only by rule 3, published; stopped
+    `withdraw U` and `withdraw X` leave two holds, X's listing every review here; one blob
+    git's merge needs is taken out. The whole `withdraw U` cannot tell G while X's hold
+    stands: G gets X's `pending`, listed in `pending`, never the fetch's, so X's whole call
+    judges it next. Put back, the whole `withdraw X`, then `publish G`."""
+    s, _work, base, g = conflict_resolved(w)
+    w.publish(g)
+    u = stopped_by_server(w, "U", base, {"other": "unrelated"})
+    x = stopped_by_server(w, "X", base, {"third": "elsewhere"})
+    removed = w.remove_object(w.dev, blobs(w.dev, s)["item"])
+    w.withdraw(u)
+    w.put_back(w.dev, removed)
+    w.withdraw(x)
+    w.publish(g, pull=False)
+
+
+FIX8_PASS = {"green-after-own-hold": green_after_own_hold,
+             "cross-clone-release": cross_clone_release,
+             "released-other-hold-blind": released_other_hold_blind}
+
+
 OBJECTS_PASS = {f"objects-{where}-{direction}": (
     lambda w, hook=hook, direction=direction: moved_inside(w, hook, direction))
     for where, hook in (("git", "merge-tree"), ("request", "request"))
@@ -2857,7 +2949,7 @@ CASES = {
     "clone-driver": lambda w: conflict(w, driver=True),
     **ADDITIONS, **THIRD_PASS, **FOURTH_PASS, **FIFTH_PASS, **SIXTH_PASS, **SEVENTH_PASS,
     **EIGHTH_PASS, **NINTH_PASS, **FIX2_PASS, **FIX3_PASS, **FIX4_PASS, **FIX5_PASS,
-    **FIX6_PASS, **HOLD_PASS, **OBJECTS_PASS, **FIX7_PASS,
+    **FIX6_PASS, **HOLD_PASS, **OBJECTS_PASS, **FIX7_PASS, **FIX8_PASS,
     "shallow-side": lambda w: shallow_side(w, False),
     "shallow-side-whole": lambda w: shallow_side(w, True),
 }

@@ -1223,6 +1223,16 @@ MUTATIONS.update({
          '                    elif how == "absent":\n'
          "                        to_pend.append((head_oid, None))\n"),
     ],
+    # A whole `withdraw` takes the heads its own hold put `pending` on by the description
+    # alone, which another clone's hold of the same commit may have put (the read of
+    # 65a2f3b, F1: the rule at 65a2f3b).
+    "released-by-text": [
+        ("            own_pending = _pending_description(commit) if ends_hold else None\n",
+         "            own_pending = (\n"
+         "                _pending_description(commit) if not stopped and all(h[\"commit\"] != "
+         "commit for h in holds) else None\n"
+         "            )\n"),
+    ],
     # A refusal of `publish` drops what git did not answer on its cure's walk (F9).
     "cure-drops-questions": [
         ('                unanswered=tuple({"question": q, "cure": _fetch_cure(f"publish {head}")} '
@@ -1415,6 +1425,7 @@ WITNESSES = {
     "released-unlisted": (("hold-released", "report"),),
     "released-over-held": (("hold-held-on", "held"),),
     "released-not-told": (("hold-ends-untold-parent", "held"),),
+    "released-by-text": (("cross-clone-release", "held"),),
     "busy-posts": (("withdraw-inside-publish", "lock"),
                    ("rd4-second-withdraw-stale", "lock"),
                    ("mo-race", "lock")),

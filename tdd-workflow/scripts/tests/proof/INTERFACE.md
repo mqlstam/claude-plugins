@@ -48,14 +48,15 @@ false, `pending` where the clone cannot tell. What follows from it, and nothing 
   with no review of it marked or held; an object missing elsewhere does not unshow it, and
   a way the walk with the marks finds with no review held shows it whatever an earlier
   walk met. It is false only when one way covers it with every review read as unmarked
-  (that way walked whole; the rest of that walk need not be) and the walk with the marks
-  and holds is whole and finds no way (the read of `0378cc0`, F4 and F8: "whole" is the
-  walk with the marks, and git may answer differently within one call, since the lock
+  (that way walked whole; the rest of that walk need not be) and the walk with the marks,
+  the holds lifted, is whole and finds no way (the read of `0378cc0`, F4 and F8: "whole"
+  is the walk with the marks; the read of `65a2f3b`, doubt 2: a hold never makes a claim
+  false, and git may answer differently within one call, since the lock
   holds the plugin's commands and not git's). When the call finds no such
   way and cannot walk the rest (an object gone, a shallow or partial clone, or an object
-  gone during the call), while a mark or a hold stands in the clone as the call read it
-  (a hold the call itself ends counts: it judges before it removes it), the clone cannot
-  tell: a green head the call judges gets `pending` with the cure "fetch, then publish
+  gone during the call), while a mark or a hold stands in the clone (as the call leaves
+  it: its own marks written, a hold it ends gone; the read of `65a2f3b`, F3), the clone
+  cannot tell: a green head the call judges gets `pending` with the cure "fetch, then publish
   again", never `failure` and never `success`. An object read from the server stands in
   for none: the cure is the fetch.
 - *A `success` the gate cannot take claims nothing.* One whose named base is no longer the
@@ -219,14 +220,27 @@ Terms the sentence rests on (the product's, not the rule's):
   way through what the call could not walk is held up, never failed. (ii) speaks of the
   heads the call read: a call cut before it read the list leaves them to its next run.
   (iii) A hold ends only when a `withdraw` of the same commit in that clone judges it
-  whole: it writes its marks, then removes the hold. The marks are then a whole call's. A
+  whole: it writes its marks, makes every correction below, and removes the hold as its
+  last write, only when the call answers `withdrawn`; otherwise the hold stands and the
+  answer is `unread` or `unconfirmed` (section 4's order), naming the posts not confirmed
+  and the hold, and listing in `released` the heads it did release: a released head's
+  description already names the withdrawal complete, and the rerun, finding the hold as
+  it read it, leaves that head alone (the read of `65a2f3b`, F1). The marks are then a whole call's. A
   whole `withdraw` judges an open head whose newest is `pending` as it judges a green one,
   against its marks and the holds still standing: one that needs a withdrawn review gets
   `failure`, one a standing hold still holds up stays `pending`, and one covered is listed
-  in `republish`. A head whose newest is a `pending` this call's own hold put, that the
-  clone cannot tell (*Cannot tell is `pending`*; that hold stood when the call read the
-  clone, also where nothing stands after it), gets `pending` with the fetch's
-  description and is listed in `pending`. One the clone walks whole, that the call
+  in `republish`. A head whose newest is a `pending` this call's own hold put (the hold
+  of this commit standing in this clone as the call read it; a description alone, which
+  another clone's hold of the same commit may have put, never shows that: the read of
+  `65a2f3b`, F1) is judged in this order. One that needs a withdrawn review gets
+  `failure`; one covered is listed in `republish`; one a standing hold of another commit
+  holds up, or may hold up (the clone cannot tell it while that hold stands, as `held`
+  in section 4: the oldest such hold), gets that hold's `pending`; one the clone cannot
+  walk whole while no other hold stands gets `pending` with the fetch's description and
+  is listed in `pending`, also where nothing stands after the call (the read of
+  `65a2f3b`, F4, and the builder's check of it: read narrowly, as a way found with the
+  holds lifted, "may" left the heads a stopped call cannot walk with a fetch `pending`
+  that no whole call revisits, and nothing was ever released). One the clone walks whole, that the call
   neither fails, nor lists in `republish`, nor finds held by a standing hold, is not
   this clone's to judge: the call posts over it `pending` with the description
   `withdrawal of <c12> complete: publish <h12> again where it was published` and lists
@@ -437,8 +451,10 @@ Terms the sentence rests on (the product's, not the rule's):
     (commit, fetch, gc, worktree add) run while the lock is held, and that the lock is
     still taken at once when they end. The
     holder writes its pid, command and start time into `<common git dir>/verify-verdict.lock`
-    for `busy` to name; that file is only a label: removed, `busy` still holds and names
-    the holder as unknown. `publish` and `withdraw` take the lock themselves, as the
+    for `busy` to name, and empties it before it lets the lock go; that file is only a
+    label: removed, empty, or naming a process that has ended (a holder killed, or a
+    foreign tool's lock), `busy` still holds and names the holder as unknown (the read of
+    `65a2f3b`, F5). `publish` and `withdraw` take the lock themselves, as the
     functions the harness calls, and their command lines ask GitHub nothing, a token
     included, before the lock is theirs (F1). The label is the one file a call may write
     in the git directory besides markers and holds; the harness reads nothing from it.
@@ -559,8 +575,10 @@ withdraw -> {"outcome": "withdrawn" | "incomplete" | "unconfirmed" | "refused" |
 commit's newest was a `success` the gate can take, a mark or a hold stands in the clone,
 and the clone cannot tell (no way walked whole with nothing marked or held, and the
 rest not walkable), so a `pending` was put over that `success`
-(or one read back already stood). Where a hold stands and the commit's cover may need a
-review it lists, the `pending` is the hold's (`held`, below); otherwise its description
+(or one read back already stood). Where a hold stands, the commit's cover may need a
+review it lists: the clone cannot tell without it. The `pending` is then the oldest
+standing hold's (`held`, below), whose cure, the withdrawal run again whole, lets the
+next whole call judge the head; where only marks stand, its description
 is `Review evidence missing after withdrawal. Fetch the history and publish again.` Where
 no `success` the gate can take was the newest, the same clone answers `refused`, posts
 nothing, and names the fetch. A `withdraw` puts the same `pending` on an open head it
@@ -763,6 +781,7 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `released-not-told` | A whole `withdraw` releases a head its own hold held up that the clone cannot tell, instead of giving it the fetch's `pending`: only a head not in the clone gets that. (`hold-ends-untold-parent`: G's parent Q taken out of the clone after the stopped `withdraw U`.) |
 | `cure-drops-questions` | A refusal of `publish` names none of the questions git did not answer on its cure's walk. (The unit witness `test_proof_witnesses.CureQuestionWitnessTest`, the builder's world: H, an unreviewed resolution of a conflict merge, one blob of its side taken out; the cure needs git's merge of its parents.) |
 | `held-drops-questions` | `held` names none of the questions the walk with the marks and holds did not get answered. (`held-asks`: G, covered by its twin H's full review, which a stopped `withdraw H` holds, and by an integration read after the hold, whose merge needs a blob taken out of the clone.) |
+| `released-by-text` | A whole `withdraw` takes the heads whose `pending` its own hold put by the description alone (the rule at `65a2f3b`): with no hold of the commit in this clone, it releases a head another clone's hold of the same commit holds up. (`cross-clone-release`: dev's stopped `withdraw U` puts its hold's `pending` on G; a second clone, which never held U, runs `withdraw U` whole and must leave G alone.) |
 
 ## 7. Running
 

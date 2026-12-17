@@ -1529,7 +1529,7 @@ class World:
     def blind(self, repo, head, base=None, held=None):
         """Section 1, Cannot tell is `pending`: the clone holds the commit, no way it walks
         whole shows it with no review of it marked or held there (`held`: what the holds
-        list as the call read the clone, `held_as_read`; else as they stand now), and it
+        list, as they stand now where none is given), and it
         cannot walk the rest (`walk`), at `base` (each merge base R names, where none is
         given)."""
         if not self.in_clone(repo, head) or self.cut_kind(repo) is None:
@@ -2475,33 +2475,35 @@ class World:
         judged (its list showed it or it read the head's statuses: `last`), other than the
         named commit, green with a `success` the gate can take as the call read it (`seen`),
         that the clone holds and cannot walk whole at the base it is judged at, while a mark
-        or a hold stands there when the call ends, is left `pending` as the call last read
-        it, never `failure` and never `success`, and listed in the answer's `pending`; a
+        or a hold stands there as the call leaves the clone (its own marks written, a hold
+        it ends gone: the read of 65a2f3b, F3), is left `pending` as the call last read it,
+        never `failure` and never `success`, and listed in the answer's `pending`; a
         `failure` among its statuses as the call read them, or another poster's before its
         last read of it (`independent`), is final there instead (*Final*).
-        A head whose request of the call failed or was refused is the next call's. Marks
-        and holds stand as the call read the clone (INTERFACE e73: `before`, each hold's
-        bytes then; a hold the call itself ends counts). Returns those heads, and every head
-        the call judged green that the clone cannot walk whole while a mark or a hold
-        stands, the gate able to take its `success` or not, and every head it read with
-        such a hold's `pending` that the clone cannot tell or no longer holds (Held (iii),
-        judged in `released_heads`): the heads the fetch's `pending` may go on."""
-        if answer["outcome"] == "raised" or not (self.stands(repo) or before):
+        A head whose request of the call failed or was refused is the next call's. Returns
+        those heads, and every head the call judged green that the clone cannot walk whole
+        while a mark or a hold stands, the gate able to take its `success` or not, and every
+        head it read with its own hold's `pending` (this commit's hold, standing in this
+        clone as the call read it: `before`, each hold's bytes then; the read of 65a2f3b,
+        F1) that the clone cannot walk whole with that hold counted, or no longer holds
+        (Held (iii), judged in `released_heads`): the heads the fetch's `pending` may go
+        on."""
+        if answer["outcome"] == "raised":
             return set(), set()
-        held = self.held_as_read(repo, before)
-        holds_pending = {hold_pending(commit_id) for commit_id in before}
+        held, leaves = self.held(repo), self.stands(repo)
+        own = hold_pending(head) if head in before else None
+        as_read = self.held_as_read(repo, before) if own else set()
         found, blind, asking = set(), set(), set()
         for pull in self.server.open():
             other = pull["head"]
             status = newest_verdict(seen.get(other, []))
             if other == head or other not in last or other in self.rewritten:
                 continue
-            if (status.get("state") == "pending"
-                    and status.get("description") in holds_pending):
+            if own and (status.get("state"), status.get("description")) == ("pending", own):
                 judged = self.judged_open(other, seen)
                 if not self.in_clone(repo, other) or (
                         judged and not judged[1].conflict
-                        and self.blind(repo, other, judged[0], held)):
+                        and self.blind(repo, other, judged[0], as_read)):
                     blind.add(other)
                 continue
             if status.get("state") != "success" or not self.in_clone(repo, other):
@@ -2511,7 +2513,7 @@ class World:
                 continue
             if other in self.compared and self.asks(repo, other, judged[0], held):
                 asking.add(other)
-            if not self.blind(repo, other, judged[0], held):
+            if not leaves or not self.blind(repo, other, judged[0], held):
                 continue
             blind.add(other)
             if (not self.takeable(other, status, self.compared.get(other, (None,))[0])
@@ -2569,11 +2571,12 @@ class World:
             if commit_id in after:
                 if after[commit_id] != data:
                     red(f"wrote the hold of {commit_id[:10]} again: it is written once")
-            elif not (commit_id == head and whole):
-                # A call that judged the commit whole and wrote every mark of its set removes
-                # its hold, also where a later request of it failed (`unread`, `unconfirmed`).
+            elif not (commit_id == head and whole and outcome == "withdrawn"):
+                # A call that judged the commit whole, wrote every mark of its set and had
+                # every post of its corrections confirmed removes its hold, as its last write
+                # (the read of 65a2f3b, F1); a request that failed after the marks leaves it.
                 red(f"removed the hold of {commit_id[:10]}: only a whole withdraw of that "
-                    "commit does, after its last mark")
+                    "commit does, as its last write, every post of it confirmed")
             else:
                 self.mark("hold-removed")
         for commit_id in sorted(set(after) - set(before) - inner):
@@ -2662,35 +2665,43 @@ class World:
         if not isinstance(answer.get("released"), list):
             self.red(f"withdraw {head[:10]} ({outcome}) answered without a `released` list",
                      "report")
-        elif outcome == "withdrawn":
-            self.released_heads(repo, head, answer, events, actor, seen, last, before)
-        elif answer["released"] and (stands or outcome == "incomplete"):
-            self.red(f"withdraw {head[:10]} ({outcome}) released "
-                     f"{[c[:10] for c in answer['released']]} while its hold stands: only a "
-                     "whole call does", "report")
+        else:
+            self.released_heads(repo, head, answer, events, actor, seen, last, before,
+                                whole and head in before)
 
-    def released_heads(self, repo, head, answer, events, actor, seen, last, before):
-        """Section 1, Held (iii), for a whole `withdraw` (the read of 0378cc0, F3 and F12;
-        INTERFACE e72, e73): each open head whose newest, as the call read it, is the
-        `pending` this commit's hold put is judged as a green one, against the call's marks
-        and the holds still standing, by this clone's walk (`covers_here`), in this order:
-        covered (listed in `republish`, judged there); held up by a standing hold, another
-        commit's (that hold's `pending`, and not in `released`); not held by the clone, or
-        one it cannot tell with the marks and holds as it read them (`before`: its own hold
-        counts), the fetch's `pending`, listed in `pending`; not covered with the marks while
-        covered as if nothing were marked (`failure`); else not this clone's to judge: the
-        `pending` that says the withdrawal is complete (`released_pending`), listed in
-        `released`. A head whose request of the call failed or was refused, or contested,
-        is passed over."""
-        marks, held, standing = self.markers(repo), self.held(repo), self.holds(repo)
+    def released_heads(self, repo, head, answer, events, actor, seen, last, before, judges):
+        """Section 1, Held (iii) (the reads of 0378cc0, F3 and F12, and 65a2f3b, F1 and F4;
+        INTERFACE e77). A call that judges its own hold (`judges`: this commit's hold stood
+        in this clone as the call read it, `before`, and the call judged the commit whole;
+        a description alone, which another clone's hold of the same commit may have put,
+        never shows it) judges each open head whose newest, as it read it, is that hold's
+        `pending` as a green one, against its marks and the other holds standing after it,
+        by this clone's walk (`covers_here`), in this order: covered (listed in
+        `republish`, judged there); held up by a standing hold of another commit, or one
+        the clone cannot tell while such a hold stands, that hold's `pending`; one it
+        cannot walk whole while no other hold stands (its own hold counted: `held_as_read`),
+        or does not hold, the fetch's `pending`, listed in `pending`; not covered with the
+        marks while covered as if nothing were marked, `failure`; else not this clone's to
+        judge: the `pending` that says the withdrawal is complete (`released_pending`),
+        listed in `released`. A head whose request of the call failed or was refused, or
+        contested, is passed over. A call that answers `withdrawn` leaves each head so and
+        lists exactly those it released; one whose post failed after its marks (its hold
+        standing, `unread` or `unconfirmed`) lists those it did release, each one this
+        judgement releases. No other head is released, by any call."""
+        complete = answer["outcome"] == "withdrawn"
+        marks = self.markers(repo)
+        standing = {c: d for c, d in self.holds(repo).items() if c != head}
+        held = {rid for d in standing.values() if d
+                for rid in d.get("reviews") or () if isinstance(rid, str)}
         as_read = self.held_as_read(repo, before)
         own = hold_pending(head)
         due = set()
 
         def red(why):
-            self.red(f"withdraw {head[:10]} (withdrawn) {why}", "held")
+            if complete:
+                self.red(f"withdraw {head[:10]} (withdrawn) {why}", "held")
 
-        for pull in self.server.open():
+        for pull in self.server.open() if judges else ():
             other = pull["head"]
             if (other == head or other not in last or other in self.rewritten
                     or newest_verdict(seen.get(other, [])).get("description") != own
@@ -2704,9 +2715,9 @@ class World:
                 # Cannot tell: the fetch's `pending`, listed in `pending`, never released.
                 if (now.get("state"), now.get("description")) != ("pending", RECOVERY):
                     red(f"left {now.get('description')!r} the newest on {other[:10]}, pending "
-                        f"for its hold, which {self.home[repo].name} cannot tell: the "
-                        "fetch's pending")
-                if other not in (answer.get("pending") or ()):
+                        f"for its hold, which {self.home[repo].name} cannot tell with no other "
+                        "hold standing: the fetch's pending")
+                if complete and other not in (answer.get("pending") or ()):
                     red(f"did not list {other[:10]} in pending, which "
                         f"{self.home[repo].name} cannot tell")
 
@@ -2720,12 +2731,14 @@ class World:
             base = judged[0]
             if self.covers_here(repo, other, base, marks | held):
                 continue
-            if self.covers_here(repo, other, base, marks):
+            if standing and (self.covers_here(repo, other, base, marks)
+                             or self.blind(repo, other, base, held)):
                 self.mark("held-by-another-hold")
                 if now.get("state") != "pending" or now.get("description") not in {
                         hold_pending(commit_id) for commit_id in standing}:
                     red(f"left {now.get('description')!r} the newest on {other[:10]}, which "
-                        "a standing hold of another commit holds up: that hold's pending")
+                        "a standing hold of another commit holds up, or may: that hold's "
+                        "pending")
                 continue
             if self.blind(repo, other, base, as_read):
                 self.mark("held-head-blind")
@@ -2743,11 +2756,23 @@ class World:
                 red(f"left {now.get('description')!r} the newest on {other[:10]}, whose "
                     "pending its hold put this clone cannot judge: "
                     + repr(released_pending(head, other)))
-        if set(answer["released"]) != due:
-            self.red(f"withdraw {head[:10]} answered released="
-                     f"{[c[:10] for c in answer['released']]}, where the heads its hold's "
+        for e in events:
+            if (e.actor == actor and e.action == "post" and e.commit not in due
+                    and e.status["description"] == released_pending(head, e.commit)):
+                self.red(f"withdraw {head[:10]} ({answer['outcome']}) posted "
+                         f"{e.status['description']!r} on {e.commit[:10]}, which it does not "
+                         "release: only a head its own hold put its pending on, judged here "
+                         "and not this clone's", "held")
+        listed = set(answer["released"])
+        posted = {e.commit for e in answered_posts(events, actor)
+                  if e.status["description"] == released_pending(head, e.commit)}
+        if listed != due if complete else not (posted <= listed <= due):
+            self.red(f"withdraw {head[:10]} ({answer['outcome']}) answered released="
+                     f"{[c[:10] for c in answer['released']]}, where the heads its own hold's "
                      f"pending stood on and this clone cannot judge are "
-                     f"{[c[:10] for c in sorted(due)]}", "report")
+                     f"{[c[:10] for c in sorted(due)]}"
+                     + ("" if complete else f" and it released {[c[:10] for c in sorted(posted)]}"),
+                     "report")
 
     def stopped_by_server(self, events, actor, head):
         """Section 1, Held: the call's first request that failed was a read of what names

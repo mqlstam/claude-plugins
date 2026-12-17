@@ -884,8 +884,10 @@ covers it); otherwise it cannot tell (`Walk.told`). A first form walked "whole" 
 holds masked as well, and so read a clone that tells `held` as blind (`alternative-held`).
 0378cc0 asked the unmarked walk to be whole as well, which made a clone that can tell a
 false claim (one way covers it as if unmarked, and some other way it cannot walk) blind.
-Marks and holds are those that stood as the call read the clone (INTERFACE e73,
-`World.held_as_read`): a hold the call itself ends counts.
+Marks and holds are those that stand as the call leaves the clone, its own marks
+written and a hold it ends gone (INTERFACE e75, the read of 65a2f3b, F3, which withdrew
+e73's "as read" from *Cannot tell*); only a head carrying the call's own hold's `pending`
+is told with that hold counted (`World.held_as_read`, Held (iii)).
 
 **An answer keeps its stop, widened (F9).** Wherever no way the clone walks shows a commit
 the call judged, and its walk with the marks and holds meets an object the clone lacks, or
@@ -953,3 +955,31 @@ and runs on Linux: `withdraw-unjudged`, `copy-clone`, `lane-publish`, `clone-dri
 `user-attributes`, `git-environment`, `mo-shallow-then-whole-dated`, `mo-sibling-*`,
 `mo-not-fetched`, `mo-missing-blob`, `mo-cut-whole` and `mo-race` left it. The lock's
 `flock` on a directory is held on macOS by `test_verify_lock.py`.
+
+## Added for the read of 65a2f3b (F1, F3, F4; INTERFACE e75)
+
+**Cannot tell, as the call leaves the clone (F3).** `blind_heads` judges a green head
+against the marks and holds that stand after the call: a whole `withdraw` that marks
+nothing and ends the clone's only hold leaves nothing standing, so a head it cannot walk
+keeps its `success` (`green-after-own-hold`, the reader's world). An answer still names
+what its walk did not get answered (*An answer keeps its stop*), whether or not anything
+stands.
+
+**This call's own hold (F1).** Held (iii) is judged only where the hold of the named commit
+stood in this clone as the call read it (`before`) and the call judged the commit whole; a
+description that names the commit and says its withdrawal is incomplete may have been put
+by another clone's hold of the same commit, and shows nothing. A `released` post on a head
+outside that judgement is red in any call (`cross-clone-release`: a second clone's whole
+`withdraw U` while dev's hold of U stands; the mutation `released-by-text`). The hold's
+removal is the whole call's last write, made only when it answers `withdrawn`; a call
+whose post failed after its marks keeps the hold, answers `unread` or `unconfirmed`, and
+lists in `released` the heads it did release (each one the judgement releases), while a
+`withdrawn` call lists exactly those. The cut worlds hold it: `mo-cut-whole`, cut after
+the marks, keeps the hold until the rerun.
+
+**Another hold standing (F4, as e77 has it).** A head carrying the call's own hold's
+`pending` that another standing hold holds up, or that the clone cannot tell while such a
+hold stands, gets that hold's `pending`, whose cure brings it to that hold's whole call;
+only where no other hold stands does a head the clone cannot walk (its own hold counted)
+get the fetch's (`released-other-hold-blind`: X's hold stands when the whole `withdraw U`
+cannot walk G, and G gets X's `pending`).
