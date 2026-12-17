@@ -1494,3 +1494,43 @@ class ObservationCut(unittest.TestCase):
             self.assertEqual(result["outcome"], "unconfirmed", result)
         self.world(run)
 
+
+
+class ObjectBackWithinCall(unittest.TestCase):
+    """An object git did not have for one evaluation of a call and has for the next, as a
+    fetch in another worktree of the clone would do: the lock holds the plugin's commands,
+    not git's (*Cannot tell is `pending`*)."""
+
+    def test_covered_with_the_marks_and_nothing_held_is_shown(self):
+        from unittest.mock import patch
+        for command in ("withdraw", "publish"):
+            def run(w):
+                s, _, b, g = Observation.integration(None, w)
+                w.publish(g)
+                x = w.change(b, "X", {"x": "x"})
+                w.review(x)
+                w.publish(x)
+                cut = w.remove_object(w.dev, blobs(w.dev, s)["item"])
+                if command == "publish":
+                    w.withdraw(x)  # X's mark stands; G cannot be told without the blob
+                    self.assertEqual(w.server.verdict(g), "pending")
+                original, first = vv._evaluate_covers, []
+
+                def evaluate(sandbox, receipts, commit, base):
+                    cov = original(sandbox, receipts, commit, base)
+                    if commit == g and not first:
+                        first.append(cov.covered)
+                        w.put_back(w.dev, cut)  # back before the next evaluation of G
+                    return cov
+                with patch.object(vv, "_evaluate_covers", evaluate):
+                    if command == "withdraw":
+                        self.assertIn(g, w.withdraw(x)["kept"])
+                    else:
+                        self.assertEqual(w.publish(g, pull=False)["outcome"], "published")
+                self.assertEqual(first, [False])
+                self.assertEqual(w.server.verdict(g), "success")
+            with self.subTest(command=command):
+                w = _run_world(run)
+                # The instrument's own put-back is the one write the World sees in the call.
+                rest = [p for p in w.problems if p.prop != "writes"]
+                self.assertFalse(rest, rest)

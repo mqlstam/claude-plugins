@@ -2421,20 +2421,27 @@ class _Claim:
 def _judge_claim(
     sandbox: _Sandbox, receipts: dict[str, _Receipt], holds: list[dict], commit: str, base: str
 ) -> _Claim:
-    """`shown`: covered. Where a mark or a hold stands: `held` when covered with the held
-    reviews and not without them; `false` when covered without the marks and, with every
-    question answered, not with them; `cannot` when git did not answer what would tell, held
-    up and never failed (*Cannot tell is `pending`*), the pending the oldest standing hold's
-    (the first of `holds`): a call that cannot walk rules no held review out. `unshown`: not covered, and no mark or hold takes a way from it."""
+    """`shown`: covered by a way with no review marked or held, whichever evaluation finds it
+    (git may answer one evaluation and not an earlier one: the lock holds the plugin's
+    commands, not git's). Where a mark or a hold stands: `held` when covered with the held
+    reviews and not without them; `false` when one way covers it as if unmarked and the walk
+    with the marks and holds is whole and finds no way; `cannot` when git did not answer what
+    would tell, held up and never failed (*Cannot tell is `pending`*), the pending the oldest
+    standing hold's (the first of `holds`): a call that cannot walk rules no held review out.
+    `unshown`: not covered, and no mark or hold takes a way from it."""
     live = _evaluate_covers(sandbox, receipts, commit, base)
     if live.covered:
         return _Claim("shown", live)
     if not holds and not any(r.marked for r in receipts.values()):
         return _Claim("unshown", live, unanswered=live.unanswered)
     with_marks = _evaluate_covers(sandbox, _without_holds(receipts), commit, base)
-    holding = _holding(receipts, with_marks.receipts) if with_marks.covered else []
-    if holding:
-        return _Claim("held", with_marks, holding[0])
+    if with_marks.covered:
+        holding = _holding(receipts, with_marks.receipts)
+        if not holding:
+            return _Claim("shown", with_marks)
+        # What the live walk did not get answered stays a question beside `held` (*An answer
+        # keeps its stop*).
+        return _Claim("held", with_marks, holding[0], live.unanswered)
     free = _evaluate_covers(sandbox, _as_if_unmarked(receipts), commit, base)
     if free.covered and not with_marks.unanswered:
         return _Claim("false", free)
