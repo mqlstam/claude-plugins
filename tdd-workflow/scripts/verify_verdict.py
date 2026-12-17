@@ -3454,16 +3454,19 @@ def _withdraw_locked(
         if not server_unread:  # the server's question is its request's own (`_Asked`)
             questions.extend({"question": q, "cure": hold_cure(commit)} for q in unanswered)
 
-        # In this order: the hold of a stopped call, its marks, and only in a whole call the
-        # removal of this commit's hold, after its last mark. A clone with no review holds none.
+        # In this order: the hold of a stopped call, its marks, its corrections, and only in a
+        # whole call whose every correction was confirmed the removal of this commit's hold,
+        # its last write, so that a run after a cut still finds the hold that put its
+        # `pending` (*Held* (iii)). A clone with no review holds none.
         hold_path = reviews_dir / f"{commit}.hold.json"
+        # This call's own hold: the hold of this commit standing in this clone as the call
+        # read it, never a description, which another clone's hold of it may have put.
         own_hold = next((h for h in holds if h["commit"] == commit), None)
         stopped = bool(unanswered) and bool(held_reviews)
         if stopped:
             written = {"commit": commit, "reason": reason, "at": _now_utc(), "reviews": held_reviews, "unanswered": unanswered}
             _write_marker(hold_path, written)
             if own_hold is None:
-                own_hold = written
                 holds.append(written)
         # Every receipt this withdrawal marks, its markers written by an earlier run of it
         # included; only a missing marker is written.
@@ -3474,12 +3477,13 @@ def _withdraw_locked(
                 {"id": rid, "reason": reason, "at": timestamp, "commit": commit},
             )
             marked_written.append(rid)
-        hold_removed = False
-        if not unanswered and own_hold is not None:
-            hold_path.unlink(missing_ok=True)
+        # A whole call judges the heads against the holds of other commits; its own stands in
+        # the clone until its last write, and in the answer wherever the call ends short.
+        ends_hold = not unanswered and own_hold is not None
+        own_at = holds.index(own_hold) if ends_hold else 0
+        if ends_hold:
             holds.remove(own_hold)
-            hold_removed = True
-        # The receipts as this call left them: its marks, and the holds standing now.
+        # The receipts as this call judges them: its marks, and the holds of other commits.
         receipts = {
             rid: replace(
                 r,
@@ -3494,7 +3498,7 @@ def _withdraw_locked(
         # every head whose newest is `pending` while it holds a review, each judged as the call
         # last read it (*One observation per head*), so a second withdraw completes an
         # interrupted one.
-        scan_green = any_mark or bool(marked_written) or bool(holds) or hold_removed
+        scan_green = any_mark or bool(marked_written) or bool(holds) or ends_hold
         if scan_green or held_reviews:
             try:
                 if branch is None:
@@ -3607,11 +3611,9 @@ def _withdraw_locked(
                 if read is not None:
                     pointers[head_oid] = _pointer(read)
 
-            # A whole call's own hold no longer stands: the `pending` it put on a head is
-            # replaced where this clone does not judge the head again (*Held* (iii)).
-            own_pending = (
-                _pending_description(commit) if not stopped and all(h["commit"] != commit for h in holds) else None
-            )
+            # A whole call ends its own hold: the `pending` that hold put on a head is replaced
+            # where this clone does not judge the head again (*Held* (iii)).
+            own_pending = _pending_description(commit) if ends_hold else None
 
             for head_oid, url, read, state in work:
                 how, hold, read, stops = judge(head_oid, url, read)
@@ -3700,15 +3702,24 @@ def _withdraw_locked(
     failed.extend(rb.restored)
     if rb.error is not None:
         errors.append(rb.error)
+    # The call's last write: its own hold ends only where every correction was confirmed.
+    # Otherwise it stands, and the answer, `unconfirmed` or `unread` (they come before
+    # `incomplete`), names it and the posts not confirmed (*Held* (iii)).
+    hold_stands: list[str] = []
+    if ends_hold and (rb.unconfirmed or refusals or rb.refusals or errors):
+        holds.insert(own_at, own_hold)
+        hold_stands.append(f"its hold stands until every correction is confirmed: run withdraw {commit} again")
+    elif ends_hold:
+        hold_path.unlink(missing_ok=True)
     if rb.unconfirmed or refusals or rb.refusals:
         superseded = (
             [f"readback did not show it on: {', '.join(h[:12] for h in rb.unconfirmed)}"]
             if rb.unconfirmed
             else []
         )
-        return reply("unconfirmed", "; ".join([*superseded, *refusals, *rb.refusals]))
+        return reply("unconfirmed", "; ".join([*superseded, *refusals, *rb.refusals, *hold_stands]))
     if errors:
-        return reply("unread", "; ".join(errors))
+        return reply("unread", "; ".join([*errors, *hold_stands]))
     if server_unread:
         return reply("unread", server_unread)
 
@@ -3722,8 +3733,8 @@ def _withdraw_locked(
             "; ".join([summary, f"not answered: {'; '.join(unanswered)}", f"cure: {hold_cure(commit)}"]),
         )
 
-    completed = (["its hold is removed"] if hold_removed else []) + (
-        [f"publish again: {', '.join(republish) or '-'}"] if hold_removed or republish else []
+    completed = (["its hold is removed"] if ends_hold else []) + (
+        [f"publish again: {', '.join(republish) or '-'}"] if ends_hold or republish else []
     )
     if not marked_written:
         msg = no_mark_detail

@@ -806,6 +806,74 @@ class AFinishedHoldsPendingTest(unittest.TestCase):
         w = _run_world(build)
         self.assertEqual([str(red) for red in w.problems], [])
 
+    def test_another_clones_hold_of_the_same_commit_is_not_this_calls(self):
+        """dev's stopped `withdraw U` put its hold's `pending` on G. Clone B, which never
+        held U, runs `withdraw U` whole: the description is the same text, but B's call has
+        no hold of U as it read B, so G keeps dev's `pending` while dev's hold stands, until
+        dev's own whole call judges G (the read of 65a2f3b, F1)."""
+
+        def build(w: World):
+            g = w.change(w.base, "G", {"g": "cross-clone-g"})
+            w.review(g)
+            self.assertEqual(_publish(w, g)["outcome"], "published")
+            b = w.clone()
+            k = w.change(w.base, "K", {"k": "cross-clone-k"}, repo=b)
+            w.review(k, repo=b)
+            u = w.change(w.base, "U", {"u": "cross-clone-u"})
+            w.send(u)
+            w.server.arm("statuses", 1, after_post=True)
+            self.assertEqual(_withdraw(w, u)["outcome"], "unread")
+            self.assertIsNotNone(_hold(w, u))
+            self.assertEqual(w.server.newest(g)["description"], vv._pending_description(u))
+            for oid in (u, g):
+                hgit(b, "fetch", "-q", "origin", oid)
+            in_b = _withdraw(w, u, b)
+            self.assertEqual((in_b["outcome"], in_b["released"], in_b["pending"]), ("withdrawn", [], []), in_b)
+            self.assertEqual(w.server.newest(g)["description"], vv._pending_description(u))
+            self.assertIsNotNone(_hold(w, u))
+            whole = _withdraw(w, u)
+            self.assertEqual((whole["outcome"], whole["republish"], whole["released"]), ("withdrawn", [g], []), whole)
+            self.assertIsNone(_hold(w, u))
+
+        w = _run_world(build)
+        self.assertEqual([str(red) for red in w.problems], [])
+
+    def test_the_hold_ends_only_once_every_correction_is_confirmed(self):
+        """The whole `withdraw H` is cut at its release of Y: H's hold stands, the answer
+        names it and the post, and Y keeps the hold's `pending`. Run again, the call finds
+        its hold as it read the clone and releases Y, removing the hold last (*Held* (iii))."""
+
+        def build(w: World):
+            h = w.change(w.base, "H", {"h": "cut-release-h"})
+            w.review(h)
+            self.assertEqual(_publish(w, h)["outcome"], "published")
+            w.on_main({"s1": "cut-release-s1"}, "S1")
+            s2 = w.on_main({"s2": "cut-release-s2"}, "S2")
+            reader = w.clone()
+            y = w.change(s2, "Y", {"y": "cut-release-y"}, repo=reader)
+            w.review(y, repo=reader)
+            self.assertEqual(_publish(w, y, reader)["outcome"], "published")
+            hgit(w.dev, "fetch", "-q", "origin", f"refs/world/{y}:refs/world/{y}")
+            w.cut_history(w.dev, s2)
+            self.assertEqual(_withdraw(w, h)["outcome"], "incomplete")
+            w.restore_history(w.dev)
+            # The second POST: the first is the named commit's `failure`.
+            w.server.arm("post_status", 2, "unrecorded")
+            cut = _withdraw(w, h)
+            self.assertEqual((cut["outcome"], cut["released"]), ("unread", []), cut)
+            self.assertEqual([hold["commit"] for hold in cut["holds"]], [h])
+            self.assertIn(f"post_status(pending) failed for {y[:12]}", cut["reason"])
+            self.assertTrue(cut["unanswered"], cut)
+            self.assertIsNotNone(_hold(w, h))
+            self.assertEqual(w.server.newest(y)["description"], vv._pending_description(h))
+            whole = _withdraw(w, h)
+            self.assertEqual((whole["outcome"], whole["released"], whole["holds"]), ("withdrawn", [y], []), whole)
+            self.assertIsNone(_hold(w, h))
+            self.assertEqual(w.server.newest(y)["description"], vv._released_description(h, y))
+
+        w = _run_world(build)
+        self.assertEqual([str(red) for red in w.problems], [])
+
 
 if __name__ == "__main__":
     unittest.main()
