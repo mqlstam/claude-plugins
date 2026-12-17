@@ -18,6 +18,7 @@
              (when given); <merge commit> is the commit on main.
           7  `landed_elsewhere base=<X> commit=<sha>`: the PR merged, but into
              another branch than `--base`; report it first, undo nothing yourself.
+          8  `base_moved`: open PR no longer targets the expected branch. Stop.
           3  `removed pr=<PR> state=<…>`: the PR left the queue without merging (its
              merge group failed or timed out, a conflict with main, a manual dequeue,
              or the PR was closed). Followed by what the merge group's workflow runs
@@ -339,17 +340,22 @@ def await_merge(pr: str, head: str, repo: str, slice_s: float, until: float | No
             position = str(entry.get("position") if entry.get("position") is not None else "-")
             enqueued_at = str(entry.get("enqueuedAt") or "") or enqueued_at
             current = str(view.get("headRefOid") or "")
-            if not _same(head, current):
-                return 4, (f"head_moved pr={pr} head={current or '-'} (expected {head}) state={state}: "
-                           "someone pushed; STOP and report the unreviewed head")
             if state == "MERGED":
                 merge_oid = (view.get("mergeCommit") or {}).get("oid") or "-"
                 actual_base = str(view.get("baseRefName") or "")
                 if base is not None and actual_base != base:
-                    return 7, (f"landed_elsewhere base={actual_base or '-'} commit={merge_oid} pr={pr} "
+                    drift = f" head_moved head={current or '-'} expected_head={head}" if not _same(head, current) else ""
+                    return 7, (f"landed_elsewhere base={actual_base or '-'} commit={merge_oid} pr={pr}{drift} "
                                f"(expected {base}): PR merged into {actual_base or '-'}, not {base}; "
                                "report it first and undo nothing yourself")
+            if not _same(head, current):
+                return 4, (f"head_moved pr={pr} head={current or '-'} (expected {head}) state={state}: "
+                           "someone pushed; STOP and report the unreviewed head")
+            if state == "MERGED":
                 return 0, f"merged={merge_oid} pr={pr}"
+            if state == "OPEN" and base is not None and view.get("baseRefName") != base:
+                return 8, (f"base_moved pr={pr} base={view.get('baseRefName') or '-'} "
+                           f"expected={base}. Stop and report the changed target.")
             pending = bool(view.get("isInMergeQueue")) or view.get("autoMergeRequest") is not None
             if state != "OPEN" or not pending:
                 lines = [f"removed pr={pr} state={state} queued=no auto_merge=off"]

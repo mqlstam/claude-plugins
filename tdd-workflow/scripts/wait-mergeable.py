@@ -67,7 +67,7 @@ SETTLED_QUEUE = {"CLEAN": 0, "HAS_HOOKS": 0, "BEHIND": 0, "DIRTY": 3}
 
 
 def read(pr: str, repo: str) -> dict | None:
-    cmd = ["gh", "pr", "view", pr, "--json", "state,mergeStateStatus,headRefOid,baseRefName", "--repo", repo]
+    cmd = ["gh", "pr", "view", pr, "--json", "state,mergeStateStatus,headRefOid,baseRefName,mergeCommit", "--repo", repo]
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
@@ -93,7 +93,9 @@ def wait(pr: str, head: str, repo: str, deadline_s: float, poll_s: float,
             last_head = str(view.get("headRefOid") or "-")
             actual_base = str(view.get("baseRefName") or "")
             if view.get("state") == "MERGED" and base is not None and actual_base != base:
-                return 8, (f"landed_elsewhere base={actual_base or '-'} commit=- pr={pr} "
+                merge_id = (view.get("mergeCommit") or {}).get("oid") or "-"
+                moved = "" if last_head.startswith(head) or head.startswith(last_head) else f"head_moved expected_head={head} "
+                return 8, (f"landed_elsewhere base={actual_base or '-'} commit={merge_id} pr={pr} {moved}"
                            f"head={last_head} (expected {base}): PR merged into "
                            f"{actual_base or '-'}, not {base}; STOP and report")
             if view.get("state") != "OPEN":

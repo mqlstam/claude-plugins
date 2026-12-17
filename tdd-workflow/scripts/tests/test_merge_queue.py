@@ -121,6 +121,13 @@ class ModeTest(unittest.TestCase):
 
 
 class AwaitTest(unittest.TestCase):
+    def test_open_retarget_voids_the_queue_instruction(self):
+        for queued in (True, False):
+            (code, line), _ = run_await(FakeGh([pr(queued=queued, base="hotfix")]), base="main")
+            self.assertEqual(code, 8)
+            self.assertIn("base_moved", line)
+
+
     def test_merged_names_the_merge_commit(self):
         (code, line), waited = run_await(FakeGh([pr(), pr(), pr(state="MERGED", queued=False, merge=M)]))
         self.assertEqual((code, line, waited), (0, f"merged={M} pr=12", 60))
@@ -229,6 +236,13 @@ class AwaitTest(unittest.TestCase):
         )
         self.assertEqual(code, 7)
         self.assertTrue(line.splitlines()[0].startswith(f"landed_elsewhere base=hotfix commit={M}"), line)
+        (code, line), _ = run_await(
+            FakeGh([pr(state="MERGED", head="other", queued=False, merge=M, base="hotfix")]), base="main"
+        )
+        self.assertEqual(code, 7)
+        self.assertTrue(line.startswith(f"landed_elsewhere base=hotfix commit={M}"))
+        self.assertIn("head_moved", line)
+        self.assertIn("other", line)
         # Merged into the base it was given: exit 0.
         (code, line), _ = run_await(
             FakeGh([pr(state="MERGED", queued=False, merge=M, base="main")]), base="main"
@@ -488,6 +502,13 @@ class WaitMergeableQueueTest(unittest.TestCase):
         (code, line), _ = self.run_wait([self.view("CLEAN", base="hotfix", pr_state="MERGED")], base="main")
         self.assertEqual(code, 8)
         self.assertTrue(line.startswith("landed_elsewhere base=hotfix"), line)
+        view = dict(self.view("CLEAN", base="hotfix", pr_state="MERGED"),
+                    headRefOid="other", mergeCommit={"oid": M})
+        (code, line), _ = self.run_wait([view], base="main")
+        self.assertEqual(code, 8)
+        self.assertTrue(line.startswith(f"landed_elsewhere base=hotfix commit={M}"))
+        self.assertIn("head_moved", line)
+        self.assertIn("head=other", line)
 
     def test_behind_is_fine_in_a_queue(self):
         (code, line), _ = self.run_wait([self.view("BEHIND")])

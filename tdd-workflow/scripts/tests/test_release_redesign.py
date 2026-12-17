@@ -14,6 +14,8 @@ from test_release_skills import ROOT, commands, read, skill
 
 INTEGRATION_COMMAND = 'git merge --no-edit -m "chore: integrate origin/main before shipping" origin/main'
 
+DEFAULT_INTEGRATION = 'git merge --no-edit -m "chore: integrate origin/<base> before shipping" refs/remotes/origin/<base>'
+
 # A test or typecheck run: a package manager, its options (`-r`, `--filter <pkg>`, ...)
 # and `run`, then the script `test` or `typecheck`; or `turbo run test|typecheck`. Its
 # words run to the end of the command (a backtick, `&&`, `;`, `|`, a line end) or of the
@@ -193,7 +195,7 @@ class ReleaseRedesignContractTest(unittest.TestCase):
         for name in ("ship", "merge"):
             text = skill(name)
             self.assertIn("verify-state.py adopt-squash --repo", text, name)
-            self.assertIn(INTEGRATION_COMMAND, text, name)
+            self.assertIn(DEFAULT_INTEGRATION, text, name)
 
     def test_pre_queue_check_covers_direct_and_queue_paths(self):
         check = read(os.path.join(ROOT, "skills", "ship", "pre-queue-check.md"))
@@ -369,7 +371,7 @@ class MergePreparationContractTest(unittest.TestCase):
         text = skill("merge")
         self.assertNotRegex(text, r"(?:run|invoke) /ship\b")
         self.assertNotIn("gh pr create", text)
-        self.assertIn(INTEGRATION_COMMAND, text)
+        self.assertIn(DEFAULT_INTEGRATION, text)
         self.assertIn("verify-state.py publish", text)
         self.assertIn("headRefOid", text)
         self.assertIn("baseRefName", text)
@@ -435,17 +437,25 @@ fi
                          "skills/merge/SKILL.md", "skills/quickship/SKILL.md"):
             text = read(os.path.join(ROOT, relative))
             integrations = [command for command in commands(text)
-                            if command.startswith("git merge ") and "origin/main" in command]
+                            if command.startswith("git merge ") and "origin/" in command]
             self.assertTrue(integrations, relative)
-            for command in integrations:
-                with self.subTest(skill=relative, command=command), tempfile.TemporaryDirectory() as directory:
-                    path = Path(directory)
-                    git = self.repository(path)
-                    result = git(*shlex.split(command)[1:])
-                    self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-                    subject = git("log", "-1", "--format=%s").stdout.strip()
-                    self.assertEqual(subject, "chore: integrate origin/main before shipping")
-                    self.assertEqual(git("rev-list", "--parents", "-n", "1", "HEAD").stdout.count(" "), 2)
-                    self.assertEqual((path / ".git" / "commit-hook-subjects").read_text().splitlines()[-1], subject)
-                    self.assertEqual(git("merge-base", "--is-ancestor", "origin/main", "HEAD").returncode, 0)
-                    self.assertEqual(git("status", "--porcelain").stdout, "")
+            for template in integrations:
+                for base in (("main", "trunk") if "<base>" in template else ("main",)):
+                    command = template.replace("<base>", base)
+                    self.exercise_merge(relative, command, base)
+
+    def exercise_merge(self, relative, command, base):
+        with self.subTest(skill=relative, command=command), tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            git = self.repository(path)
+            if base == "trunk":
+                self.assertEqual(git("update-ref", "refs/remotes/origin/trunk", "origin/main").returncode, 0)
+                self.assertEqual(git("update-ref", "refs/remotes/origin/main", "HEAD").returncode, 0)
+            result = git(*shlex.split(command)[1:])
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            subject = git("log", "-1", "--format=%s").stdout.strip()
+            self.assertEqual(subject, f"chore: integrate origin/{base} before shipping")
+            self.assertEqual(git("rev-list", "--parents", "-n", "1", "HEAD").stdout.count(" "), 2)
+            self.assertEqual((path / ".git" / "commit-hook-subjects").read_text().splitlines()[-1], subject)
+            self.assertEqual(git("merge-base", "--is-ancestor", f"origin/{base}", "HEAD").returncode, 0)
+            self.assertEqual(git("status", "--porcelain").stdout, "")
