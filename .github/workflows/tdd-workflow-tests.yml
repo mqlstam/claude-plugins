@@ -28,12 +28,12 @@ jobs:
         # witnesses run in tdd-workflow-proof.yml.
         include:
           - os: ubuntu-latest
-            # This job took 16m06s at 3d08e7a (run 49799353355). Twice that rounds up to 33 minutes.
-            timeout: 33
+            # This job took 18m16s at 919bd2c (run 50183050033). Twice that rounds up to 37 minutes.
+            timeout: 37
           - os: macos-latest
-            # This job, after the system-only split, took 10m40s at 65a2f3b (run 50180293863).
-            # Twice that rounds up to 22 minutes.
-            timeout: 22
+            # This job, after the system-only split, took 12m44s at 919bd2c (run 50183050033).
+            # Twice that rounds up to 26 minutes.
+            timeout: 26
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout }}
     steps:
