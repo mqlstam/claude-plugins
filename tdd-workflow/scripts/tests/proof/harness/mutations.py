@@ -1099,7 +1099,7 @@ MUTATIONS.update({
          '                )\n',
          ''),
         ('            if cov.unanswered:\n'
-         '                return lacking_refusal(cov.unanswered)\n',
+         '                return lacking_refusal(cov.unanswered), tuple(cov.unanswered)\n',
          ''),
     ],
     # A whole call fails a head another commit's hold holds up where the first way `covers`
@@ -1146,6 +1146,9 @@ MUTATIONS.update({
 # One call at a time in a clone, Cannot tell is `pending`, An answer keeps its stop and
 # Final after the POST (INTERFACE section 1, the orchestrator's restart of 2026-12-17).
 _LOCKED = "            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+# The lock taken on the label file `verify-verdict.lock` instead of the directory.
+_ON_LABEL = ("    fd = os.open(common_dir, os.O_RDONLY)\n",
+             "    fd = os.open(label, os.O_RDWR | os.O_CREAT, 0o644)\n")
 MUTATIONS.update({
     # No lock: a second command in the clone runs beside the first.
     "no-lock": [
@@ -1168,10 +1171,68 @@ MUTATIONS.update({
         ('    with clone_lock(common_dir, f"withdraw {commit}") as busy:\n',
          '    with clone_lock(_own_git_dir(clone), f"withdraw {commit}") as busy:\n'),
     ],
-    # A POSIX record lock (`lockf`): a second call of the same process gets through, and the
-    # first call's lock goes when the second closes its descriptor.
+    # A POSIX record lock (`lockf`) on the label file: a second call of the same process
+    # gets through, and the first call's lock goes when any descriptor of that file closes.
     "lock-posix-record": [
+        _ON_LABEL,
         (_LOCKED, "            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"),
+    ],
+    # `flock` on the label file, as 0378cc0 had it: removed while held, it lets a second
+    # call create and lock a new one.
+    "lock-on-label": [
+        _ON_LABEL,
+    ],
+    # With the marks a way covers the commit and holds none of its reviews, yet the claim
+    # goes on as if it had found none, to `false` where a way covers it as if unmarked
+    # (F4's old branch): reached only where git answers the walks of one call differently.
+    "covered-with-marks-false": [
+        ("        if not holding:\n"
+         '            return _Claim("shown", with_marks)\n'
+         "        # What the live walk did not get answered stays a question beside `held` (*An answer\n"
+         "        # keeps its stop*).\n"
+         '        return _Claim("held", with_marks, holding[0], live.unanswered)\n',
+         "        if holding:\n"
+         '            return _Claim("held", with_marks, holding[0], live.unanswered)\n'),
+    ],
+    # A whole `withdraw` leaves its own hold's `pending` on a head it does not judge, and
+    # names it nowhere (F3).
+    "released-kept-hold-pending": [
+        ("                    else:\n"
+         "                        to_release.append(head_oid)\n",
+         "                    else:\n"
+         "                        not_judged_here(head_oid, read)\n"),
+    ],
+    # A whole `withdraw` posts the released `pending` and lists the head nowhere.
+    "released-unlisted": [
+        ("_released_description(commit, h), released) for h in to_release",
+         "_released_description(commit, h), []) for h in to_release"),
+    ],
+    # A whole `withdraw` releases a head another commit's standing hold holds up (F12).
+    "released-over-held": [
+        ('                    if how in ("held", "cannot") and hold is not None:\n'
+         "                        to_pend.append((head_oid, hold))\n"
+         '                    elif how in ("cannot", "absent") or stops:\n',
+         '                    if how == "cannot" and hold is not None:\n'
+         "                        to_pend.append((head_oid, hold))\n"
+         '                    elif how in ("cannot", "absent") or stops:\n'),
+    ],
+    # A whole `withdraw` releases a head it holds and cannot tell (e72).
+    "released-not-told": [
+        ('                    elif how in ("cannot", "absent") or stops:\n'
+         "                        to_pend.append((head_oid, None))\n",
+         '                    elif how == "absent":\n'
+         "                        to_pend.append((head_oid, None))\n"),
+    ],
+    # A refusal of `publish` drops what git did not answer on its cure's walk (F9).
+    "cure-drops-questions": [
+        ('                unanswered=tuple({"question": q, "cure": _fetch_cure(f"publish {head}")} '
+         'for q in questions),\n',
+         "                unanswered=(),\n"),
+    ],
+    # `held` drops what the live walk did not get answered (F9).
+    "held-drops-questions": [
+        ('        return _Claim("held", with_marks, holding[0], live.unanswered)\n',
+         '        return _Claim("held", with_marks, holding[0])\n'),
     ],
     # A `withdraw` that finds the clone busy posts its `failure` before it answers `busy`.
     "busy-posts": [
@@ -1219,6 +1280,7 @@ UNIT = "unit:"
 UNIT_WORDS = {
     "one-mark": "marked is covered on reviews not taken",
     "publish-named-taken": "what publish named is taken",
+    "keeps-stop": "names no question the cure met",
 }
 
 WITNESSES = {
@@ -1339,10 +1401,20 @@ WITNESSES = {
                           ("withdraw-inside-republish", "lock"),
                           ("rd4-second-withdraw-stale", "lock")),
     "lock-posix-record": (("withdraw-inside-publish", "lock"),
+                          ("withdraw-inside-publish-unlabelled", "lock"),
                           ("publish-inside-withdraw", "lock"),
                           ("withdraw-inside-republish", "lock"),
                           ("rd4-second-withdraw-stale", "lock"),
                           ("mo-race", "lock")),
+    "lock-on-label": (("withdraw-inside-publish-unlabelled", "lock"),),
+    "cure-drops-questions": (("unit:test_proof_witnesses.CureQuestionWitnessTest."
+                              "test_the_cure_names_its_question", "keeps-stop"),),
+    "held-drops-questions": (("held-asks", "keeps-stop"),),
+    "covered-with-marks-false": (("objects-git-back", "withdrawn-b"),),
+    "released-kept-hold-pending": (("hold-released", "held"),),
+    "released-unlisted": (("hold-released", "report"),),
+    "released-over-held": (("hold-held-on", "held"),),
+    "released-not-told": (("hold-ends-untold-parent", "held"),),
     "busy-posts": (("withdraw-inside-publish", "lock"),
                    ("rd4-second-withdraw-stale", "lock"),
                    ("mo-race", "lock")),

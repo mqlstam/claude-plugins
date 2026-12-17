@@ -3,7 +3,8 @@ worlds (stopped-withdrawal-decision.md, `dp-two-routes` and `dp-shallow-first`),
 oracle's search of every set of marks does not end. Each runs `publish F` then `withdraw F`
 on the rule and holds the two depth properties on what they answer, and on nothing else,
 so that a mutant red here is red for that property (run.py, `unit_problems`). The
-builder's own tests of these worlds assert the bound's refusal first."""
+builder's own tests of these worlds assert the bound's refusal first. And the cure's own
+walk, which the oracle does not make: a refusal names the question its cure met."""
 from __future__ import annotations
 
 import sys
@@ -15,6 +16,8 @@ sys.path.insert(0, str(HERE))
 
 from logic_only import logic_only  # noqa: E402
 from test_verify_publish import _run_world, vv  # noqa: E402
+from server import blobs, merge  # noqa: E402
+from world import commit, edit  # noqa: E402
 # The module, never its classes: a test class imported here would run here again.
 import test_verify_stopped_withdrawal as stopped  # noqa: E402
 
@@ -74,6 +77,38 @@ class DepthWitnessTest(unittest.TestCase):
             depth._published_then_withdrawn(w, f)
 
         _run_world(build)
+
+
+
+@logic_only("an object taken out of the clone is held on macOS by the fixed case "
+            "alternative-before; the mutations job judges this pinned world on Linux")
+class CureQuestionWitnessTest(unittest.TestCase):
+    """Section 1, An answer keeps its stop (the read of 0378cc0, F9), on the walk the
+    oracle does not make: the cure's. A refusal whose cure meets what git does not answer
+    names that question in `unanswered`. The world is the builder's
+    (`test_verify_recovery.RefusalKeepsItsStop`); here it holds that property alone."""
+
+    def test_the_cure_names_its_question(self):
+        """H, the resolution of a conflict merge of B into W, has no review, and W's
+        `item` blob is taken out of the clone: `covers` walks H whole and refuses it, and
+        the cure it names needs git's merge of W and B, which git cannot make here."""
+        answers = []
+
+        def build(w):
+            s = w.on_main({"item": "old"}, "S")
+            work = w.change(s, "W", {"item": "ours"})
+            b = w.on_main({"item": "theirs"}, "B")
+            proposal, _ = merge(w.dev, work, b)
+            h = commit(w.dev, "H", edit(w.dev, proposal, {"item": "resolved"}), work, b)
+            w.send(h, branch="topic")
+            w.remove_object(w.dev, blobs(w.dev, work)["item"])
+            answers.append(w.publish(h, pull=False))
+
+        _run_world(build)
+        [answer] = answers
+        self.assertEqual(answer["outcome"], "refused", answer)
+        self.assertTrue(answer["unanswered"],
+                        f"the refusal names no question the cure met: {answer['reason']}")
 
 
 if __name__ == "__main__":
