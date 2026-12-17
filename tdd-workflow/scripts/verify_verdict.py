@@ -2424,8 +2424,8 @@ def _judge_claim(
     """`shown`: covered. Where a mark or a hold stands: `held` when covered with the held
     reviews and not without them; `false` when covered without the marks and, with every
     question answered, not with them; `cannot` when git did not answer what would tell, held
-    up and never failed (*Cannot tell is `pending`*), the pending the first hold's of `holds`
-    while one stands. `unshown`: not covered, and no mark or hold takes a way from it."""
+    up and never failed (*Cannot tell is `pending`*), the pending the oldest standing hold's
+    (the first of `holds`): a call that cannot walk rules no held review out. `unshown`: not covered, and no mark or hold takes a way from it."""
     live = _evaluate_covers(sandbox, receipts, commit, base)
     if live.covered:
         return _Claim("shown", live)
@@ -3509,17 +3509,13 @@ def _withdraw_locked(
                         raise
                     errors.append(f"full_name failed: {exc}")
                     work.clear()
-            # The hold a head gets `pending` from while it cannot be told: this call's own,
-            # else the oldest standing.
-            holds_first = sorted(holds, key=lambda h: h["commit"] != commit)
-
             def judge(head_oid: str, url: str | None, read: list[dict] | None):
                 """How a head stands here, as the call last read it: ("kept" | "failure" |
                 "held" | "cannot" | "not_judged" | "absent", the hold whose `pending` it gets,
                 read, what git did not answer), or ("unread", why, read, ())."""
                 if read is not None and _observe(read).final:
                     return "failure", None, read, ()
-                cannot_hold = holds_first[0]["commit"] if holds_first else None
+                cannot_hold = holds[0]["commit"] if holds else None
                 try:
                     if not sandbox.is_commit(head_oid):
                         return "absent", None, read, ()
@@ -3562,7 +3558,7 @@ def _withdraw_locked(
                     return "cannot", cannot_hold, read, (str(exc),)
                 if resolved_machine is None:
                     return "cannot", cannot_hold, read, ()
-                claim = _judge_claim(sandbox, receipts, holds_first, head_oid, base)
+                claim = _judge_claim(sandbox, receipts, holds, head_oid, base)
                 how = {"shown": "kept", "false": "failure", "unshown": "not_judged"}.get(claim.state, claim.state)
                 return how, claim.hold, read, claim.unanswered
 
@@ -3589,9 +3585,9 @@ def _withdraw_locked(
                 state = _observe(read, state, url).state
                 if how == "unread":
                     errors.append(str(hold))
-                    if state == "success" and holds_first:
+                    if state == "success" and holds:
                         # A green head it holds and cannot judge, while a hold stands (*Held* (ii)).
-                        to_pend.append((head_oid, holds_first[0]["commit"]))
+                        to_pend.append((head_oid, holds[0]["commit"]))
                     continue
                 cure = hold_cure(hold) if hold else _fetch_cure(f"publish {head_oid}")
                 questions.extend({"question": f"at open head {head_oid[:12]}, {q}", "cure": cure} for q in stops)
