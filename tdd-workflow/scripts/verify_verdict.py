@@ -3664,7 +3664,10 @@ def _withdraw_locked(
                         # A green head it holds and cannot judge, while a hold stands (*Held* (ii)).
                         to_pend.append((head_oid, holds[0]["commit"]))
                     continue
-                cure = hold_cure(hold) if hold else _fetch_cure(f"publish {head_oid}")
+                # What git did not answer about the head: an object the clone lacks, which the
+                # fetch brings, whatever hold's `pending` the head gets (that hold is named in
+                # `holds` with its own cure; *An answer keeps its stop*).
+                cure = _fetch_cure(f"publish {head_oid}")
                 questions.extend({"question": f"at open head {head_oid[:12]}, {q}", "cure": cure} for q in stops)
                 if how == "failure":
                     if state != "failure":

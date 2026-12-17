@@ -879,8 +879,9 @@ class AFinishedHoldsPendingTest(unittest.TestCase):
         """G, a resolved conflict covered here only by rule 3, carries U's hold's `pending`,
         and X's hold, which lists G's reviews, stands too. With a blob git's merge needs gone,
         the whole `withdraw U` cannot walk G: it cannot tell G while X's hold stands, so X's
-        hold may be needed, and G gets X's `pending` and cure, which bring it back to X's
-        whole call (the read of 65a2f3b, F4; INTERFACE e77)."""
+        hold may be needed, and G gets X's `pending`, which brings it back to X's whole call.
+        The merge question keeps the fetch's cure: `withdraw X` brings no blob back (the read
+        of 65a2f3b, F4; INTERFACE e77)."""
 
         def build(w: World):
             ancestor = w.on_main({"item": "old"}, "S")
@@ -907,7 +908,10 @@ class AFinishedHoldsPendingTest(unittest.TestCase):
             self.assertEqual(w.server.newest(g)["description"], vv._pending_description(x))
             asked = [q for q in whole["unanswered"] if q["question"].startswith(f"at open head {g[:12]}")]
             self.assertTrue(asked, whole["unanswered"])
-            self.assertEqual({q["cure"] for q in asked}, {vv.hold_cure(x)})
+            self.assertTrue(any("merge" in q["question"] for q in asked), asked)
+            self.assertEqual({q["cure"] for q in asked}, {vv._fetch_cure(f"publish {g}")})
+            self.assertEqual([hold["commit"] for hold in whole["holds"]], [x])
+            self.assertEqual(whole["holds"][0]["cure"], vv.hold_cure(x))
             self.assertIsNone(_hold(w, u))
             self.assertIsNotNone(_hold(w, x))
 
