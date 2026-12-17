@@ -909,7 +909,8 @@ class Observation(unittest.TestCase):
                 def fail():
                     with w.server.as_actor("other"):
                         w.server.put(g, "failure", "final")
-                w.server.hold(7, fail)
+                # Before its one read of the statuses (request 6): the failure is what it sees.
+                w.server.hold(6, fail)
                 original = w.rule.publish
 
                 def stale_answer(*args, **kwargs):

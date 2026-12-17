@@ -2508,6 +2508,50 @@ def _put_over_success(
     return answer("unconfirmed", True, f"the readback after posting its {state} did not show it")
 
 
+def _final(
+    head: str,
+    statuses: list[dict],
+    server,
+    *,
+    how: str | None,
+    receipts: tuple[str, ...],
+    branch: str | None,
+    open_head_prs: tuple[dict, ...] = (),
+    posted_before: bool = False,
+    unanswered: tuple[dict, ...] = (),
+) -> _PublishResult | None:
+    """A `failure` among H's statuses is final for H (*Final*): `withdrawn` where it is the
+    newest, else put back over what stands; None where no failure stands."""
+    if not _has_verdict_failure(statuses):
+        return None
+    if (_newest_verdict_status(statuses) or {}).get("state") == "failure":
+        return _PublishResult(
+            outcome="withdrawn", posted=posted_before, how=how, receipts=receipts, head=head, branch=branch,
+            open_head_prs=open_head_prs, reason="verify/verdict has a failure (withdrawn); final for this commit",
+            unanswered=unanswered,
+        )
+    return _put_over_success(
+        head, "failure", _overwritten_failure_description(statuses), server, confirmed="withdrawn",
+        reason="a failure stands among its statuses, final for this commit", how=how, receipts=receipts,
+        branch=branch or "", open_head_prs=open_head_prs, posted_before=posted_before, unanswered=unanswered,
+    )
+
+
+def _refused(server, **fields) -> _PublishResult:
+    """A refusal of H, after the one read of H's statuses this call makes: a `failure` among
+    them answers in its place (*Final*)."""
+    refusal = _PublishResult(outcome="refused", **fields)
+    try:
+        statuses = server.statuses(refusal.head)
+    except Exception as exc:
+        if _is_error(exc, "Unread"):
+            return replace(refusal, reason=f"{refusal.reason}; whether a failure stands on it was not read: {exc}")
+        raise
+    final = _final(refusal.head, statuses, server, how=refusal.how, receipts=refusal.receipts,
+                   branch=refusal.branch, unanswered=refusal.unanswered)
+    return final or refusal
+
+
 def _correct(
     head: str,
     server,
@@ -2552,13 +2596,12 @@ def _correct(
         if _is_error(exc, "Unread"):
             return answer("unread", f"{reason}; statuses failed: {exc}")
         raise
+    final = _final(head, statuses, server, how=cov.how, receipts=tuple(cov.receipts), branch=branch,
+                   unanswered=unanswered)
+    if final is not None:
+        return final
     newest = _newest_verdict_status(statuses) or {}
-    if _has_verdict_failure(statuses):
-        if newest.get("state") == "failure":
-            return answer("withdrawn", "verify/verdict has a failure (withdrawn); final for this commit")
-        state, confirmed, description = "failure", "withdrawn", _overwritten_failure_description(statuses)
-        reason = "a failure stands among its statuses, final for this commit"
-    elif newest.get("state") == "success":
+    if newest.get("state") == "success":
         if claim.state == "cannot" and verdict_base(newest.get("target_url"), repo, head) != base:
             return answer("refused", reason)
     elif newest.get("state") == "pending" and state == "pending":
@@ -2624,8 +2667,8 @@ def _publish_locked(
 
     resolved_machine = _resolve_machine(machine)
     if resolved_machine is None:
-        return _PublishResult(
-            outcome="refused",
+        return _refused(
+            server,
             head=head,
             reason="missing machine identifier (/etc/machine-id or IOPlatformUUID); no receipts read",
             unanswered=(_no_machine(f"publish {head}"),),
@@ -2657,14 +2700,22 @@ def _publish_locked(
             )
             return _correct(head, server, cannot, base=base_res.base, repo=full_name, common_dir=common_dir,
                              receipts=receipts, branch=branch)
-        if base_res.status != "ok" or base_res.base is None:
-            stopped = base_res.status == "stopped"
+        if base_res.status in ("unread", "not_found"):
+            # GitHub did not answer, or has no such commit: no statuses of it to read.
             return _PublishResult(
                 outcome="unread" if base_res.status == "unread" else "refused",
                 head=head,
                 branch=branch,
-                reason=lacking_refusal([base_res.reason]) if stopped else base_res.reason,
+                reason=base_res.reason,
                 not_on_server=(base_res.status == "not_found"),
+            )
+        if base_res.status != "ok" or base_res.base is None:
+            stopped = base_res.status == "stopped"
+            return _refused(
+                server,
+                head=head,
+                branch=branch,
+                reason=lacking_refusal([base_res.reason]) if stopped else base_res.reason,
                 unanswered=(
                     ({"question": base_res.reason, "cure": _fetch_cure(f"publish {head}")},) if stopped else ()
                 ),
@@ -2681,8 +2732,8 @@ def _publish_locked(
             if skipped_origins:
                 msg = f"{msg} (ignored receipts from other places: {', '.join(skipped_origins)})"
             if claim.unanswered:
-                return _PublishResult(
-                    outcome="refused",
+                return _refused(
+                    server,
                     head=head,
                     branch=branch,
                     reason=lacking_refusal(claim.unanswered),
@@ -2711,8 +2762,8 @@ def _publish_locked(
                 try:
                     full_base = sandbox.unique_merge_base(head, tip) if tip else None
                 except Unanswered as exc:
-                    return _PublishResult(
-                        outcome="refused",
+                    return _refused(
+                        server,
                         head=head,
                         branch=branch,
                         reason=lacking_refusal([str(exc)]),
@@ -2736,8 +2787,8 @@ def _publish_locked(
                 )
             msg = f"{msg}; {cure}"
             nearest_id, nearest_paths = _nearest_receipt_diff(sandbox, receipts, sandbox.tree_of(head))
-            return _PublishResult(
-                outcome="refused",
+            return _refused(
+                server,
                 head=head,
                 branch=branch,
                 reason=msg,
@@ -2766,8 +2817,8 @@ def _publish_locked(
             raise
 
     if not branch_names:
-        return _PublishResult(
-            outcome="refused",
+        return _refused(
+            server,
             how=cov.how,
             receipts=cov_receipts,
             head=head,
@@ -2810,36 +2861,14 @@ def _publish_locked(
             )
         raise
 
-    def put_back(description: str, *, posted_before: bool) -> _PublishResult:
-        """A `failure` among the statuses put back over the `success` (*Final*)."""
-        return _put_over_success(
-            head,
-            "failure",
-            description,
-            server,
-            confirmed="withdrawn",
-            reason="a failure stands among its statuses, final for this commit",
-            how=cov.how,
-            receipts=cov_receipts,
-            branch=branch,
-            open_head_prs=open_head_prs,
-            posted_before=posted_before,
-        )
+    def final(read: list[dict], *, posted_before: bool) -> _PublishResult | None:
+        return _final(head, read, server, how=cov.how, receipts=cov_receipts, branch=branch,
+                      open_head_prs=open_head_prs, posted_before=posted_before)
 
+    before = final(statuses, posted_before=False)
+    if before is not None:
+        return before
     newest = _newest_verdict_status(statuses)
-    if _has_verdict_failure(statuses):
-        if newest is not None and newest.get("state") == "failure":
-            return _PublishResult(
-                outcome="withdrawn",
-                posted=False,
-                how=cov.how,
-                receipts=cov_receipts,
-                head=head,
-                branch=branch,
-                open_head_prs=open_head_prs,
-                reason="verify/verdict has a failure (withdrawn); final for this commit",
-            )
-        return put_back(_overwritten_failure_description(statuses), posted_before=False)
 
     # Whether R is governed (§3): after any withdrawal is put back, before any `success`.
     try:
@@ -2960,11 +2989,10 @@ def _publish_locked(
             )
         raise
 
+    taken = final(after, posted_before=True)
+    if taken is not None:
+        return replace(taken, governance=governance)
     newest_after = _newest_verdict_status(after)
-    if newest_after is not None and newest_after.get("state") == "failure":
-        return result("withdrawn", posted=True, reason="withdrawal arrived before readback")
-    if _has_verdict_failure(after):
-        return replace(put_back(_overwritten_failure_description(after), posted_before=True), governance=governance)
     if names_base(newest_after):
         return result("published", posted=True, base=base_res.base, reason="published and confirmed")
     if (
