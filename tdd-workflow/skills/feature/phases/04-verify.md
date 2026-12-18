@@ -151,7 +151,11 @@ services that profile leaves out, and how each changed service was made to run t
 current code. It drives the harness's built-in browser when there is one (in T3 Code
 the `preview_*` tools, a private profile, its own tab) and the project's browser
 tooling otherwise, and reports per criterion what it did and what it read; it keeps
-no screenshot or recording. Give it the list of flows. Launch it as soon as the stack answers and runs
+no screenshot or recording. Give it the list of flows, and the outcome moments the spec
+named (01-spec step 4): for each flow that should produce one, it reads the event
+arriving where the project's analytics are delivered on the stack (its capture sink or
+outbox), with the person and the firm it is about, and reports a moment that did not
+arrive as a failed criterion. Launch it as soon as the stack answers and runs
 that code. Do not hold the review back for the stack.
 
 **c. Local validation**, in the background, on the current tree: the pre-queue check,
