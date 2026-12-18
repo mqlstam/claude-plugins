@@ -1410,19 +1410,50 @@ HOLD_ID = re.compile(r"[0-9a-f]{16}")
 HOLD_PLACE_DIGITS = 16
 
 
-def hold_target_url(repo: str, hold: dict, machine: str | None, common_dir: Path) -> str | None:
+def hold_target_url(repo: str, hold: dict) -> str | None:
     """The `target_url` of every `pending` a hold posts (INTERFACE.md section 4): its commit
     and its place, the one thing that says which clone's hold put it, since two clones may
     each hold one commit and post as one identity, and a copy of a clone carries its hold
-    file with the same id. The place is the SHA-256 of the hold's id, the machine label and
-    the real path of this clone's common git directory, one per line, as a receipt's
-    `origin` names a clone, computed in the clone the call runs in. None for a hold file
-    that names no id, or a machine without a label."""
-    if not hold.get("id") or not machine:
+    file. The place is the SHA-256 of the hold's id, its origin's machine label and its
+    origin's git directory, one per line, as bytes (the path as the file system's), read
+    from the hold file, so every `pending` of one hold carries one link wherever it was
+    posted. None for a hold that names no id or no full origin."""
+    origin = hold.get("origin") or {}
+    if not hold.get("id") or not origin.get("machine"):
         return None
-    lines = "\n".join((hold["id"], machine, os.path.realpath(str(common_dir))))
-    place = hashlib.sha256(lines.encode("utf-8")).hexdigest()[:HOLD_PLACE_DIGITS]
+    lines = b"\n".join(
+        (hold["id"].encode("utf-8"), origin["machine"].encode("utf-8"), os.fsencode(origin["git_dir"]))
+    )
+    place = hashlib.sha256(lines).hexdigest()[:HOLD_PLACE_DIGITS]
     return f"https://github.com/{repo}/commit/{hold['commit']}#verify-hold-{place}"
+
+
+def _hold_is_here(hold: dict, here: dict) -> bool:
+    """Whether a hold is the calling clone's to end, and its `pending`s its own (INTERFACE.md
+    section 1, *Held* (iii)): it names an id, and its origin, the machine label and the real
+    common git directory of the call that wrote it, is this call's (`here`, as a receipt's
+    `origin` names a clone)."""
+    return bool(hold["id"]) and here["machine"] is not None and hold["origin"] == here
+
+
+def _hold_origin_question(hold: dict) -> str:
+    """The question a hold of the named commit that is not this call's puts to the clone."""
+    origin = hold["origin"] or {}
+    return (
+        f"whether the hold of {hold['commit'][:12]} standing here was written here: it was written in "
+        f"{origin.get('git_dir') or 'unknown'} on machine {origin.get('machine') or 'unknown'}"
+        + ("" if hold["id"] else ", and it names no id")
+    )
+
+
+def _hold_origin_cure(hold: dict) -> str:
+    """The cure of a `withdraw` that is not at its commit's hold's origin (INTERFACE.md section
+    1, *Held* (iii)): the same call where the hold was written."""
+    origin = hold["origin"] or {}
+    return (
+        f"run withdraw {hold['commit']} in {origin.get('git_dir') or 'unknown'} "
+        f"on machine {origin.get('machine') or 'unknown'}"
+    )
 
 
 def _released_description(commit: str, head: str) -> str:
@@ -1439,9 +1470,11 @@ def _receipt_ids(reviews_dir: Path) -> list[str]:
 
 
 def _read_holds(reviews_dir: Path) -> list[dict]:
-    """The standing holds, oldest first: each hold file as `{commit, id, reason, at, reviews,
-    unanswered}` (`id` empty where the file names none). A hold file that cannot be read
-    holds every review the directory has now: a hold is never read as gone."""
+    """The standing holds, oldest first: each hold file as `{commit, id, origin, reason, at,
+    reviews, unanswered}` (`id` empty where the file names none; `origin` `{machine, git_dir}`,
+    `machine` None where the stopped call had no label, and None where the file names no git
+    directory). A hold file that cannot be read holds every review the directory has now: a
+    hold is never read as gone."""
     if not reviews_dir.is_dir():
         return []
     holds: list[dict] = []
@@ -1454,9 +1487,16 @@ def _read_holds(reviews_dir: Path) -> list[dict]:
         ):
             data = {"reason": "an unreadable hold file", "reviews": _receipt_ids(reviews_dir)}
         hold_id = data.get("id")
+        origin = data.get("origin") if isinstance(data.get("origin"), dict) else {}
+        machine, git_dir = origin.get("machine"), origin.get("git_dir")
         holds.append({
             "commit": commit,
             "id": hold_id if isinstance(hold_id, str) and HOLD_ID.fullmatch(hold_id) else "",
+            "origin": (
+                {"machine": machine if isinstance(machine, str) and machine else None, "git_dir": git_dir}
+                if isinstance(git_dir, str) and git_dir
+                else None
+            ),
             "reason": data.get("reason") if isinstance(data.get("reason"), str) else "",
             "at": data.get("at") if isinstance(data.get("at"), str) else "",
             "reviews": list(data["reviews"]),
@@ -2650,7 +2690,6 @@ def _correct(
     common_dir: Path,
     receipts: dict[str, _Receipt],
     holds: list[dict],
-    machine: str,
     branch: str,
 ) -> _PublishResult:
     """§5 step 3 where a mark or a hold stands and the claim is not shown: a `failure` among
@@ -2672,7 +2711,7 @@ def _correct(
         description = _mark_description(common_dir, cov.receipts) or _withdrawal_description(reason)
     elif claim.hold is not None:
         state, confirmed, description = "pending", "held", _pending_description(claim.hold)
-        hold_url = hold_target_url(repo, next(h for h in holds if h["commit"] == claim.hold), machine, common_dir)
+        hold_url = hold_target_url(repo, next(h for h in holds if h["commit"] == claim.hold))
         reason = (
             _held_reason(receipts, cov.receipts, claim.hold)
             if claim.state == "held"
@@ -2791,7 +2830,7 @@ def _publish_locked(
                 "cannot", _not_covered(base_res.reason), holds[0]["commit"] if holds else None, (base_res.reason,)
             )
             return _correct(head, server, cannot, base=base_res.base, repo=full_name, common_dir=common_dir,
-                             receipts=receipts, holds=holds, machine=resolved_machine, branch=branch)
+                             receipts=receipts, holds=holds, branch=branch)
         if base_res.status in ("unread", "not_found"):
             # GitHub did not answer, or has no such commit: no statuses of it to read.
             return _PublishResult(
@@ -2818,7 +2857,7 @@ def _publish_locked(
         cov = claim.cov
         if claim.state in ("false", "held", "cannot"):
             return _correct(head, server, claim, base=base_res.base, repo=full_name, common_dir=common_dir,
-                             receipts=receipts, holds=holds, machine=resolved_machine, branch=branch)
+                             receipts=receipts, holds=holds, branch=branch)
         if claim.state == "unshown":
             msg = cov.reason
             if skipped_origins:
@@ -3389,6 +3428,8 @@ def _withdraw_locked(
     held_reviews = _receipt_ids(reviews_dir)
     any_mark = reviews_dir.is_dir() and any(reviews_dir.glob("*.withdrawn.json"))
     resolved_machine = _resolve_machine(machine)
+    # Where this call runs, as a receipt's `origin` names a clone; a hold it writes names it.
+    here = {"machine": resolved_machine, "git_dir": os.path.realpath(str(common_dir))}
     skipped: list[str] = []
     receipts = (
         _load_receipts(common_dir, machine=resolved_machine, skipped_origins=skipped)
@@ -3519,15 +3560,21 @@ def _withdraw_locked(
         # `pending` (*Held* (iii)). A clone with no review holds none.
         hold_path = reviews_dir / f"{commit}.hold.json"
         # This call's own hold: the hold of this commit standing in this clone as the call
-        # read it, never a description, which another clone's hold of it may have put.
+        # read it, never a description, which another clone's hold of it may have put. One
+        # written at another origin, or naming no id or no full origin, is a question of this
+        # clone that no call here answers: the call stops, ends no hold and takes none of its
+        # `pending`s as its own, and its cure is the call at the origin (*Held* (iii)).
         own_hold = next((h for h in holds if h["commit"] == commit), None)
-        stopped = bool(unanswered) and bool(held_reviews)
-        if stopped:
-            written = {"commit": commit, "id": secrets.token_hex(8), "reason": reason, "at": _now_utc(),
-                       "reviews": held_reviews, "unanswered": unanswered}
+        off_origin = own_hold is not None and not _hold_is_here(own_hold, here)
+        if off_origin:
+            unanswered.append(_hold_origin_question(own_hold))
+            questions.append({"question": unanswered[-1], "cure": _hold_origin_cure(own_hold)})
+        stopped = bool(unanswered) and (bool(held_reviews) or own_hold is not None)
+        if stopped and own_hold is None:
+            written = {"commit": commit, "id": secrets.token_hex(8), "origin": dict(here), "reason": reason,
+                       "at": _now_utc(), "reviews": held_reviews, "unanswered": unanswered}
             _write_marker(hold_path, written)
-            if own_hold is None:
-                holds.append(written)
+            holds.append(written)
         # Every receipt this withdrawal marks, its markers written by an earlier run of it
         # included; only a missing marker is written.
         timestamp = _now_utc()
@@ -3672,12 +3719,10 @@ def _withdraw_locked(
                     pointers[head_oid] = _pointer(read)
 
             # A whole call ends its own hold: the `pending` that hold put on a head, which its
-            # `target_url` names by the hold's place in this clone (another clone's hold of this
-            # commit, or a copy of this clone's, posts the same description), is replaced where
-            # this clone does not judge the head again (*Held* (iii)).
-            own_url = (
-                hold_target_url(repo, own_hold, resolved_machine, common_dir) if ends_hold and repo and own_hold else None
-            )
+            # `target_url` names by the hold's place (another clone's hold of this commit posts
+            # the same description), is replaced where this clone does not judge the head again
+            # (*Held* (iii)).
+            own_url = hold_target_url(repo, own_hold) if ends_hold and repo and own_hold else None
 
             for head_oid, url, read, state in work:
                 how, hold, read, stops = judge(head_oid, url, read)
@@ -3752,8 +3797,7 @@ def _withdraw_locked(
         if c is None:
             return RECOVERY_DESCRIPTION, None
         assert repo is not None  # a head is judged only once the repository is named
-        hold = next(h for h in holds if h["commit"] == c)
-        return _pending_description(c), hold_target_url(repo, hold, resolved_machine, common_dir)
+        return _pending_description(c), hold_target_url(repo, next(h for h in holds if h["commit"] == c))
 
     # Each (commit, state, description, target_url) the call posted.
     posted: list[tuple[str, str, str, str | None]] = [(commit, "failure", fail_desc, None)]
@@ -3810,10 +3854,8 @@ def _withdraw_locked(
         + (f", pending {len(pending)} head(s)" if pending else "")
     )
     if stopped:
-        return reply(
-            "incomplete",
-            "; ".join([summary, f"not answered: {'; '.join(unanswered)}", f"cure: {hold_cure(commit)}"]),
-        )
+        cure = _hold_origin_cure(own_hold) if off_origin else hold_cure(commit)
+        return reply("incomplete", "; ".join([summary, f"not answered: {'; '.join(unanswered)}", f"cure: {cure}"]))
 
     completed = (["its hold is removed"] if ends_hold else []) + (
         [f"publish again: {', '.join(republish) or '-'}"] if ends_hold or republish else []

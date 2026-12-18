@@ -67,14 +67,21 @@ def _hold(w: World, commit: str, repo: Path | None = None) -> dict | None:
     return json.loads(path.read_text()) if path.exists() else None
 
 
-def _hold_url(w: World, hold: dict, repo: Path | None = None) -> str:
-    """The `target_url` a hold's `pending` posted from a clone (w.dev unless named) carries:
-    its commit and its place there, the first 16 hex digits of the SHA-256 of the hold's id,
-    the machine label and the real path of the clone's common git directory, one per line
-    (INTERFACE.md section 4)."""
-    common = os.path.realpath(str(vv.GitPort.common_git_dir(str(repo or w.dev))))
-    place = hashlib.sha256("\n".join((hold["id"], "desktop", common)).encode("utf-8")).hexdigest()[:16]
+def _hold_url(w: World, hold: dict) -> str:
+    """The `target_url` every `pending` of a hold carries, wherever it was posted: its commit
+    and its place, the first 16 hex digits of the SHA-256 of the hold file's id, its origin's
+    machine label and its origin's git directory, one per line, as bytes (INTERFACE.md
+    section 4)."""
+    origin = hold["origin"]
+    lines = (hold["id"].encode("utf-8"), origin["machine"].encode("utf-8"), os.fsencode(origin["git_dir"]))
+    place = hashlib.sha256(b"\n".join(lines)).hexdigest()[:16]
     return f"https://github.com/{w.server.full_name()}/commit/{hold['commit']}#verify-hold-{place}"
+
+
+def _origin(repo: Path, machine: str = "desktop") -> dict:
+    """A clone's origin as a receipt names it: the machine label and the real path of its
+    common git directory."""
+    return {"machine": machine, "git_dir": os.path.realpath(str(vv.GitPort.common_git_dir(str(repo))))}
 
 
 def _base_now(w: World, head: str) -> str | None:
@@ -917,10 +924,11 @@ class AFinishedHoldsPendingTest(unittest.TestCase):
 
     def test_a_copy_of_the_clone_takes_no_pending_of_the_original_as_its_own(self):
         """dev's stopped `withdraw U` put its hold's `pending` on G. A copy of dev's clone at
-        another path carries the hold file, id included, yet the place its whole `withdraw
-        U` computes names the copy, not dev: G's URL is not its own, and it releases nothing.
-        G keeps dev's `pending` and URL while dev's hold stands, until dev's own whole call
-        judges it (the read of 3677fe0, finding 1; INTERFACE e81)."""
+        another path carries the hold file, its id and its origin, which is dev's: the copy's
+        whole `withdraw U` is not at that origin, so it stops, ends no hold and releases
+        nothing, its cure naming dev. G keeps dev's `pending` and URL while dev's hold stands,
+        until dev's own whole call judges it (the reads of 3677fe0, finding 1, and of a7ca8af;
+        INTERFACE e83)."""
 
         def build(w: World):
             g = w.change(w.base, "G", {"g": "copied-hold-g"})
@@ -931,19 +939,136 @@ class AFinishedHoldsPendingTest(unittest.TestCase):
             w.server.arm("statuses", 1, after_post=True)
             self.assertEqual(_withdraw(w, u)["outcome"], "unread")
             dev_hold = _hold(w, u)
+            self.assertEqual(dev_hold["origin"], _origin(w.dev))
             on_g = w.server.newest(g)
             self.assertEqual(on_g["target_url"], _hold_url(w, dev_hold))
             copy = w.register(shutil.copytree(w.dev, w.root / "duplicate", symlinks=True))
             self.assertEqual(_hold(w, u, copy), dev_hold)
-            self.assertNotEqual(_hold_url(w, dev_hold, copy), on_g["target_url"])
             in_copy = _withdraw(w, u, copy)
-            self.assertEqual((in_copy["outcome"], in_copy["released"]), ("withdrawn", []), in_copy)
-            self.assertIsNone(_hold(w, u, copy))
+            cure = f"run withdraw {u} in {dev_hold['origin']['git_dir']} on machine desktop"
+            self.assertEqual((in_copy["outcome"], in_copy["released"], in_copy["republish"]),
+                             ("incomplete", [], []), in_copy)
+            self.assertIn(cure, [q["cure"] for q in in_copy["unanswered"]])
+            self.assertIn(f"cure: {cure};", in_copy["reason"])
+            self.assertEqual(_hold(w, u, copy), dev_hold)
             self.assertEqual(w.server.newest(g), on_g)
             self.assertEqual(_hold(w, u), dev_hold)
             whole = _withdraw(w, u)
             self.assertEqual((whole["outcome"], whole["republish"], whole["released"]), ("withdrawn", [g], []), whole)
             self.assertIsNone(_hold(w, u))
+
+        w = _run_world(build)
+        self.assertEqual([str(red) for red in w.problems], [])
+
+    def test_a_hold_is_ended_only_under_the_label_that_wrote_it(self):
+        """W4 of the routes read of a7ca8af: one directory used under two machine labels.
+        dev's `withdraw H` under `desktop` is stopped and H2, a delta on H's review, gets the
+        hold's `pending`. Under `laptop` no receipt is believed, so a whole call there would
+        mark nothing: it stops, naming the origin, and the hold stands. `publish H2` under
+        `desktop` answers `held`, and `desktop`'s whole call marks H's review, fails H2 and
+        ends the hold (INTERFACE e83, *Held* (iii))."""
+
+        def build(w: World):
+            h = w.change(w.base, "H", {"h": "two-labels-h"})
+            first = w.review(h)
+            self.assertEqual(_publish(w, h)["outcome"], "published")
+            h2 = w.change(h, "H2", {"h2": "two-labels-h2"})
+            w.review(h2, after=first)
+            self.assertEqual(_publish(w, h2)["outcome"], "published")
+            w.server.arm("statuses", 1, after_post=True)
+            self.assertEqual(_withdraw(w, h)["outcome"], "unread")
+            hold = _hold(w, h)
+            self.assertEqual(hold["origin"], _origin(w.dev))
+            on_h2 = w.server.newest(h2)
+            self.assertEqual((on_h2["description"], on_h2["target_url"]),
+                             (vv._pending_description(h), _hold_url(w, hold)))
+            laptop = vs.withdraw(str(w.dev), h, REASON, w.server, machine="laptop")
+            cure = f"run withdraw {h} in {hold['origin']['git_dir']} on machine desktop"
+            self.assertEqual((laptop["outcome"], laptop["marked"], laptop["released"]), ("incomplete", [], []), laptop)
+            self.assertIn(f"cure: {cure};", laptop["reason"])
+            self.assertEqual([hold["commit"] for hold in laptop["holds"]], [h])
+            self.assertEqual(_hold(w, h), hold)
+            self.assertEqual(_marks(w), set())
+            self.assertEqual(w.server.newest(h2), on_h2)
+            held = vs.publish(str(w.dev), h2, w.server, machine="desktop")
+            self.assertEqual(held["outcome"], "held", held)
+            self.assertEqual(w.server.newest(h2)["target_url"], _hold_url(w, hold))
+            whole = _withdraw(w, h)
+            self.assertEqual((whole["outcome"], whole["marked"], whole["failed"]), ("withdrawn", [first], [h, h2]), whole)
+            self.assertIsNone(_hold(w, h))
+            self.assertEqual(w.server.newest(h2)["state"], "failure")
+
+        w = _run_world(build)
+        self.assertEqual([str(red) for red in w.problems], [])
+
+    def test_a_clone_moved_while_its_hold_stands_names_the_old_place(self):
+        """dev's stopped `withdraw U` put its hold's `pending` on G, and dev is moved. From the
+        new path the whole `withdraw U` is not at the hold's origin: it answers `incomplete`
+        with the old place in its cure, ends no hold and leaves G alone. Moved back, the
+        call ends the hold (INTERFACE e83, *Limits of the hold* (L5))."""
+
+        def build(w: World):
+            g = w.change(w.base, "G", {"g": "moved-hold-g"})
+            w.review(g)
+            self.assertEqual(_publish(w, g)["outcome"], "published")
+            u = w.change(w.base, "U", {"u": "moved-hold-u"})
+            w.send(u)
+            w.server.arm("statuses", 1, after_post=True)
+            self.assertEqual(_withdraw(w, u)["outcome"], "unread")
+            hold = _hold(w, u)
+            on_g = w.server.newest(g)
+            moved = w.root / "moved"
+            os.rename(w.dev, moved)
+            try:
+                there = _withdraw(w, u, moved)
+                self.assertNotEqual(_origin(moved)["git_dir"], hold["origin"]["git_dir"])
+                cure = f"run withdraw {u} in {hold['origin']['git_dir']} on machine desktop"
+                self.assertEqual((there["outcome"], there["released"]), ("incomplete", []), there)
+                self.assertIn(f"cure: {cure};", there["reason"])
+                self.assertEqual(_hold(w, u, moved), hold)
+                self.assertEqual(w.server.newest(g), on_g)
+            finally:
+                os.rename(moved, w.dev)
+            whole = _withdraw(w, u)
+            self.assertEqual((whole["outcome"], whole["republish"]), ("withdrawn", [g]), whole)
+            self.assertIsNone(_hold(w, u))
+
+        w = _run_world(build)
+        self.assertEqual([str(red) for red in w.problems], [])
+
+    def test_a_clone_whose_path_is_not_utf8_holds_and_releases(self):
+        """The routes read of a7ca8af, row 19: a clone at a path that is not UTF-8. Y, read
+        and published from another clone, gets H's hold's `pending` from the stopped `withdraw
+        H`, its place hashed over the path's bytes; the receipts and the hold read back
+        through JSON unchanged, so the whole call is at the hold's origin, takes that
+        `pending` as its own, releases Y and ends the hold."""
+
+        def build(w: World):
+            odd = w.register(shutil.copytree(w.dev, w.root / os.fsdecode(b"clone-\xe9"), symlinks=True))
+            h = w.change(w.base, "H", {"h": "odd-path-h"}, repo=odd)
+            w.review(h, repo=odd)
+            self.assertEqual(_publish(w, h, odd)["outcome"], "published")
+            w.on_main({"s1": "odd-path-s1"}, "S1")
+            s2 = w.on_main({"s2": "odd-path-s2"}, "S2")
+            w.track(odd)
+            reader = w.clone()
+            y = w.change(s2, "Y", {"y": "odd-path-y"}, repo=reader)
+            w.review(y, repo=reader)
+            self.assertEqual(_publish(w, y, reader)["outcome"], "published")
+            hgit(odd, "fetch", "-q", "origin", f"refs/world/{y}:refs/world/{y}")
+            w.cut_history(odd, s2)
+            self.assertEqual(_withdraw(w, h, odd)["outcome"], "incomplete")
+            hold = _hold(w, h, odd)
+            self.assertEqual(hold["origin"], _origin(odd))
+            self.assertIn(b"\xe9", os.fsencode(hold["origin"]["git_dir"]))
+            on_y = w.server.newest(y)
+            self.assertEqual((on_y["description"], on_y["target_url"]),
+                             (vv._pending_description(h), _hold_url(w, hold)))
+            w.restore_history(odd)
+            whole = _withdraw(w, h, odd)
+            self.assertEqual((whole["outcome"], whole["released"]), ("withdrawn", [y]), whole)
+            self.assertIsNone(_hold(w, h, odd))
+            self.assertEqual(w.server.newest(y)["description"], vv._released_description(h, y))
 
         w = _run_world(build)
         self.assertEqual([str(red) for red in w.problems], [])

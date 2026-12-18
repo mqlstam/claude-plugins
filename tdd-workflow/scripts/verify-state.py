@@ -38,9 +38,10 @@ Landing v2 (plugin 1.23.0):
   every failure back (at most three posts per commit). Fetch the commit first: where a
   question its judgement needs goes unanswered here (a commit or history the clone lacks),
   it stops (`incomplete`, exit 7) and holds every review of the clone, `publish` answers
-  `held` (exit 7) and held heads get `pending`, until the same `withdraw` runs whole and
-  lists the held heads one `publish` makes green again; every command names the hold and
-  its cure until then.
+  `held` (exit 7) and held heads get `pending`, until the same `withdraw` runs whole where
+  the hold was written (the same machine and clone path; called elsewhere it stops, and its
+  cure names that place) and lists the held heads one `publish` makes green again; every
+  command names the hold and its cure until then.
 - `publish`, `withdraw`, `review-start` and `review-end` hold the clone's lock for their
   whole run; one that finds it taken answers `busy` (exit 9) at once, naming the holder:
   run the same command again when that one has ended. Every answer lists what it could
