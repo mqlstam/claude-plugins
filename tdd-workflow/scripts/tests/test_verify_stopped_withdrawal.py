@@ -6,6 +6,7 @@ whole. Real git in scratch worlds under /tmp and the property suite's server mod
 GitHub."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -1044,7 +1045,14 @@ class AFinishedHoldsPendingTest(unittest.TestCase):
         `pending` as its own, releases Y and ends the hold."""
 
         def build(w: World):
-            odd = w.register(shutil.copytree(w.dev, w.root / os.fsdecode(b"clone-\xe9"), symlinks=True))
+            odd_path = w.root / os.fsdecode(b"clone-\xe9")
+            try:
+                odd_path.mkdir()
+            except OSError as exc:
+                if exc.errno != errno.EILSEQ:
+                    raise
+                self.skipTest("this file system refuses a name that is not UTF-8, so the route cannot arise here")
+            odd = w.register(shutil.copytree(w.dev, odd_path, symlinks=True, dirs_exist_ok=True))
             h = w.change(w.base, "H", {"h": "odd-path-h"}, repo=odd)
             w.review(h, repo=odd)
             self.assertEqual(_publish(w, h, odd)["outcome"], "published")
