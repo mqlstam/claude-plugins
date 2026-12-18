@@ -1,91 +1,58 @@
 #!/usr/bin/env python3
-"""Record and check the VERIFY verdict against the exact contents that were reviewed.
+"""Start and end VERIFY reviews, and publish or withdraw the verify/verdict status.
 
-VERIFY used to record only `git rev-parse HEAD`. A verdict reached on uncommitted
-work then still matched after anyone changed that work without committing, so
-/ship could commit code no reviewer had read. The verdict is now bound to the
-working tree's CONTENTS: every tracked and every untracked, non-ignored file,
-by mode and git object id, and every submodule by the commit it has checked
-out. Committing reviewed work leaves the contents, and so the verdict,
-unchanged; editing, adding or deleting any file does not.
+    verify-state.py review-start --full [--commit <rev>]
+    verify-state.py review-start --delta [<review id> | --from <rev>] [--commit <rev>]
+    verify-state.py review-start --integration [--commit <rev>]
+    verify-state.py review-end <id> READY|NEEDS_FIX --reviewer <identity>
+    verify-state.py publish [<commit>]
+    verify-state.py withdraw <commit> --reason <text>
+    verify-state.py check-direct <commit> <fetched-main>
+    verify-state.py adopt-squash --repo <owner/name>
 
-    verify-state.py review-start --full    # VERIFY, before launching the reviewer
-    verify-state.py review-start --delta [<id>]   # a re-read of what changed since a review
-    verify-state.py review-start --integration    # a conflict merge of main
-    verify-state.py review-end <id> READY|NEEDS_FIX --reviewer <identity>   # the reviewer
-    verify-state.py record                 # VERIFY reached READY: from the receipt
-    verify-state.py check                  # before staging: the working tree
-    verify-state.py check --commit <rev>   # after committing, and before pushing
-    verify-state.py adopt-squash --repo <owner/name>       # right before merging main in
-    verify-state.py integrate              # right after merging main in
-    verify-state.py review-marker          # the marker the PR body carries
-    verify-state.py review-covers <PR> --repo <owner/name> # /ship: the PR head is the reviewed work
-
-The two that read GitHub take the repository the branch was pushed to; gh reads an
-absent one as its own default repository, which need not be origin's.
-
-A verdict is the end of a review, never the author's claim. Until 1.22.0 `record` wrote
-READY for whatever the tree held; on endoxia-worker-1, 2026-11-12..12-12, 185 of 238
-refusals that ended in a `record` had no reviewer run in between, because the refusal
-said "review ... then record" and the shortest reading skipped the review. Now:
-
-- `review-start` snapshots the contents as a git tree (untracked files included, the
-  user's index untouched), kept by `refs/verify-reviews/<id>`, and stores the request in
-  the common git dir: outside every checkout, shared by all. It prints the tree, the base
-  tree and the paths to read. The reviewer reads that tree, never the working tree, so an
-  edit during the review cannot change what was read.
-- `review-end` is the reviewer's last step and writes the receipt once. `--reviewer`
-  names the run: `native` for a correctness-reviewer subagent (the release gate's
-  hook allows it only from that agent type; a subagent cannot know its own id), or
-  `attested:<provider>:<model>:<clientRequestId>` for a reviewer delegated through T3,
-  which no hook can check and the verdict records as attested. Its shape is checked,
-  never a list of providers or models: any model T3 offers can read (the rule for which
-  is skills/feature/phases/04-verify.md, step 2a). Receipts in the earlier form
+Landing v2 (plugin 1.23.0):
+- Coverage has one source: the review receipts in `<git-common-dir>/verify-reviews/`
+  (each recording the machine identifier and common git directory where it was ended)
+  and the commit graph judged against the merge base GitHub computes for the default
+  branch. `.claude/.verify-state.json`, `record`, `check`, `integrate`, `review-marker`
+  and `review-covers` are gone.
+- `review-end` writes the receipt once. `--reviewer` names the run: `native` for a
+  correctness-reviewer subagent (the release gate's hook allows it only from that agent
+  type; a subagent cannot know its own id), `attested:<provider>:<model>:<clientRequestId>`
+  for a reviewer delegated through T3, or `reader:<provider>:<model>:<session>` for a
+  session reading another author's branch (never on an integration review). Its shape is
+  checked, never a list of providers or models: any model T3 offers can read (the rule for
+  which is `skills/feature/phases/04-verify.md`, step 2a). Receipts in the earlier form
   `attested:<provider>:<clientRequestId>` stay valid.
-- A delta review names its predecessor receipt, READY or NEEDS_FIX, and reads only what
-  changed since; its chain must reach a full or integration review. An integration
-  review reads exactly the merge commit (a clean checkout is required) and the paths
-  that differ from git's clean merge.
-- `record` stays VERIFY's last step, after the reviewer, the runtime check and local
-  validation, and chooses nothing: it writes READY only from a READY receipt whose
-  tree is exactly the current contents.
-
-The PR body carries a marker naming the verdict that reviewed it (the verdict's
-`treeDigest`), and /ship lands a PR only when its head is covered by a verdict AND
-that verdict is the one the marker names. A clean integration of main keeps the
-verdict, so it keeps the marker valid; a fix that was reviewed again records a new
-verdict, so the PR's marker is written again before landing; a commit nobody
-reviewed is refused as before. Nothing is recorded for the PR: a recording is made
-only for new or changed UI and goes to the owner outside it (owner, 2026-11-25).
-
-The working-tree check alone is not enough: an index staged before the review
-can commit other contents than the files on disk. So the release skills check
-the working tree before they stage and the commit before they push.
-
-Merging main in is not a review event (a clean integration does not re-arm
-VERIFY), but it changes the contents. `integrate` accepts the merge commit's
-tree only when it equals what git's own clean merge of the two parents
-produces (`git merge-tree --write-tree`) and the first parent is covered; a
-conflict resolved by hand, or anything a hook changed, is named for a targeted
-review instead. Accepted trees are kept with the verdict, so a release resumed
-later, or /merge run from another checkout of the same repository, still finds
-the commit covered.
-
-A branch that keeps going after one of its PRs was squash-merged shares no
-history with that squash commit, so merging main in replays the PR's own changes
-against the branch's later edits of the same lines. Endoxia PR #1422 met 82
-conflicted paths that way (its branch's #1397 was on main as a squash); 80 of
-them were the branch against itself. `adopt-squash` records such a squash commit
-as merged first (`git merge -s ours`), but only when the PR's head is in this
-branch's history and the squash commit has exactly that head's tree, so the
-adoption changes no file. The merge of main then starts from the squash commit:
-replayed on #1422, it leaves the 2 paths both sides really changed, and the other
-80 merge to exactly what was resolved by hand. `integrate` accepts the result as
-before, because the adoption keeps the covered tree.
-
-Each check exits 0 when a READY verdict covers exactly those contents, and 1
-otherwise, naming every path that differs.
+- `publish` computes coverage in an isolated empty bare repository borrowing only the
+  clone's objects (no clone config, attributes, replace refs, shallow file or promisor
+  remote), posts the `verify/verdict` commit status over HTTPS naming the base it was
+  judged at, reads it back, and prints the merge line for any open PR into the default
+  branch whose head is that commit. It posts no `success` where the default branch is
+  not governed (no merge queue, or a ruleset an actor may bypass by a direct push): exit
+  6, the review holds and the merge line is printed. Exit 8 (`pending`): a review in this
+  clone is marked or held and the clone cannot walk the commit whole, so its green is put on
+  `pending`; fetch the history and publish it again.
+- `withdraw` posts `failure` on the named commit from any clone, marks every receipt its
+  coverage rests on in this clone, fails open green PR heads that lose coverage, and reads
+  every failure back (at most three posts per commit). Fetch the commit first: where a
+  question its judgement needs goes unanswered here (a commit or history the clone lacks),
+  it stops (`incomplete`, exit 7) and holds every review of the clone, `publish` answers
+  `held` (exit 7) and held heads get `pending`, until the same `withdraw` runs whole where
+  the hold was written (the same machine and clone path; called elsewhere it stops, and its
+  cure names that place) and lists the held heads one `publish` makes green again; every
+  command names the hold and its cure until then.
+- `publish`, `withdraw`, `review-start` and `review-end` hold the clone's lock for their
+  whole run; one that finds it taken answers `busy` (exit 9) at once, naming the holder:
+  run the same command again when that one has ended. Every answer lists what it could
+  not answer, with the cure, beside its outcome.
+- `check-direct` verifies the validated commit and fetched main before a direct push.
+  It writes no status. Use the same literal commit ID as the push source.
+- `adopt-squash` prints the `git merge -s ours` command for the agent to run; it runs no
+  merge itself.
 """
+from __future__ import annotations
+
 import hashlib
 import json
 import os
@@ -94,51 +61,70 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import NamedTuple
 
-STATE_PATH = ".claude/.verify-state.json"
-# FORMAT 6 names the review that reached the verdict. A FORMAT 5 verdict, written by the
-# author's own `record` before 1.22.0, still covers what it covered (check, a clean
-# integrate, the PR marker), but no review extends it.
-FORMAT = 6
-LEGACY_FORMAT = 5
-MAIN_REF = "refs/remotes/origin/main"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bounded  # noqa: E402
+import verify_verdict  # noqa: E402
+from verify_verdict import (  # noqa: E402
+    GitPort,
+    REVIEWER_PATTERN,
+    _Sandbox,
+    covers,
+    publish,
+    publish_cli,
+    read_machine_id,
+    withdraw,
+    withdraw_cli,
+)
+
 GITLINK = "160000"
+REVIEW_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+# Reviewer identities follow REVIEWER_PATTERN from verify_verdict.py (one pattern in one place, §4).
 
-# The longest the `gh` call of adopt-squash may take. `gh` reads measured 2026-10-20
-# from this machine took 0.4-0.9 s (release-run.py); 30 s is over 30x the slowest. At
-# the bound nothing is adopted and the merge of main goes on as before.
+# Local git calls in review-start / adopt-squash: milliseconds on a local repo; 30 s bounds a stuck disk.
+LOCAL_GIT_TIMEOUT_S = 30
+
+# `gh pr list` bound for adopt-squash: same 30 s as 1.22.4 against 0.4-0.9 s measured reads.
 GH_CALL_TIMEOUT_S = 30
 
-# How many of the branch's merged PRs adopt-squash reads. `gh pr list` returns the
-# newest first. The most merged PRs on one head branch of EndoxiaBV/Endoxia is 34
-# (`worktree-melodic-tinkering-orbit`, of 1,272 merged PRs read 2026-10-21); 100 is
-# about three times that. A full page is named in the output.
+# Newest merged PRs adopt-squash inspects (3x the 34 max measured on one branch of Endoxia).
 MERGED_PR_LIMIT = 100
+
+__all__ = ["covers", "publish", "withdraw", "main"]
 
 
 class Refusal(Exception):
-    """The contents cannot be bound to a verdict as they stand."""
+    """The contents or arguments cannot be used as they stand."""
 
 
 def git(root, *args, stdin=None, check=True, env=None):
-    result = subprocess.run(["git", *args], cwd=root, input=stdin, capture_output=True,
-                            env=None if env is None else {**os.environ, **env})
+    merged_env = None if env is None else {**os.environ, **env}
+    result = bounded.run(
+        ["git", *args],
+        LOCAL_GIT_TIMEOUT_S,
+        cwd=root,
+        input=stdin,
+        env=merged_env,
+        text=False,
+    )
     if check and result.returncode != 0:
-        raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
+        raise subprocess.CalledProcessError(
+            result.returncode, result.args, result.stdout, result.stderr
+        )
     return result.stdout
 
 
-def toplevel():
+def toplevel() -> Path:
     return Path(git(Path.cwd(), "rev-parse", "--show-toplevel").decode().strip())
 
 
-# --- the working tree's contents ------------------------------------------------
+# --- the working tree's contents --------------------------------------------------
 
-def changed_paths(root):
+
+def changed_paths(root: Path) -> set[str]:
     """Paths whose working-tree content may differ from the index, untracked included."""
     tokens = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all").split(b"\0")
-    paths = set()
+    paths: set[str] = set()
     index = 0
     while index < len(tokens):
         token = tokens[index]
@@ -148,13 +134,12 @@ def changed_paths(root):
         status, path = token[:2], token[3:].decode()
         paths.add(path.rstrip("/"))
         if status[:1] in (b"R", b"C"):
-            # With -z a rename or copy is followed by its source path.
             paths.add(tokens[index].decode())
             index += 1
     return paths
 
 
-def refuse_masked_entries(root):
+def refuse_masked_entries(root: Path) -> None:
     """assume-unchanged and skip-worktree hide a file on disk from `git status`."""
     masked = []
     for record in git(root, "ls-files", "-v", "-z").split(b"\0"):
@@ -171,37 +156,35 @@ def refuse_masked_entries(root):
         )
 
 
-def submodule_entry(root, path, recorded_oid):
+def submodule_entry(root: Path, path: str, recorded_oid: str) -> tuple[str, str]:
     """A submodule is bound to the commit it has checked out, and only when clean."""
     full = root / path
     if not (full / ".git").exists():
-        # Not initialized: nothing of it is on disk, so the gitlink is its content.
         return GITLINK, recorded_oid
     if git(full, "status", "--porcelain", "--untracked-files=all").strip():
         raise Refusal(f"submodule {path} has uncommitted changes; commit them inside it first")
     return GITLINK, git(full, "rev-parse", "HEAD").decode().strip()
 
 
-def working_entry(root, path, index_modes, index_oids, write=False):
-    """The (mode, object id) a commit of this path would record now, or None when gone.
-    With `write`, the blob is stored too, so a review tree can be built from it."""
+def working_entry(root: Path, path: str, index_modes: dict, index_oids: dict, write: bool = False):
+    """The (mode, object id) a commit of this path would record now, or None when gone."""
     full = root / path
     store = ["-w"] if write else []
     if index_modes.get(path) == GITLINK or (full.is_dir() and (full / ".git").exists()):
         return submodule_entry(root, path, index_oids.get(path, ""))
     if full.is_symlink():
-        # The link's target text, hashed by git in the repository's object format.
-        return "120000", git(root, "hash-object", *store, "--stdin",
-                             stdin=os.readlink(full).encode()).decode().strip()
+        return "120000", git(
+            root, "hash-object", *store, "--stdin", stdin=os.readlink(full).encode()
+        ).decode().strip()
     if not full.is_file():
         return None
     mode = "100755" if os.access(full, os.X_OK) else "100644"
-    # hash-object applies the repository's clean filters, as a commit would.
     return mode, git(root, "hash-object", *store, "--", path).decode().strip()
 
 
-def index_contents(root):
-    contents, modes = {}, {}
+def index_contents(root: Path) -> tuple[dict[str, str], dict[str, str]]:
+    contents: dict[str, str] = {}
+    modes: dict[str, str] = {}
     for record in git(root, "ls-files", "--stage", "-z").split(b"\0"):
         if not record:
             continue
@@ -212,8 +195,8 @@ def index_contents(root):
     return contents, modes
 
 
-def tree_contents(root, write=False):
-    """{path: "mode id"} for every file a commit of the working tree would contain."""
+def tree_contents(root: Path, write: bool = False) -> dict[str, str]:
+    """{path: 'mode id'} for every file a commit of the working tree would contain."""
     refuse_masked_entries(root)
     contents, modes = index_contents(root)
     oids = {path: entry.split(" ")[1] for path, entry in contents.items()}
@@ -226,324 +209,463 @@ def tree_contents(root, write=False):
             contents.pop(path, None)
         else:
             contents[path] = " ".join(entry)
-    contents.pop(STATE_PATH, None)
     return contents
 
 
-def commit_contents(root, rev):
-    """{path: "mode id"} of a commit's tree, recursively."""
-    contents = {}
+def commit_contents(root: Path, rev: str) -> dict[str, str]:
+    """{path: 'mode id'} of a commit's tree, recursively."""
+    contents: dict[str, str] = {}
     for record in git(root, "ls-tree", "-r", "-z", "--full-tree", rev).split(b"\0"):
         if not record:
             continue
         meta, path = record.decode().split("\t", 1)
         mode, _kind, oid = meta.split(" ")
         contents[path] = f"{mode} {oid}"
-    contents.pop(STATE_PATH, None)
     return contents
 
 
-def tree_of(root, rev):
+def tree_of(root: Path, rev: str) -> str:
     return git(root, "rev-parse", f"{rev}^{{tree}}").decode().strip()
 
 
-def digest(contents):
+def digest(contents: dict[str, str]) -> str:
     lines = "".join(f"{entry} {path}\n" for path, entry in sorted(contents.items()))
     return hashlib.sha256(lines.encode()).hexdigest()
 
 
-def differences(current, recorded):
-    added = sorted(set(current) - set(recorded))
-    removed = sorted(set(recorded) - set(current))
-    changed = sorted(p for p in set(current) & set(recorded) if current[p] != recorded[p])
-    return [("added", p) for p in added] + [("deleted", p) for p in removed] + [("modified", p) for p in changed]
+def head_is_clean(root: Path) -> bool:
+    return tree_contents(root) == commit_contents(root, "HEAD")
 
 
-# --- the verdict ------------------------------------------------------------------
-
-def read_state(path):
-    """The READY state at this path, or a reason it cannot be used."""
-    if not path.is_file():
-        return None, f"no VERIFY verdict: {STATE_PATH} is missing; complete VERIFY first"
-    try:
-        state = json.loads(path.read_text())
-    except (OSError, ValueError) as error:
-        return None, f"the VERIFY verdict at {path} is unreadable ({error}); run VERIFY again"
-    if state.get("verdict") != "READY":
-        return None, f"the recorded VERIFY verdict is {state.get('verdict')!r}, not READY"
-    if state.get("format") not in (LEGACY_FORMAT, FORMAT):
-        return None, "the recorded VERIFY verdict predates the current format; run VERIFY again"
-    return state, None
+# --- reviews: immutable request, reviewer receipt ---------------------------------
 
 
-def write_state(root, state):
-    target = root / STATE_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
-    # Write then rename, so an interrupted write never leaves a truncated verdict.
-    partial = target.with_name(target.name + ".partial")
-    partial.write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
-    os.replace(partial, target)
+def now() -> str:
+    # Microseconds: `newest_receipt` takes the review that ended last, and a re-read or a
+    # delta often ends within the same second as the review before it.
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
-def covers_commit(root, state, rev):
-    """True when the verdict covers the tree of this commit."""
-    if tree_of(root, rev) in {entry["tree"] for entry in state.get("accepted", [])}:
-        return True
-    return commit_contents(root, rev) == state["contents"]
+def common_git_dir(root: Path) -> Path:
+    common = GitPort.common_git_dir(str(root))
+    if common is None:
+        raise Refusal("cannot locate common git directory")
+    return common
 
 
-def worktree_states(root):
-    """The verdict files of every checkout of this repository, this one first."""
-    paths = [root / STATE_PATH]
-    for line in git(root, "worktree", "list", "--porcelain").decode().splitlines():
-        if line.startswith("worktree "):
-            candidate = Path(line[len("worktree "):]) / STATE_PATH
-            if candidate not in paths:
-                paths.append(candidate)
-    return paths
+def reviews_dir(root: Path) -> Path:
+    return common_git_dir(root) / "verify-reviews"
 
 
-# --- reviews: an immutable request, the reviewer's receipt -------------------------
-
-def now():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def reviews_dir(root):
-    """Requests and receipts live in the repository's common git dir: outside every
-    checkout (a worktree sweep never meets them) and shared by all of them."""
-    common = Path(git(root, "rev-parse", "--git-common-dir").decode().strip())
-    return (common if common.is_absolute() else root / common) / "verify-reviews"
-
-
-def write_json(path, data, exclusive=False):
+def write_json(path: Path, data: dict, exclusive: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if exclusive:
-        # A receipt is written once: a second end of the same review is refused.
-        with open(path, "x") as handle:
+        with open(path, "x", encoding="utf-8") as handle:
             handle.write(json.dumps(data, indent=1, sort_keys=True) + "\n")
         return
     partial = path.with_name(path.name + ".partial")
-    partial.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
+    partial.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(partial, path)
 
 
-def read_json(path):
+def read_json(path: Path) -> dict | None:
     try:
-        return json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
 
 
-def snapshot_tree(root, contents):
-    """A git tree holding exactly these contents, kept from gc by refs/verify-reviews/.
-    Built in a temporary index, so the user's index is untouched."""
+def snapshot_tree(root: Path, contents: dict[str, str]) -> str:
+    """A git tree holding exactly these contents, kept from gc by refs/verify-reviews/."""
     index = reviews_dir(root) / f"index-{os.getpid()}"
     index.parent.mkdir(parents=True, exist_ok=True)
     env = {"GIT_INDEX_FILE": str(index)}
     try:
         git(root, "read-tree", "--empty", env=env)
-        lines = "".join(f"{entry.split(' ')[0]} {entry.split(' ')[1]}\t{path}\n"
-                        for path, entry in sorted(contents.items()))
+        lines = "".join(
+            f"{entry.split(' ')[0]} {entry.split(' ')[1]}\t{path}\n"
+            for path, entry in sorted(contents.items())
+        )
         git(root, "update-index", "--index-info", stdin=lines.encode(), env=env)
         return git(root, "write-tree", env=env).decode().strip()
     finally:
         index.unlink(missing_ok=True)
 
 
-def request_of(root, review_id):
-    if not re.fullmatch(r"[0-9a-f]{16}", review_id or ""):
+def request_of(root: Path, review_id: str | None) -> dict | None:
+    if not review_id or not REVIEW_ID_RE.fullmatch(review_id):
         return None
     return read_json(reviews_dir(root) / f"{review_id}.json")
 
 
-def receipt_of(root, review_id):
-    if not re.fullmatch(r"[0-9a-f]{16}", review_id or ""):
+def receipt_of(root: Path, review_id: str | None) -> dict | None:
+    if not review_id or not REVIEW_ID_RE.fullmatch(review_id):
         return None
     return read_json(reviews_dir(root) / f"{review_id}.receipt.json")
 
 
-def chain_problem(root, review_id):
-    """None when this review's chain of predecessors reaches a full review, every link
-    ended; otherwise why not. An integration review read only the resolution, so it
-    continues the chain of the verdict it was made on, and a FORMAT 5 verdict ends
-    it: no reviewer receipt made that one."""
-    seen = set()
-    while review_id:
-        if review_id in seen:
-            return f"review {review_id} is part of a cycle"
-        seen.add(review_id)
-        request, receipt = request_of(root, review_id), receipt_of(root, review_id)
-        if request is None or receipt is None:
-            return f"review {review_id} has no request or no receipt"
-        if request["kind"] == "full":
-            return None
-        if request["kind"] == "integration":
-            review_id = request.get("coveringReview")
-            if not review_id:
-                return "it rests on a verdict from before 1.22.0, which no review receipt made"
-            continue
-        review_id = request.get("predecessor")
-    return "the chain has no full review at its root"
+def _origin_mismatch_reason(receipt: dict, current_machine: str | None, current_git_dir: str) -> str | None:
+    origin = receipt.get("origin")
+    if not isinstance(origin, dict):
+        return "this review predates 1.23.0 (no origin recorded); here it takes a full review"
+    orig_machine = origin.get("machine")
+    orig_git_dir = origin.get("git_dir")
+    if not isinstance(orig_machine, str) or not orig_machine or not isinstance(orig_git_dir, str) or not orig_git_dir:
+        return "this review has an invalid origin; here it takes a full review"
+    if current_machine is None:
+        return "missing machine identifier (/etc/machine-id or IOPlatformUUID); cannot verify review origin"
+    if orig_machine != current_machine or orig_git_dir != current_git_dir:
+        return f"this review was made in {orig_machine}:{orig_git_dir}; here it takes a full review"
+    return None
 
 
-def newest_receipt(root, checkout):
-    """The newest ended review started from this checkout, or None."""
+def newest_receipt(root: Path, checkout: Path, current_machine: str | None, current_git_dir: str) -> str | None:
+    """The newest non-withdrawn ended review started from this checkout in this clone, or None."""
     found = []
     directory = reviews_dir(root)
     if not directory.is_dir():
         return None
+    checkout_real = os.path.realpath(str(checkout))
     for path in directory.glob("*.receipt.json"):
         receipt = read_json(path)
-        request = receipt and request_of(root, receipt.get("id"))
-        if request and request.get("checkout") == str(checkout):
-            found.append((receipt.get("ended", ""), receipt["id"]))
+        if not receipt:
+            continue
+        rid = receipt.get("id")
+        if not isinstance(rid, str) or (directory / f"{rid}.withdrawn.json").exists():
+            continue
+        if _origin_mismatch_reason(receipt, current_machine, current_git_dir) is not None:
+            continue
+        request = request_of(root, rid)
+        if not request:
+            continue
+        req_checkout = request.get("checkout")
+        if req_checkout and (req_checkout == str(checkout) or os.path.realpath(req_checkout) == checkout_real):
+            found.append((receipt.get("ended", ""), rid))
     return max(found)[1] if found else None
 
 
-def tree_paths(root, base, tree):
+def tree_paths_in_sandbox(sandbox: _Sandbox, base: str | None, tree: str) -> list[str]:
     if not base:
-        return sorted(commit_contents(root, tree))
-    # Plumbing with submodules never ignored: a user's diff.ignoreSubmodules must not
-    # hide a changed gitlink from the reviewer's list.
-    out = git(root, "diff-tree", "-r", "--name-only", "--no-renames", "--ignore-submodules=none", "-z",
-              base, tree).split(b"\0")
-    return sorted(p.decode() for p in out if p)
+        return sorted(sandbox.ls_tree_entries(tree))
+    return sandbox.diff_paths(base, tree)
 
 
-class Scope(NamedTuple):
-    """One reading of HEAD as a merge of main into covered work. Every later step uses
-    these ids, never HEAD again: a commit another session makes meanwhile is not what
-    was judged."""
-    problem: str | None
-    paths: list  # [(label, path)]; empty when the merge is exactly git's clean merge
-    head: str | None = None
-    tree: str | None = None
-    merged: str | None = None  # git's own merge result, conflict markers included
-    ours: str | None = None
-    theirs: str | None = None
+def _classify_integration(
+    sandbox: _Sandbox, expected_tree: str, actual_tree: str, conflicted: list[str], parents: tuple[str, str]
+) -> dict:
+    """Record integration conflict class and counts on the request (landing-v2.md §4.2)."""
+    exp_entries = sandbox.ls_tree_entries(expected_tree)
+    act_entries = sandbox.ls_tree_entries(actual_tree)
+    conflicted_set = set(conflicted)
+    inputs = [sandbox.ls_tree_entries(sandbox.tree_of(c)) for c in parents] if conflicted else []
+    edited_paths = set(sandbox.diff_paths(expected_tree, actual_tree))
+    changed_clean_paths = sorted(edited_paths - conflicted_set)
 
+    regions = 0
+    region_lines = 0
+    outside_region_changed = []
+    no_markers = []
+    mode_changed = []
 
-def integration_scope(root, state):
-    head = git(root, "rev-parse", "HEAD").decode().strip()
-    parents = git(root, "rev-list", "--parents", "-n", "1", head).decode().split()[1:]
-    if len(parents) != 2:
-        return Scope("HEAD is not a merge of two parents; integrate runs right after merging main in", [])
-    ours, theirs = parents
-    if not covers_commit(root, state, ours):
-        return Scope(f"the merge's first parent {ours[:12]} is not covered by the verdict; "
-                     "review it with `review-start --delta` first", [])
-    # Only main's own history is exempt from review; anything else merged in is new
-    # code. "Of main" means an ancestor of the fetched tip, not the tip itself: the
-    # remote-tracking ref is shared by every worktree, and another session's fetch
-    # may have moved it on since this merge was made.
-    of_main = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", theirs, MAIN_REF], cwd=root, capture_output=True
-    ).returncode == 0
-    if not of_main:
-        return Scope(f"the merged-in parent {theirs[:12]} is not part of {MAIN_REF}; only an integration "
-                     "of the fetched main is accepted. Review what it brings in with `review-start --delta`", [])
-    # Exit 1 means conflicts; with --name-only --no-messages the output is the
-    # merged tree id followed by one conflicted path per line.
-    merge = subprocess.run(
-        ["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs],
-        cwd=root, capture_output=True,
-    )
-    if merge.returncode not in (0, 1):
-        raise subprocess.CalledProcessError(merge.returncode, merge.args, merge.stdout, merge.stderr)
-    lines = merge.stdout.decode().splitlines()
-    expected = lines[0].strip()
-    conflicted = [line for line in lines[1:] if line] if merge.returncode == 1 else []
-    actual = tree_of(root, head)
-    scope = dict(head=head, tree=actual, merged=expected, ours=ours, theirs=theirs)
-    if actual == expected and not conflicted:
-        return Scope(None, [], **scope)
-    # Every difference from git's own merge result is part of what needs review: a
-    # resolution may also change files that did not conflict, and so may a hook.
-    # Plumbing with submodules never ignored: a user's diff.ignoreSubmodules must not
-    # hide a changed gitlink.
-    edited = {path for path in git(root, "diff-tree", "-r", "--no-renames", "--ignore-submodules=none",
-                                   "--name-only", "-z", expected, actual).decode().split("\0") if path}
-    other = "edited in the resolution" if conflicted else "differs from git's clean merge"
-    paths = [("conflicted" if path in conflicted else other, path) for path in sorted(set(conflicted) | edited)]
-    # The tree ids differ, so something differs even if no path was listed.
-    return Scope(None, paths or [(other, "(the merge commit's tree)")], **scope)
+    for path in sorted(conflicted_set):
+        exp = exp_entries.get(path)
+        act = act_entries.get(path)
+        if exp is None or act is None:
+            no_markers.append(path)
+            continue
+        if exp[0] != act[0]:
+            mode_changed.append(path)
+        if GITLINK in (exp[0], act[0]):  # a submodule's commit has no text to hold markers
+            no_markers.append(path)
+            continue
+        exp_text = sandbox.blob_text(exp[1])
+        act_text = sandbox.blob_text(act[1])
+        if "\x00" in exp_text or "\x00" in act_text:
+            no_markers.append(path)
+            continue
+        # Literal examples in a parent make a marker-based hunk count ambiguous.
+        marker_prefixes = ("<<<<<<<", "=======", ">>>>>>>", "|||||||")
+        if any(line.startswith(marker_prefixes) for line in act_text.splitlines()) or any(
+               line.startswith(marker_prefixes)
+               for entries in inputs if path in entries and entries[path][0] != GITLINK
+               for line in sandbox.blob_text(entries[path][1]).splitlines()):
+            no_markers.append(path)
+            continue
+        exp_lines = exp_text.splitlines()
+        # Parse standard <<<<<<< / ======= / >>>>>>> conflict regions.
+        in_region = False
+        seen_sep = False
+        path_regions = 0
+        clean_segments: list[list[str]] = [[]]
+        for line in exp_lines:
+            if not in_region and line.startswith("<<<<<<<"):
+                in_region = True
+                seen_sep = False
+                path_regions += 1
+            elif in_region and not seen_sep and line.startswith("======="):
+                seen_sep = True
+            elif in_region and seen_sep and line.startswith(">>>>>>>"):
+                in_region = False
+                seen_sep = False
+                clean_segments.append([])
+            elif in_region:
+                region_lines += 1
+            else:
+                clean_segments[-1].append(line)
+        if path_regions == 0 or in_region:
+            no_markers.append(path)
+            continue
+        regions += path_regions
+        # Check whether every clean line outside markers appears in order in act_text.
+        act_lines = act_text.splitlines()
+        pos = 0
+        ok_order = True
+        if (act_lines[:len(clean_segments[0])] != clean_segments[0]
+                or (clean_segments[-1] and act_lines[-len(clean_segments[-1]):] != clean_segments[-1])):
+            ok_order = False
+        for seg in clean_segments:
+            for cline in seg:
+                try:
+                    pos = act_lines.index(cline, pos) + 1
+                except ValueError:
+                    ok_order = False
+                    break
+            if not ok_order:
+                break
+        if not ok_order:
+            outside_region_changed.append(path)
 
-
-def head_is_clean(root):
-    return tree_contents(root) == commit_contents(root, "HEAD")
-
-
-def review_start(root, kind, after=None):
-    review_id = os.urandom(8).hex()
-    head = git(root, "rev-parse", "HEAD").decode().strip()
-    request = {"id": review_id, "kind": kind, "checkout": str(root), "head": head, "started": now(),
-               "startedBy": os.environ.get("CLAUDE_SESSION_ID") or None, "predecessor": None}
-    if kind == "integration":
-        state, reason = read_state(root / STATE_PATH)
-        if state is None:
-            print(reason)
-            return 1
-        if not head_is_clean(root):
-            print("refused: an integration review reads the merge commit, so the checkout must equal "
-                  "HEAD; commit or remove what differs (`verify-state.py check --commit HEAD`)")
-            return 1
-        scope = integration_scope(root, state)
-        if scope.problem:
-            print(f"refused: {scope.problem}")
-            return 1
-        if not scope.paths:
-            print("refused: HEAD is git's clean merge; run `verify-state.py integrate`, no review needed")
-            return 1
-        # The base is git's own merge result, conflict markers included, so the diff the
-        # reviewer reads is the resolution and nothing main brought in cleanly.
-        request.update(tree=scope.tree, base=scope.merged, paths=[p for _label, p in scope.paths],
-                       merge=scope.head, parents=[scope.ours, scope.theirs], covering=state["treeDigest"],
-                       coveringReview=(state.get("review") or {}).get("id"))
+    if not conflicted:
+        cls_name = "edited-clean-merge"
+    elif not changed_clean_paths and not outside_region_changed and not no_markers and not mode_changed:
+        cls_name = "hunks-only"
     else:
-        contents = tree_contents(root, write=True)
-        tree = snapshot_tree(root, contents)
-        if kind == "full":
-            base = git(root, "merge-base", "HEAD", MAIN_REF, check=False).decode().strip() or None
-            base_tree = tree_of(root, base) if base else None
+        cls_name = "beyond-hunks"
+
+    return {
+        "class": cls_name,
+        "conflictedFiles": len(conflicted),
+        "conflictedRegions": regions,
+        "regionLines": region_lines,
+        "cleanPathsChanged": len(changed_clean_paths),
+        "outsideRegionFiles": len(outside_region_changed),
+        "noMarkerFiles": len(no_markers),
+        "modeChangedFiles": len(mode_changed),
+    }
+
+
+def _question_review(
+    root: Path,
+    common: Path,
+    kind: str,
+    request: dict,
+    head: str,
+    machine_id: str | None,
+    after: str | None,
+    from_commit: str | None,
+    target_commit: str | None,
+) -> str | None:
+    """Fill `request` with the trees the reviewer reads and ask the rule whether a READY end
+    of it would cover the commit (§4): the refusal, or None. A question git does not answer
+    raises `verify_verdict.Unanswered`."""
+    with _Sandbox(common) as sandbox:
+        if kind == "integration":
+            if target_commit is None and not head_is_clean(root):
+                return (
+                    "an integration review reads the merge commit, so the checkout must equal "
+                    "HEAD; commit or remove what differs"
+                )
+            parents = sandbox.parents_of(head)
+            if len(parents) != 2:
+                return "commit is not a merge of two parents; integration review reads a merge of main"
+            ours, theirs = parents
+            ref_name, main_tip, _ = GitPort.tracking_tip(str(root))
+            if main_tip is not None and not sandbox.is_ancestor(theirs, main_tip):
+                return (
+                    f"the merged-in parent {theirs[:12]} is not part of {ref_name}; "
+                    "only an integration of the fetched default branch is accepted"
+                )
+            clean, expected, conflicted = sandbox.merge_two_parents_with_conflicts(ours, theirs)
+            actual = sandbox.tree_of(head)
+            if clean and actual == expected:
+                return "commit is git's clean merge; no integration review needed, run `publish`"
+            edited = set(sandbox.diff_paths(expected, actual))
+            paths = sorted(set(conflicted) | edited) or ["(the merge commit's tree)"]
+            stats = _classify_integration(sandbox, expected, actual, conflicted, (ours, theirs))
+            # Only the synthetic objects are local to the sandbox. Retain them before
+            # teardown so a later reviewer can read the conflict-marker side of the diff.
+            packed = bounded.run(
+                ["git", "pack-objects", "--stdout", "--local", "--revs"],
+                LOCAL_GIT_TIMEOUT_S, cwd=sandbox._bare_dir, env=sandbox._env,
+                input=(expected + "\n").encode(), text=False,
+            )
+            if packed.returncode:
+                raise Refusal("could not retain the integration comparison tree")
+            git(root, "unpack-objects", "-q", stdin=packed.stdout)
+            git(root, "cat-file", "-e", expected + "^{tree}")
+            request.update(
+                tree=actual,
+                base=expected,
+                paths=paths,
+                merge=head,
+                parents=[ours, theirs],
+                integration=stats,
+            )
         else:
-            after = after or newest_receipt(root, root)
-            if after is None:
-                print("refused: a delta review re-reads changes since an earlier review, and this "
-                      "checkout has none that ended; start with `review-start --full`")
-                return 1
-            problem = chain_problem(root, after)
-            if problem:
-                print(f"refused: review {after} cannot be extended: {problem}; start with `review-start --full`")
-                return 1
-            base_tree = request_of(root, after)["tree"]
-            request["predecessor"] = after
-        paths = tree_paths(root, base_tree, tree)
-        if kind == "delta" and tree == base_tree:
-            # Nothing changed: only a NEEDS_FIX whose findings the author rejects with
-            # reasons is worth a second reading, of the same paths. A reviewer still
-            # decides it; after a READY there is nothing to read.
-            if receipt_of(root, after)["verdict"] != "NEEDS_FIX":
-                print(f"refused: nothing changed since review {after}, which ended READY; run `record`")
-                return 1
-            # The same reading as before: its paths and its base, so a deleted file
-            # still shows in the diff the reviewer runs.
-            paths, base_tree = request_of(root, after)["paths"], request_of(root, after)["base"]
-            request["reread"] = True
-        # The digest lets `record` find the matching receipt without listing every
-        # reviewed tree; the match is then confirmed against the tree itself.
-        request.update(tree=tree, base=base_tree, paths=paths, digest=digest(contents))
+            if target_commit is not None:
+                tree = sandbox.tree_of(head)
+                contents = commit_contents(root, head)
+            else:
+                contents = tree_contents(root, write=True)
+                tree = snapshot_tree(root, contents)
+
+            if kind == "full":
+                ref_name, main_tip, _ = GitPort.tracking_tip(str(root))
+                if main_tip is None:
+                    base_tree = None
+                else:
+                    bases = sandbox.merge_bases(head, main_tip)
+                    if not bases:
+                        return f"{head[:12]} and {ref_name} have no merge base"
+                    base_tree = sandbox.tree_of(bases[0])
+                    if sandbox.has_shallow_file():
+                        print(
+                            "note: this clone has a shallow file; `publish` refuses if any needed object is missing",
+                            file=sys.stderr,
+                        )
+            else:  # delta
+                # Determine whether this delta starts from a commit (--from or non-review rev) or a review id.
+                commit_base: str | None = from_commit
+                review_after: str | None = after
+                if commit_base is None and review_after is not None:
+                    # Positional arg: if it's not a known 16-hex review id and resolves as a commit, treat as commit base.
+                    if request_of(root, review_after) is None:
+                        resolved = GitPort.resolve_commit(str(root), review_after)
+                        if resolved is not None:
+                            commit_base = resolved
+                            review_after = None
+
+                if commit_base is not None:
+                    base_oid = GitPort.resolve_commit(str(root), commit_base)
+                    if not base_oid:
+                        return f"base commit {commit_base!r} is not a valid commit"
+                    base_tree = sandbox.tree_of(base_oid)
+                    request["baseCommit"] = base_oid
+                    if tree == base_tree:
+                        return f"nothing changed since commit {base_oid[:12]}; if that commit is covered, run `publish`"
+                else:
+                    common_real = os.path.realpath(str(common))
+                    review_after = review_after or newest_receipt(root, root, machine_id, common_real)
+                    if review_after is None:
+                        return (
+                            "a delta review re-reads changes since an earlier review, and this "
+                            "checkout has none that ended here; start with `review-start --full` or "
+                            "`review-start --delta --from <commit>`"
+                        )
+                    prev_req = request_of(root, review_after)
+                    prev_rec = receipt_of(root, review_after)
+                    if prev_req is None or prev_rec is None:
+                        return f"review {review_after} has no request or no receipt; start with `review-start --full`"
+                    if (reviews_dir(root) / f"{review_after}.withdrawn.json").exists():
+                        return f"review {review_after} was withdrawn; start with `review-start --full`"
+                    origin_err = _origin_mismatch_reason(prev_rec, machine_id, common_real)
+                    if origin_err is not None:
+                        return origin_err
+                    if prev_req.get("kind") == "integration" and prev_rec.get("verdict") != "READY":
+                        return (
+                            f"integration review {review_after} ended {prev_rec.get('verdict')}; "
+                            "fix the merge commit and run `review-start --integration`"
+                        )
+                    base_tree = prev_req["tree"]
+                    request["predecessor"] = review_after
+                    if tree == base_tree:
+                        if prev_rec.get("verdict") != "NEEDS_FIX":
+                            return (
+                                f"nothing changed since review {review_after}, which ended READY; "
+                                "commit and run `publish`"
+                            )
+                        # Unchanged re-read of a NEEDS_FIX review: keep its base and paths.
+                        paths = list(prev_req.get("paths") or [])
+                        base_tree = prev_req.get("base")
+                        request["reread"] = True
+                        request.update(tree=tree, base=base_tree, paths=paths, digest=digest(contents))
+
+            if "paths" not in request:
+                paths = tree_paths_in_sandbox(sandbox, base_tree, tree)
+                request.update(tree=tree, base=base_tree, paths=paths, digest=digest(contents))
+
+        return verify_verdict.refusal_before_review(str(root), sandbox, machine_id, request, head)
+
+
+def review_start(
+    root: Path,
+    kind: str,
+    *,
+    after: str | None = None,
+    from_commit: str | None = None,
+    target_commit: str | None = None,
+) -> int:
+    common = common_git_dir(root)
+    machine_id = read_machine_id()
+    review_id = os.urandom(8).hex()
+
+    if target_commit is not None:
+        head = GitPort.resolve_commit(str(root), target_commit)
+        if not head:
+            print(f"refused: commit {target_commit!r} is not a valid commit in this repository")
+            return 1
+    else:
+        head = GitPort.resolve_head(str(root))
+        if not head:
+            print("refused: HEAD is not a valid commit")
+            return 1
+
+    request: dict = {
+        "id": review_id,
+        "kind": kind,
+        "checkout": str(root),
+        "head": head,
+        "started": now(),
+        "startedBy": os.environ.get("CLAUDE_SESSION_ID") or None,
+        "predecessor": None,
+    }
+    if target_commit is not None:
+        request["commitSnapshot"] = head
+
+    try:
+        refused = _question_review(root, common, kind, request, head, machine_id, after, from_commit, target_commit)
+    except verify_verdict.Unanswered as exc:
+        refused = verify_verdict.lacking_refusal([str(exc)])
+    if refused is not None:
+        print(f"refused: {refused}")
+        return 1
+
+    if kind == "integration":
+        git(root, "update-ref", f"refs/verify-review-bases/{review_id}", request["base"])
     git(root, "update-ref", f"refs/verify-reviews/{review_id}", request["tree"])
     write_json(reviews_dir(root) / f"{review_id}.json", request)
     script = Path(__file__).resolve()
-    print(f"review {review_id} ({kind}): tree {request['tree']}"
-          + (f", base {request['base']}" if request["base"] else "")
-          + (f", after review {request['predecessor']}" if request["predecessor"] else ""))
+    print(
+        f"review {review_id} ({kind}): tree {request['tree']}"
+        + (f", base {request['base']}" if request.get("base") else "")
+        + (f", after review {request['predecessor']}" if request.get("predecessor") else "")
+        + (f", from commit {request['baseCommit'][:12]}" if request.get("baseCommit") else "")
+    )
     if request.get("reread"):
-        print(f"Nothing changed since review {request['predecessor']}: this re-reads its findings against "
-              "the author's response to each, which the brief carries.")
+        print(
+            f"Nothing changed since review {request['predecessor']}: this re-reads its findings against "
+            "the author's response to each, which the brief carries."
+        )
+    if request.get("integration"):
+        st = request["integration"]
+        print(
+            f"Integration class: {st['class']} "
+            f"(conflicted files={st['conflictedFiles']}, regions={st['conflictedRegions']}, "
+            f"region lines={st['regionLines']}, clean paths changed={st['cleanPathsChanged']})"
+        )
     print("The reviewer reads this tree, never the working tree:")
-    if request["base"]:
+    if request.get("base"):
         print(f"  git diff --ignore-submodules=none {request['base']} {request['tree']}")
     print(f"  git show {request['tree']}:<path>    git grep <pattern> {request['tree']}")
     print(f"and ends with: python3 {script} review-end {review_id} READY|NEEDS_FIX --reviewer <identity>")
@@ -552,20 +674,17 @@ def review_start(root, kind, after=None):
     for path in paths[:200]:
         print(f"  {path}")
     if len(paths) > 200:
-        listing = (f"git diff-tree -r --name-only --no-renames --ignore-submodules=none "
-                   f"{request['base']} {request['tree']}" if request["base"]
-                   else f"git ls-tree -r --name-only {request['tree']}")
+        listing = (
+            f"git diff-tree -r --name-only --no-renames --ignore-submodules=none "
+            f"{request['base']} {request['tree']}"
+            if request.get("base")
+            else f"git ls-tree -r --name-only {request['tree']}"
+        )
         print(f"  ... and {len(paths) - 200} more: {listing}")
     return 0
 
 
-# `attested:` then the provider instance, then the model and request id; each part a
-# non-empty word T3 gives (letters, digits, `._-`, and `/@+` too), a model id may hold a
-# `:` of its own.
-REVIEWER_PATTERN = r"native|attested:[A-Za-z0-9][\w.-]*(?::[\w.@/+-]+)+"
-
-
-def review_end(root, review_id, verdict, reviewer):
+def review_end(root: Path, review_id: str, verdict: str, reviewer: str) -> int:
     request = request_of(root, review_id)
     if request is None:
         print(f"refused: no review {review_id} was started (`review-start` prints the id)")
@@ -573,13 +692,39 @@ def review_end(root, review_id, verdict, reviewer):
     if verdict not in ("READY", "NEEDS_FIX"):
         print("refused: the verdict is READY or NEEDS_FIX")
         return 1
-    if not re.fullmatch(REVIEWER_PATTERN, reviewer or ""):
-        print("refused: --reviewer names the run that read the change: `native` for a "
-              "correctness-reviewer subagent, `attested:<provider>:<model>:<clientRequestId>` for "
-              "a reviewer delegated through T3, naming the provider and model that read")
+    if not REVIEWER_PATTERN.fullmatch(reviewer or ""):
+        print(
+            "refused: --reviewer names the run that read the change: `native` for a "
+            "correctness-reviewer subagent, `attested:<provider>:<model>:<clientRequestId>` for "
+            "a reviewer delegated through T3, or `reader:<provider>:<model>:<session>` for a "
+            "session reading another author's branch, naming the provider and model that read"
+        )
         return 1
-    receipt = {"id": review_id, "verdict": verdict, "reviewer": reviewer, "ended": now(),
-               "tree": request["tree"]}
+    if request.get("kind") == "integration" and reviewer.startswith("reader:"):
+        print(
+            "refused: an integration review cannot be ended as `reader`; the session that resolved "
+            "the conflict is its author, so it needs `native` or `attested:<provider>:<model>:<clientRequestId>`"
+        )
+        return 1
+    machine_id = read_machine_id()
+    if machine_id is None:
+        print(
+            "refused: missing machine identifier (/etc/machine-id on Linux or IOPlatformUUID on macOS); "
+            "cannot record receipt origin"
+        )
+        return 1
+    common_real = os.path.realpath(str(common_git_dir(root)))
+    receipt = {
+        "id": review_id,
+        "verdict": verdict,
+        "reviewer": reviewer,
+        "ended": now(),
+        "tree": request["tree"],
+        "origin": {
+            "machine": machine_id,
+            "git_dir": common_real,
+        },
+    }
     try:
         write_json(reviews_dir(root) / f"{review_id}.receipt.json", receipt, exclusive=True)
     except FileExistsError:
@@ -589,180 +734,43 @@ def review_end(root, review_id, verdict, reviewer):
     return 0
 
 
-def matching_receipt(root, contents):
-    """The newest READY receipt whose reviewed tree is exactly these contents and
-    whose chain reaches a full review, or None."""
-    directory = reviews_dir(root)
-    if not directory.is_dir():
-        return None
-    wanted = digest(contents)
-    candidates = []
-    for path in directory.glob("*.receipt.json"):
-        receipt = read_json(path)
-        if not receipt or receipt.get("verdict") != "READY":
-            continue
-        request = request_of(root, receipt.get("id"))
-        if not request or request.get("kind") == "integration" or request["tree"] != receipt.get("tree"):
-            continue
-        if request.get("digest") == wanted:
-            candidates.append((receipt.get("ended", ""), receipt["id"], receipt, request))
-    for _ended, review_id, receipt, request in sorted(candidates, reverse=True):
-        if chain_problem(root, review_id) is None and commit_contents(root, request["tree"]) == contents:
-            return receipt, request
-    return None
+# --- adopt-squash (prints the command; never runs git merge itself, §6 & §12) -----
 
 
-def record_integration(root, state):
-    """HEAD is a conflict merge: accept it when an integration review of exactly this
-    merge ended READY."""
-    head = git(root, "rev-parse", "HEAD").decode().strip()
-    directory = reviews_dir(root)
-    for path in sorted(directory.glob("*.receipt.json")) if directory.is_dir() else []:
-        receipt = read_json(path)
-        request = receipt and request_of(root, receipt.get("id"))
-        if not request or request.get("kind") != "integration" or receipt.get("verdict") != "READY":
-            continue
-        if request.get("merge") != head or request.get("covering") != state["treeDigest"]:
-            continue
-        if not head_is_clean(root):
-            # A correction after the merge review: a delta review of the corrected
-            # contents may cover them instead.
-            return None
-        state.setdefault("accepted", []).append(
-            {"tree": request["tree"], "from": request["parents"][0], "main": request["parents"][1],
-             "review": {"id": receipt["id"], "reviewer": receipt["reviewer"]}})
-        write_state(root, state)
-        print(f"accepted the reviewed integration {head[:12]} (review {receipt['id']}, {receipt['reviewer']})")
-        return 0
-    return None
+def is_repo(text: str) -> bool:
+    return re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", text) is not None
 
 
-def record(root):
-    """VERIFY's last step: the verdict, from the reviewer's receipt for exactly these contents."""
-    state, _reason = read_state(root / STATE_PATH)
-    if state is not None and not covers_commit(root, state, "HEAD"):
-        done = record_integration(root, state)
-        if done is not None:
-            return done
-    contents = tree_contents(root)
-    found = matching_receipt(root, contents)
-    if found is None:
-        print("refused: no reviewer's READY receipt covers these contents. `record` writes the verdict "
-              "a review reached; it reaches none itself. Start a review: `verify-state.py review-start "
-              "--delta` (after an earlier review: the changed paths) or `--full`, give its id and "
-              "paths to the reviewer, and run `record` once it has ended READY.")
-        return 1
-    receipt, request = found
-    state = {
-        "format": FORMAT,
-        "verdict": "READY",
-        "timestamp": now(),
-        "headSha": git(root, "rev-parse", "HEAD").decode().strip(),
-        "treeDigest": digest(contents),
-        "contents": contents,
-        "accepted": [],
-        "review": {"id": receipt["id"], "kind": request["kind"], "reviewer": receipt["reviewer"],
-                   "predecessor": request.get("predecessor")},
-    }
-    write_state(root, state)
-    print(f"VERIFY READY recorded for {len(contents)} files, digest {state['treeDigest'][:12]}, "
-          f"from review {receipt['id']} ({request['kind']}, {receipt['reviewer']})")
-    return 0
+def is_ancestor(root: Path, ancestor: str, rev: str) -> bool:
+    return (
+        bounded.run(
+            ["git", "merge-base", "--is-ancestor", ancestor, rev],
+            LOCAL_GIT_TIMEOUT_S,
+            cwd=root,
+        ).returncode
+        == 0
+    )
 
 
-def check_working_tree(root):
-    state, reason = read_state(root / STATE_PATH)
-    if state is None:
-        print(reason)
-        return 1
-    current = tree_contents(root)
-    if current == state["contents"]:
-        print(f"VERIFY READY covers the working tree ({len(current)} files)")
-        return 0
-    clean = not changed_paths(root) - {STATE_PATH}
-    if clean and covers_commit(root, state, "HEAD"):
-        print("VERIFY READY covers the working tree: a clean checkout of an accepted integration")
-        return 0
-    print("the working tree differs from what VERIFY reviewed; a reviewer reads these paths (`verify-state.py review-start --delta`, then the reviewer, then `record`):")
-    for label, path in differences(current, state["contents"]):
-        print(f"  {label}: {path}")
-    return 1
+def is_commit(root: Path, oid: str) -> bool:
+    return (
+        bounded.run(
+            ["git", "cat-file", "-e", f"{oid}^{{commit}}"],
+            LOCAL_GIT_TIMEOUT_S,
+            cwd=root,
+        ).returncode
+        == 0
+    )
 
 
-def check_commit(root, rev):
-    if git(root, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}", check=False).strip() == b"":
-        print(f"commit {rev} is not available in this repository; fetch it first")
-        return 1
-    reasons = []
-    for path in worktree_states(root):
-        state, reason = read_state(path)
-        if state is None:
-            if path == root / STATE_PATH:
-                reasons.append(reason)
-            continue
-        if covers_commit(root, state, rev):
-            where = "" if path == root / STATE_PATH else f" (verdict from {path.parent.parent})"
-            print(f"VERIFY READY covers commit {rev}{where}")
-            return 0
-    own, _ = read_state(root / STATE_PATH)
-    if own is None:
-        print(reasons[0] if reasons else "no VERIFY verdict in any checkout covers this commit")
-        return 1
-    print(f"commit {rev} differs from what VERIFY reviewed; a reviewer reads these paths (`verify-state.py review-start --delta`, then the reviewer, then `record`):")
-    for label, path in differences(commit_contents(root, rev), own["contents"]):
-        print(f"  {label}: {path}")
-    return 1
-
-
-def integrate(root):
-    """Accept HEAD, a merge of main into covered work, when it is exactly git's clean merge."""
-    state, reason = read_state(root / STATE_PATH)
-    if state is None:
-        print(reason)
-        return 1
-    if covers_commit(root, state, "HEAD"):
-        # `git merge` answered "Already up to date", or the merge itself was reviewed.
-        print("nothing to integrate: the verdict already covers HEAD")
-        return 0
-    scope = integration_scope(root, state)
-    if scope.problem:
-        print(scope.problem)
-        return 1
-    if scope.paths:
-        print("the merge differs from git's clean merge of its parents (a conflict resolution, a hand")
-        print("edit or a hook). Start a review of exactly this merge: `verify-state.py review-start")
-        print("--integration`, give its id and paths to the reviewer, and run `record` once it ended READY:")
-        for label, path in scope.paths:
-            print(f"  {label}: {path}")
-        return 1
-    ours, theirs = scope.ours, scope.theirs
-    state.setdefault("accepted", []).append({"tree": scope.tree, "from": ours, "main": theirs})
-    write_state(root, state)
-    print(f"accepted the clean integration of {theirs[:12]} into covered {ours[:12]}")
-    return 0
-
-
-# --- adopting this branch's own squash-merged PRs ---------------------------------
-
-def is_ancestor(root, ancestor, rev):
-    return subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, rev],
-                          cwd=root, capture_output=True).returncode == 0
-
-
-def is_commit(root, oid):
-    return subprocess.run(["git", "cat-file", "-e", f"{oid}^{{commit}}"], cwd=root,
-                          capture_output=True).returncode == 0
-
-
-def merged_prs(root, branch, repo):
-    """This branch's merged PRs, latest merge first, as (number, head, squash), and
-    a note; or None and the reason they could not be read."""
-    command = ["gh", "pr", "list", "-R", repo, "--head", branch, "--state", "merged",
-               "--limit", str(MERGED_PR_LIMIT), "--json", "number,headRefOid,mergeCommit,mergedAt"]
-    try:
-        out = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=GH_CALL_TIMEOUT_S)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        return None, f"`gh pr list` did not answer ({error.__class__.__name__})"
+def merged_prs(root: Path, branch: str, repo: str):
+    command = [
+        "gh", "pr", "list", "-R", repo, "--head", branch, "--state", "merged",
+        "--limit", str(MERGED_PR_LIMIT), "--json", "number,headRefOid,mergeCommit,mergedAt",
+    ]
+    out = bounded.run(command, GH_CALL_TIMEOUT_S, cwd=root)
+    if out.timed_out:
+        return None, "`gh pr list` did not answer (TimeoutExpired)"
     if out.returncode != 0:
         return None, f"`gh pr list` failed: {(out.stderr.strip().splitlines() or ['no output'])[-1]}"
     try:
@@ -770,185 +778,211 @@ def merged_prs(root, branch, repo):
     except ValueError:
         return None, "`gh pr list` printed no JSON"
     prs = sorted(
-        ((str(row.get("mergedAt") or ""), int(row["number"]), str(row["headRefOid"]),
-          str((row.get("mergeCommit") or {}).get("oid") or ""))
-         for row in rows if row.get("number") and row.get("headRefOid")),
+        (
+            (
+                str(row.get("mergedAt") or ""),
+                int(row["number"]),
+                str(row["headRefOid"]),
+                str((row.get("mergeCommit") or {}).get("oid") or ""),
+            )
+            for row in rows
+            if row.get("number") and row.get("headRefOid")
+        ),
         reverse=True,
     )
-    note = (f"read the newest {MERGED_PR_LIMIT} merged PRs of {branch}; an older one is not considered"
-            if len(rows) >= MERGED_PR_LIMIT else None)
+    note = (
+        f"read the newest {MERGED_PR_LIMIT} merged PRs of {branch}; an older one is not considered"
+        if len(rows) >= MERGED_PR_LIMIT
+        else None
+    )
     return [(number, head, squash) for _merged, number, head, squash in prs if squash], note
 
 
-def adopt_squash(root, repo):
-    """Record this branch's own squash-merged PRs as merged, so merging main in starts
-    from them instead of replaying their changes against this branch's later work."""
+def check_direct(root: Path, commit: str, base: str) -> int:
+    """Bind the unqueued push to the clean validated commit and fetched main."""
+    if not all(verify_verdict._is_full_oid(oid) for oid in (commit, base)):
+        raise Refusal("supply the full validated commit and fetched main IDs")
+    for ref, expected in (("HEAD", commit), ("refs/remotes/origin/main", base)):
+        if git(root, "rev-parse", "--verify", ref).decode().strip() != expected:
+            raise Refusal(f"{ref} moved, integrate and validate again")
+    if not head_is_clean(root) or not is_ancestor(root, base, commit):
+        raise Refusal("the validated checkout must equal the commit and include fetched main")
+    result = covers(str(root), commit, base)
+    if not result["covered"]:
+        raise Refusal(result["reason"])
+    print(f"covered commit={commit} base={base}")
+    return 0
+
+
+def adopt_squash(root: Path, repo: str) -> int:
+    """Print the `git merge -s ours` command for this branch's qualifying squash-merged PRs."""
     branch = git(root, "branch", "--show-current").decode().strip()
     if not branch:
         print("refused: HEAD is detached; adopt-squash runs on the branch being shipped")
         return 1
-    if not is_commit(root, MAIN_REF):
-        print(f"refused: {MAIN_REF} is missing; `git fetch origin main` first")
+    main_ref, main_tip, _ = GitPort.tracking_tip(str(root))
+    if not main_ref or not main_tip:
+        print("refused: refs/remotes/origin/main is missing; `git fetch origin` first")
         return 1
-    if is_ancestor(root, "HEAD", MAIN_REF):
-        print(f"adopted nothing: {branch} is already part of the fetched main")
+    if is_ancestor(root, "HEAD", main_ref):
+        print(f"adopt nothing: {branch} is already part of the fetched default branch")
         return 0
-    if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=root).returncode != 0:
+    if bounded.run(["git", "diff", "--cached", "--quiet"], LOCAL_GIT_TIMEOUT_S, cwd=root).returncode != 0:
         print("refused: changes are staged; commit them first, so that the adoption changes no file")
         return 1
     prs, note = merged_prs(root, branch, repo)
     if prs is None:
-        print(f"adopted nothing: {note}. Merging main in may then report this branch's merged "
-              "changes as conflicts")
+        print(
+            f"adopt nothing: {note}. Merging main in may then report this branch's merged "
+            "changes as conflicts"
+        )
         return 0
     if note:
         print(note)
-    adopted = reported = 0
+    planned_squashes: list[str] = []
+    reported = 0
     for number, head, squash in prs:
         if not is_commit(root, squash):
-            print(f"#{number} not adopted: its squash commit {squash[:12]} is not in this clone; "
-                  "`git fetch origin main` first")
+            print(
+                f"#{number} not adoptable: its squash commit {squash[:12]} is not in this clone; "
+                "`git fetch origin` first"
+            )
             reported += 1
             continue
-        if is_ancestor(root, squash, "HEAD"):
-            continue  # already part of this branch
-        if not is_ancestor(root, squash, MAIN_REF):
-            print(f"#{number} not adopted: its merge commit {squash[:12]} is not part of {MAIN_REF}")
+        if is_ancestor(root, squash, "HEAD") or any(is_ancestor(root, squash, s) for s in planned_squashes):
+            continue
+        if not is_ancestor(root, squash, main_ref):
+            print(f"#{number} not adoptable: its merge commit {squash[:12]} is not part of {main_ref}")
             reported += 1
             continue
         if not is_commit(root, head) or not is_ancestor(root, head, "HEAD"):
-            print(f"#{number} not adopted: its head {head[:12]} is not in this branch's history")
+            print(f"#{number} not adoptable: its head {head[:12]} is not in this branch's history")
             reported += 1
             continue
         if tree_of(root, head) != tree_of(root, squash):
-            print(f"#{number} not adopted: main's squash commit {squash[:12]} does not have the tree of "
-                  f"the PR's head {head[:12]} (main moved after the head's last integration), so "
-                  "recording it as merged could drop main's changes. Merging main in replays the PR's "
-                  "changes; conflicts in the files it changed are this branch against itself")
+            print(
+                f"#{number} not adoptable: main's squash commit {squash[:12]} does not have the tree of "
+                f"the PR's head {head[:12]} (main moved after the head's last integration), so "
+                "recording it as merged could drop main's changes"
+            )
             reported += 1
             continue
-        before, tree = git(root, "rev-parse", "HEAD").decode().strip(), tree_of(root, "HEAD")
-        merge = subprocess.run(["git", "merge", "--no-ff", "-s", "ours", "--no-edit",
-                                "-m", f"chore: adopt squash-merged #{number}", squash],
-                               cwd=root, capture_output=True)
-        if merge.returncode != 0:
-            detail = (merge.stderr or merge.stdout).decode(errors="replace").strip()
-            print(f"refused: `git merge -s ours {squash[:12]}` failed: {detail}")
-            return 1
-        parents = git(root, "rev-list", "--parents", "-n", "1", "HEAD").decode().split()[1:]
-        if parents != [before, squash] or tree_of(root, "HEAD") != tree:
-            print(f"refused: the adoption commit of #{number} is not a merge of {before[:12]} and "
-                  f"{squash[:12]} with an unchanged tree (a hook?); read `git show --stat HEAD`")
-            return 1
-        print(f"adopted #{number}: main's squash commit {squash[:12]} has exactly the tree of this "
-              f"branch's {head[:12]}, so it is recorded as merged and no file changes")
-        adopted += 1
-    if not adopted and not reported:
-        print(f"adopted nothing: no merged PR of {branch} is missing from it"
-              if prs else f"adopted nothing: no PR with {branch} as its head was merged")
+        planned_squashes.append(squash)
+        print(
+            f"adopt #{number}: main's squash commit {squash[:12]} has the exact tree of this "
+            f"branch's {head[:12]}; run:"
+        )
+        print(
+            f'  git merge --no-ff -s ours --no-edit -m "chore: adopt squash-merged #{number}" {squash}'
+        )
+    if not planned_squashes and not reported:
+        print(
+            f"adopt nothing: no merged PR of {branch} is missing from it"
+            if prs
+            else f"adopt nothing: no PR with {branch} as its head was merged"
+        )
     return 0
 
 
-# --- the marker that ties a PR to its review --------------------------------------
-
-MARKER = "<!-- verify-verdict: {} -->"
-MARKER_PATTERN = r"<!-- verify-verdict: ([0-9a-f]{64}) -->"
+# --- CLI parsing ------------------------------------------------------------------
 
 
-def covering_verdict(root, rev):
-    """The READY verdict of any checkout of this repository that covers `rev`, or None."""
-    for path in worktree_states(root):
-        state, _reason = read_state(path)
-        if state is not None and covers_commit(root, state, rev):
-            return state
-    return None
+def print_holds(root: Path) -> None:
+    """Each standing hold of this clone, at the head of the command's answer (landing-v2.md
+    §8, "Never silent"); `publish` and `withdraw` name them in their own answers."""
+    for line in verify_verdict.hold_lines(verify_verdict.standing_holds(common_git_dir(root))):
+        print(line)
 
 
-def review_marker(root):
-    state = covering_verdict(root, "HEAD")
-    if state is None:
-        print("HEAD is not covered by a READY verdict; commit exactly the reviewed work "
-              "(`verify-state.py check --commit HEAD` names what differs)")
-        return 1
-    print(MARKER.format(state["treeDigest"]))
-    return 0
+def _one_at_a_time(root: Path, command: str, run) -> int:
+    """A command that writes a review runs under `verify_verdict.clone_lock`; taken, it
+    answers `busy` (exit 9), as `publish` and `withdraw` do. Either answer names the standing
+    holds first: reading them needs no lock."""
+    with verify_verdict.clone_lock(common_git_dir(root), command) as busy:
+        print_holds(root)
+        if busy is not None:
+            print(f"busy: {busy}")
+            return 9
+        return run()
 
 
-def is_repo(text):
-    """owner/name, never empty: gh reads an absent repository as its default one."""
-    return re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", text) is not None
+def _usage() -> int:
+    print(
+        "usage: verify-state.py "
+        "review-start --full [--commit <rev>] | "
+        "review-start --delta [<review id> | --from <rev>] [--commit <rev>] | "
+        "review-start --integration [--commit <rev>] | "
+        "review-end <id> READY|NEEDS_FIX --reviewer <identity> | "
+        "publish [<commit>] | "
+        "withdraw <commit> --reason <text> | "
+        "check-direct <commit> <fetched-main> | adopt-squash --repo <owner/name>\n"
+        "withdraw judges the commit in this clone: fetch it first (`git fetch origin <commit>`), "
+        "or the withdrawal stops and holds every review here until it is run again",
+        file=sys.stderr,
+    )
+    return 2
 
 
-def review_covers(root, pr, repo):
-    """The PR's head is the reviewed work, and its marker names that verdict."""
-    try:
-        out = subprocess.run(["gh", "pr", "view", pr, "-R", repo, "--json", "state,headRefOid,body,url"], cwd=root,
-                             capture_output=True, text=True, timeout=GH_CALL_TIMEOUT_S)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        print(f"`gh pr view {pr}` did not answer ({error.__class__.__name__})")
-        return 1
-    if out.returncode != 0:
-        print(f"`gh pr view {pr}` failed: {(out.stderr.strip().splitlines() or ['no output'])[-1]}")
-        return 1
-    try:
-        data = json.loads(out.stdout)
-        head, state, body = str(data["headRefOid"]), str(data["state"]), str(data.get("body") or "")
-    except (ValueError, KeyError, TypeError):
-        print(f"`gh pr view {pr}` printed no PR")
-        return 1
-    if state != "OPEN":
-        print(f"PR {pr} is {state}, not OPEN")
-        return 1
-    if not is_commit(root, head):
-        print(f"PR {pr}'s head {head[:12]} is not in this clone; `git fetch origin` its branch first")
-        return 1
-    shown = re.findall(MARKER_PATTERN, body)
-    covering = covering_verdict(root, head)
-    if covering is None:
-        own, _ = read_state(root / STATE_PATH)
-        print(f"PR {pr}'s head {head[:12]} changed after the review: no READY verdict covers it. "
-              "VERIFY the change and open it for review again")
-        if own is not None:
-            for label, path in differences(commit_contents(root, head), own["contents"]):
-                print(f"  {label}: {path}")
-        return 1
-    if not shown:
-        print(f"PR {pr} carries no verify-verdict marker, so it cannot be tied to the review; "
-              "open it for review again")
-        return 1
-    if shown[-1] != covering["treeDigest"]:
-        print(f"PR {pr}'s marker names an earlier VERIFY ({shown[-1][:12]}); its head {head[:12]} "
-              f"was reviewed again as {covering['treeDigest'][:12]}: open it for review again, "
-              "which writes the marker of that verdict")
-        return 1
-    print(f"PR {pr}: head {head[:12]} is the reviewed work, and the PR's marker names that verdict")
-    return 0
+def _parse_review_start(args: list[str]) -> dict | None:
+    if not args or args[0] not in ("--full", "--delta", "--integration"):
+        return None
+    kind = args[0][2:]
+    rest = args[1:]
+    after: str | None = None
+    from_commit: str | None = None
+    target_commit: str | None = None
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--commit":
+            if i + 1 >= len(rest) or target_commit is not None:
+                return None
+            target_commit = rest[i + 1]
+            i += 2
+        elif tok == "--from" and kind == "delta":
+            if i + 1 >= len(rest) or from_commit is not None or after is not None:
+                return None
+            from_commit = rest[i + 1]
+            i += 2
+        elif not tok.startswith("-") and kind == "delta" and after is None and from_commit is None:
+            after = tok
+            i += 1
+        else:
+            return None
+    return {"kind": kind, "after": after, "from_commit": from_commit, "target_commit": target_commit}
 
 
-def main(argv):
+def main(argv: list[str]) -> int:
     args = argv[1:]
     try:
-        root = toplevel()
-        if args == ["record"]:
-            return record(root)
-        if len(args) == 2 and args[0] == "review-start" and args[1] in ("--full", "--delta", "--integration"):
-            return review_start(root, args[1][2:])
-        if len(args) == 3 and args[:2] == ["review-start", "--delta"]:
-            return review_start(root, "delta", after=args[2])
+        if args[:1] == ["publish"] and len(args) in (1, 2):
+            commit = args[1] if len(args) == 2 else None
+            code, lines = publish_cli(os.getcwd(), commit)
+            for line in lines:
+                print(line)
+            return code
+        if args[:1] == ["withdraw"] and len(args) == 4 and args[2] == "--reason":
+            code, lines = withdraw_cli(os.getcwd(), args[1], args[3])
+            for line in lines:
+                print(line)
+            return code
+        if args[:1] == ["review-start"]:
+            parsed = _parse_review_start(args[1:])
+            if parsed is None:
+                return _usage()
+            root = toplevel()
+            return _one_at_a_time(root, " ".join(args), lambda: review_start(root, **parsed))
         if len(args) == 5 and args[0] == "review-end" and args[3] == "--reviewer":
-            return review_end(root, args[1], args[2], args[4])
-        if args == ["check"]:
-            return check_working_tree(root)
-        if len(args) == 3 and args[:2] == ["check", "--commit"]:
-            return check_commit(root, args[2])
-        if args == ["integrate"]:
-            return integrate(root)
+            root = toplevel()
+            return _one_at_a_time(root, " ".join(args), lambda: review_end(root, args[1], args[2], args[4]))
+        if len(args) == 3 and args[0] == "check-direct":
+            root = toplevel()
+            print_holds(root)
+            return check_direct(root, args[1], args[2])
         if len(args) == 3 and args[:2] == ["adopt-squash", "--repo"] and is_repo(args[2]):
+            root = toplevel()
+            print_holds(root)
             return adopt_squash(root, args[2])
-        if args == ["review-marker"]:
-            return review_marker(root)
-        if len(args) == 4 and args[0] == "review-covers" and args[2] == "--repo" and is_repo(args[3]):
-            return review_covers(root, args[1], args[3])
     except Refusal as refusal:
         print(f"refused: {refusal}")
         return 1
@@ -956,10 +990,7 @@ def main(argv):
         detail = (error.stderr or b"").decode(errors="replace").strip()
         print(f"refused: `{' '.join(error.cmd)}` failed: {detail}")
         return 1
-    print("usage: verify-state.py review-start --full|--delta [<review id>]|--integration | "
-          "review-end <id> READY|NEEDS_FIX --reviewer <identity> | record | check [--commit <rev>] | "
-          "adopt-squash --repo <owner/name> | integrate | review-marker | review-covers <PR> --repo <owner/name>", file=sys.stderr)
-    return 2
+    return _usage()
 
 
 if __name__ == "__main__":

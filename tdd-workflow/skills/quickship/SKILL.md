@@ -29,29 +29,27 @@ production (`/promote`, `/release`, `/hotfix`) need their own approval.
 1. **Only main, in the primary checkout.** Otherwise STOP and use /ship from the
    feature branch. Never switch branches in a shared tree. If nothing changed, STOP.
    **Which landing path:** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode --repo <REPO>`.
+   Require `branch=main` and matching origin/HEAD, otherwise stop and use /ship.
    `1` `merge_queue=none` → push to main (step 7). `0` `merge_queue=required` →
    GitHub refuses every push to main (`GH013 … Changes must be made through the
    merge queue`), so step 7 lands through a PR instead. `2` → GitHub could not be
    read: report it and STOP, never guess.
-2. **VERIFY before changing HEAD.** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py check` must exit 0: the READY
-   verdict in `.claude/.verify-state.json` covers exactly the current contents.
-   Otherwise complete VERIFY first, or review the changed paths it names.
-   Check before committing and merging main, so integration does not re-arm VERIFY.
+2. **VERIFY before changing HEAD.** Complete VERIFY first so a reviewer's READY receipt
+   covers the current contents (`review-start --full` or `--delta`, then the reviewer's
+   `review-end`).
 3. **Commit.** Stage relevant changes and create a conventional commit, using
    $ARGUMENTS when supplied. Keep unrelated changes out.
-   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py check --commit HEAD` must
-   then exit 0: the commit holds exactly the reviewed contents. An index staged
-   before the review can commit other contents than the files on disk, which the
-   working-tree check in step 2 cannot see. On a refusal, review the paths it names.
 4. **Integrate.** `git fetch origin main`, then
    `git merge --no-edit -m "chore: integrate origin/main before shipping" origin/main`.
    Resolve conflicts and finish the merge with that same conventional subject.
-   Right after the merge commit, run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py integrate`. Exit 0: the
-   merge is exactly git's clean merge of the reviewed work and main, and the verdict
-   covers it without another review. Exit 1 names the paths a conflict resolution, a hand edit or a hook changed: start an integration review of exactly this merge, `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-start --integration` (it needs the checkout to equal the merge commit), give its output and the contracts those paths touch to a correctness review as VERIFY step 2a does, and once the reviewer has ended it READY run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py record`.
-   The same holds for every later integration retry.
-   Keep commit hooks enabled. Never rewrite history or force-push.
-5. **Validate the merged tree**, as the pre-queue check says
+   A clean merge keeps coverage; a conflict resolution, hand edit or hook change needs
+   an integration review (`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-start --integration`
+   and a correctness reviewer). Keep commit hooks enabled. Never rewrite history or force-push.
+5. Record <C> from `git rev-parse HEAD` and <B> from `git rev-parse refs/remotes/origin/main`.
+   On the direct route require `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py check-direct <C> <B>`
+   to pass. For uncovered contents obtain a full review of the actual committed
+   `review-start --full --commit <C>` tree, then repeat the check. Honor any holds.
+   **Validate the merged tree**, as the pre-queue check says
    (`${CLAUDE_PLUGIN_ROOT}/skills/ship/pre-queue-check.md` section 3, with step 1's
    mode). **Through the merge queue**, a clean or conflict-only integration runs no
    new check: VERIFY's check stands and the queue proves the merge result, so go
@@ -67,30 +65,33 @@ production (`/promote`, `/release`, `/hotfix`) need their own approval.
    red. A red main does not block this push. Through a merge queue a landing can no
    longer turn main red by a semantic conflict: the queue proves the merge result
    before main moves.
-7. **Push.** Before every push, `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py check --commit HEAD` must exit 0, so
-   nothing a hook or a later commit added goes out unreviewed.
-   - **Direct** (`merge_queue=none`): `git push origin main`,
-     alone and unredirected: the release gate reads the commit it pushed from its
-     `<old>..<new>  main -> main` line. A non-fast-forward rejection means main
-     moved: fetch, merge, `integrate` and validate again, then retry. Confirm the
-     pushed commit `<P>` (`git rev-parse HEAD`, the `<new>` of that line).
-   - **Through the merge queue** (`merge_queue=required`): `<C>` is
-     `git rev-parse HEAD`, `<S>` its first 12 characters. Push it to a branch of
-     its own, `git push origin HEAD:refs/heads/quickship/<S>` (not a release: the
-     approval is spent by the merge), then open the PR
-     `gh pr create -R <REPO> --base main --head quickship/<S> --title "<the commit's conventional subject>" --body "Landed by /quickship through the merge queue."`
-     and take `<PR>` from the URL it prints. Then land it exactly as /ship's "Land
-     through the merge queue" (a) to (c) says (`${CLAUDE_PLUGIN_ROOT}/skills/ship/SKILL.md`),
-     with `<SHA>` = `<C>`: `wait-mergeable.py <PR> --head <C> --queue --repo <REPO>`, then
+7. **Push.**
+   Require the same clean HEAD <C> and fetched <B> or restart integration and validation.
+   - **Direct** (`merge_queue=none`) requires the same `check-direct <C> <B>` again.
+     Only on exit 0 run `git push origin <C>:refs/heads/main` alone and unredirected.
+     Confirm the pushed <P> from the push result against <C>. A non-fast-forward
+     rejection restarts step 4, including both checks and validation.
+   - **Through the merge queue** (`merge_queue=required`), <S> is <C>'s prefix,
+     its first 12 characters. Push it to a branch of
+     its own, `git push origin <C>:refs/heads/quickship/<S>` (not a release: the
+     approval is spent by the merge), open the PR
+     `gh pr create -R <REPO> --base main --head quickship/<S> --title "<the commit's conventional subject>" --body "Landed by /quickship through the merge queue."`,
+     and run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py publish <C>` (must exit 0;
+     exit 6 means the review holds without a gate. Report that and follow /ship
+     using the printed route and merge line. Read other exits as /ship does).
+     Take `<PR>` and `<base>` from `publish`'s output. Require the same repo, PR,
+     main base and <C>. On queue=no follow /ship’s direct PR route instead of the queue steps below. Then land it as `/ship` says
+     (`${CLAUDE_PLUGIN_ROOT}/skills/ship/SKILL.md`), with `<SHA>` = `<C>`:
+     `wait-mergeable.py <PR> --head <C> --base <base> --queue --repo <REPO>`, then
      `gh pr merge <PR> -R <REPO> --squash --match-head-commit <C>`, then
-     `merge-queue.py await <PR> --head <C> --slice-min 9 --repo <REPO>` as a background command,
-     every exit read as /ship's (c) reads it (`head_moved` dequeues first, `2` is
-     read again once).
-     `merged=<M>` → `<P>` is `<M>`, the squash commit the queue put on main; delete
-     the branch (`gh api -X DELETE repos/<REPO>/git/refs/heads/quickship/<S>`,
-     a 422 means it is already gone). `removed` → name the failing merge-group run (or that its runs were still
+     `merge-queue.py await <PR> --head <C> --base <base> --slice-min 28 --repo <REPO>`
+     in the background (its completion wakes you), every exit read as `/ship` reads it
+     (`head_moved` dequeues first until the ruleset requires `verify/verdict`; `landed_elsewhere`
+     reports first; `2` is read again once).
+     `merged=<M>` → `<P>` is `<M>`, the squash commit the queue put on main.
+     `removed` → name the failing merge-group run (or that its runs were still
      `running` or `unread`);
-     a fix is a new commit, checked and pushed to the same branch after
+     a fix replaces <C> with the new reviewed and validated HEAD, pushed by that ID and published to the same branch after
      `merge-queue.py dequeue <PR> --repo <REPO>`, landed under this same unspent approval. Local
      main keeps the commits the queue squashed; the next integration merges
      origin/main in without changing a file for them. Never reset or rewrite it.

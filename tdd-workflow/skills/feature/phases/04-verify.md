@@ -44,7 +44,7 @@ deterministic check. It does not get its own agent.
 **The review context.** Collect:
 
 - the slice doc path and its acceptance criteria;
-- the base, `git merge-base HEAD origin/main` after `git fetch -q origin main` (uncommitted work is part of the change);
+- the base, `git merge-base HEAD refs/remotes/origin/<default>` after resolving <default> from the repository default branch, running `git fetch -q origin` and verifying origin/HEAD names that branch (uncommitted work is part of the change);
 - what you ran: the tests, the failure modes they prove, what you verified yourself;
 - decisions you took on purpose and why.
 
@@ -88,7 +88,9 @@ carries on, and the summary names each flow NOT RUN with that reason.
 - **First start the review:** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-start --full`.
   It fixes the contents under review as a git tree (untracked files included) and
   prints its id, the tree, the base and the `review-end` command with the script's
-  absolute path. Put that whole output in the brief. The reviewer reads the tree and
+  absolute path. Put that whole output in the brief. It and `review-end` answer `busy`
+  (exit 9) while another command of this clone holds its lock: run the same command again
+  when that one has ended. The reviewer reads the tree and
   ends the review itself; the VERIFY verdict is made only from its receipt (on
   endoxia-worker-1, 2026-11-12..12-12, 185 of 238 verdicts recorded after a refusal
   had no reviewer run in between).
@@ -196,7 +198,9 @@ model family on a production-code change.
 
 - **After each fix:** one targeted check of the changed paths.
   `verify-state.py review-start --delta` extends the newest ended review of this
-  checkout (READY or NEEDS_FIX), and prints its paths and the diff base. Pass that
+  checkout (READY or NEEDS_FIX), and prints its paths and the diff base; for a fix
+  after a covered integration merge, `verify-state.py review-start --delta --from <merge-commit>`
+  starts from that merge's tree. Pass that
   output to a new `delegate_task` call (new `clientRequestId`) or a new agent, with the
   original brief, the slice, the previous findings and your response to each.
 - **A second full round** only when round 1 found a real defect in production code.
@@ -207,7 +211,7 @@ model family on a production-code change.
   reach, not its length: one line in authorization, persistence order, concurrency or
   workflow history is production code, and so is one line of a prompt.
 - **Across a merge of main the verdict carries** when the reviewed diff is unchanged:
-  `git diff $(git merge-base HEAD origin/main) HEAD | git patch-id --stable` gives the
+  `git diff $(git merge-base HEAD refs/remotes/origin/<default>) HEAD | git patch-id --stable` gives the
   same id before and after.
 - **Re-run the runtime criteria** whose implementation or prerequisites a fix
   changed, on a stack running the fixed code. A criterion's result is the newest
@@ -238,30 +242,22 @@ Do not stop the stack yourself. Another session may share this worktree and be u
 it; the project's session-end and idle hooks soft-stop it once no live session needs
 it, which a stop from inside one session cannot know.
 
-- **READY** -> run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py record`
-  first. `record` writes `.claude/.verify-state.json` from the reviewer's READY
-  receipt whose tree is exactly the current contents (every tracked and untracked,
-  non-ignored file, by mode and blob id); without one it refuses and names
-  `review-start`. It never stands in for a review.
-  `/ship`, `/quickship` and `/merge` run `verify-state.py check` before merging main
-  and committing; committing the reviewed work keeps the verdict, and any other
-  change to the contents makes the check name the changed paths for a delta review.
-  After merging main in they run `verify-state.py integrate`, which accepts the merge
-  only when it is exactly git's clean merge. A merge of main that applies cleanly does
-  not re-arm VERIFY. A conflict resolution, a hand edit or a hook's change gets an
-  integration review (`review-start --integration`) of the paths it names before this
-  verdict counts again.
-
-  **Then open the PR for review, in this chat, without asking:**
-  `${CLAUDE_PLUGIN_ROOT}/skills/ship/open-for-review.md`. It commits,
-  pushes the branch, opens (or updates) the PR and links it to the thread. Nothing
-  merges, so it needs no approval. **Then land it under the approval in force:**
-  while the owner's standing approval names `ship`, or he typed `/ship` or `/approve ship`, run `/ship`
-  in this same turn; nothing waits for him. Only without either does the turn end
-  on the report, with the PR watched, and he approves on GitHub or types `/ship`.
-  Changes he asks for are fixed here, VERIFY runs again for them (step 4), and
-  opening for review again updates the PR. The report says what was fixed, what you
-  rejected and why, and anything NOT RUN.
+- **READY** -> commit the reviewed work, push, open (or update) the PR, run
+  `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py publish`, and link the PR to
+  the thread, without asking, as `${CLAUDE_PLUGIN_ROOT}/skills/ship/SKILL.md` ("Open
+  for review") says. `publish` judges the commit from the reviewer's READY receipt in
+  `<git-common-dir>/verify-reviews/` against the merge base GitHub computes for the
+  default branch, posts the `verify/verdict` commit status, reads it back, and prints
+  `repo=`, `queue=`, `base=` and the merge line. A clean merge of main keeps coverage
+  without another review; a conflict resolution, hand edit or hook change needs an
+  integration review (`review-start --integration`, then `publish`). Nothing merges
+  during Open for review, so it needs no approval. **Then land it under the approval in
+  force:** while the owner's standing approval names `ship`, or he typed `/ship` or
+  `/approve ship`, run `/ship` in this same turn; nothing waits for him. Only without
+  either does the turn end on the report, with the PR watched, and he approves on GitHub
+  or types `/ship`. Changes he asks for are fixed here, VERIFY runs again for them
+  (step 4), and pushing + `publish` updates the PR. The report says what was fixed, what
+  you rejected and why, and anything NOT RUN.
 
   **A new or changed UI** (something a person sees or presses is new or different):
   follow the project's rule for a new or changed UI (Endoxia:

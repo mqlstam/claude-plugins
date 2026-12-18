@@ -1,24 +1,35 @@
-"""Owner, 2026-10-22: the owner approves a feature on its PR BEFORE it merges (since
-2026-11-25 nothing is recorded for the PR). VERIFY opens the PR (phase 1, no approval: nothing merges); /ship
-lands exactly that PR head (phase 2, the approval as before)."""
+"""Landing v2 (1.23.0): VERIFY opens the PR and publishes `verify/verdict` (no approval:
+nothing merges); /ship lands exactly that PR head with --match-head-commit and reads
+back the base branch."""
 import json
 import os
-import re
 import unittest
 
 from test_release_approval_gate import Transcript, bash_decision, gate, scope, skill_decision
 from test_release_skills import ROOT, commands, read, skill
 
-PLUGIN = "/p/claude-tdd-workflow/1.9.0"
-OPEN = os.path.join(ROOT, "skills", "ship", "open-for-review.md")
+PLUGIN = "/p/claude-tdd-workflow/1.23.0"
+SHIP = os.path.join(ROOT, "skills", "ship", "SKILL.md")
 VERIFY = os.path.join(ROOT, "skills", "feature", "phases", "04-verify.md")
 SESSION = scope(session=("/work/endoxia",))
 
 
 def concrete(cmd):
     """A documented command with its placeholders filled in as a session would."""
-    for placeholder, value in (("${CLAUDE_PLUGIN_ROOT}", PLUGIN), ("<BRANCH>", "t3/feature-x"), ("<PR>", "1408"),
-                               ('"<title>"', "feat-x"), ("...", "")):
+    for placeholder, value in (
+        ("$S/", f"python3 {PLUGIN}/scripts/"),
+        ("${CLAUDE_PLUGIN_ROOT}", PLUGIN),
+        ("<branch>", "t3/feature-x"),
+        ("<BRANCH>", "t3/feature-x"),
+        ("<PR>", "1408"),
+        ("<repo>", "EndoxiaBV/Endoxia"),
+        ("<REPO>", "EndoxiaBV/Endoxia"),
+        ("<default branch>", "main"),
+        ("<base>", "main"),
+        ("<SHA>", "a" * 40),
+        ('"<conventional title>"', "feat: x"),
+        ("...", ""),
+    ):
         cmd = cmd.replace(placeholder, value)
     return cmd.strip()
 
@@ -29,8 +40,13 @@ def words(text):
 
 class OpenForReviewNeedsNoApprovalTest(unittest.TestCase):
     def open_commands(self):
-        cmds = [concrete(c) for c in commands(read(OPEN))]
-        self.assertTrue(any(c.startswith(f"python3 {PLUGIN}/scripts/agent-github-token.py run gh pr create") for c in cmds))
+        text = read(SHIP)
+        section = text[text.index("**Push**"):text.index("**Land.**")]
+        cmds = [concrete(c) for c in commands(section)]
+        self.assertTrue(
+            any(c.startswith(f"python3 {PLUGIN}/scripts/agent-github-token.py run gh pr create") for c in cmds),
+            cmds,
+        )
         return cmds
 
     def test_every_command_of_phase_one_is_no_release(self):
@@ -45,7 +61,9 @@ class OpenForReviewNeedsNoApprovalTest(unittest.TestCase):
                     "gh pr edit 1408 --body-file b.md --attach ./a.mp4", "gh pr view t3/feature-x --json number,state,url",
                     f"python3 {PLUGIN}/scripts/agent-github-token.py run git push -u origin t3/feature-x",
                     f"python3 {PLUGIN}/scripts/agent-github-token.py run gh pr create --title x --body-file b.md",
-                    f"python3 {PLUGIN}/scripts/agent-github-token.py run gh pr edit 1408 --body-file b.md"):
+                    f"python3 {PLUGIN}/scripts/agent-github-token.py run gh pr edit 1408 --body-file b.md",
+                    f"python3 {PLUGIN}/scripts/verify-state.py publish",
+                    f"python3 {PLUGIN}/scripts/verify-state.py withdraw {'a' * 40} --reason wrong"):
             self.assertIsNone(bash_decision(Transcript().prose("go"), cmd, branch="t3/feature-x", scope=SESSION,
                                             cwd="/work/endoxia"), cmd)
 
@@ -69,53 +87,48 @@ class OpenForReviewNeedsNoApprovalTest(unittest.TestCase):
 
 
 class LandsExactlyTheReviewedHeadTest(unittest.TestCase):
-    def test_land_checks_the_pr_before_merging_that_head(self):
+    def test_open_for_review_file_is_deleted_and_ship_uses_publish(self):
+        self.assertFalse(os.path.exists(os.path.join(ROOT, "skills", "ship", "open-for-review.md")))
         text = skill("ship")
-        land = text[text.index("## Steps (land)"):text.index("## Integrate main")]
-        covers = "python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-covers <PR> --repo <REPO>"
-        self.assertIn(covers, commands(land))
-        self.assertLess(land.index(covers), land.index("gh pr merge <PR> -R <REPO> --squash --match-head-commit <SHA>"))
-        self.assertLess(land.index("gh pr list -R <REPO> --head <current> --state open --json number,state,headRefOid"), land.index(covers))
-        self.assertIn("Never land a head no verdict covers.", words(land))
-        self.assertIn("open-for-review.md", land)
-        self.assertIn("STOP", land[land.index(covers):land.index("4. **Which landing path")])
+        self.assertIn("$S/verify-state.py publish", text)
+        self.assertIn("gh pr merge <PR> -R <repo> --squash --match-head-commit <SHA>", text)
+        self.assertIn("`--base <base>`" if "`--base <base>`" in text else "--base <base>", text)
+        self.assertIn("landed_elsewhere", text)
+        self.assertNotIn("review-covers", text)
+        self.assertNotIn("review-marker", text)
+        self.assertNotIn(".verify-state.json", text)
 
     def test_after_a_github_approval_a_new_head_needs_the_owner_again(self):
         land = words(skill("ship"))
-        self.assertIn("so an approval given as a GitHub review no longer covers it", land)
+        self.assertIn("When the only approval is a GitHub review, a new head needs the owner again.", land)
 
-    def test_the_approval_names_all_three_forms_and_is_spent_by_the_merge(self):
+    def test_the_approval_names_all_forms_and_is_spent_by_the_merge(self):
         text = words(skill("ship"))
-        for phrase in ("`/approve ship`", "approving review on GitHub", "spent by the merge taking effect"):
+        for phrase in ("`/approve ship`", "approving GitHub review", "spent only when that merge takes effect"):
             self.assertIn(phrase, text)
 
-    def test_a_wake_reads_the_review_and_lands_or_works_the_changes(self):
+    def test_a_wake_reads_the_review_with_repo(self):
         text = skill("ship")
-        self.assertIn("python3 ${CLAUDE_PLUGIN_ROOT}/scripts/agent_app.py review <PR> -R <REPO>", commands(text))
-        self.assertIn("Do not merge on a wake alone", text)
-        self.assertIn("watch_pull_request", read(OPEN))
-        self.assertIn("link_pull_request", read(OPEN))
-        self.assertIn("without the watch tool the owner types `/ship`", words(read(OPEN)))
+        self.assertIn("$S/agent_app.py review <PR> -R <repo>", text)
+        self.assertIn("watch_pull_request", text)
+        self.assertIn("link_pull_request", text)
 
-    def test_verify_opens_the_pr_at_ready_instead_of_suggesting_ship(self):
+    def test_verify_publishes_at_ready_instead_of_record(self):
         text = words(read(VERIFY))
         self.assertNotIn("Suggest `/ship`", text)
+        self.assertNotIn("verify-state.py record", text)
+        self.assertNotIn("open-for-review.md", text)
         after = text[text.index("## After the verdict"):]
-        self.assertLess(after.index("verify-state.py record`"), after.index("skills/ship/open-for-review.md"))
+        self.assertIn("verify-state.py publish", after)
         self.assertIn("without asking", after)
-        self.assertIn("it needs no approval", after)
+        self.assertIn("needs no approval", after)
         refactor = words(read(os.path.join(ROOT, "skills", "refactor", "phases", "05-verify.md")))
-        self.assertIn("open-for-review.md", refactor)
-
-    def test_phase_one_writes_the_marker_and_attaches_nothing(self):
-        text = read(OPEN)
-        cmds = commands(text)
-        self.assertIn("python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-marker", cmds)
-        self.assertNotIn("--attach", " ".join(cmds))
+        self.assertNotIn("open-for-review.md", refactor)
+        self.assertIn("verify/verdict", refactor)
 
     def test_version(self):
         manifest = json.loads(read(os.path.join(ROOT, ".claude-plugin", "plugin.json")))
-        self.assertEqual(manifest["version"], "1.22.5")
+        self.assertEqual(manifest["version"], "1.23.0")
 
 
 class AppSetupDocTest(unittest.TestCase):

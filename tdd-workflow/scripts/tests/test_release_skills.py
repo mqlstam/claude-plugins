@@ -11,7 +11,7 @@ SPEC = importlib.util.spec_from_file_location("guard", os.path.join(ROOT, "scrip
 guard = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(guard)
 
-COMMAND_START = re.compile(r"^(gh|git|python3|node|pnpm|date)\b")
+COMMAND_START = re.compile(r"^(?:gh|git|python3|node|pnpm|date)\b|^\$S/")
 RELEASE_SKILLS = ("ship", "merge", "deploy", "quickship")
 
 
@@ -64,10 +64,9 @@ class ReleaseSkillsTest(unittest.TestCase):
     def test_generic_merges_wait_for_the_settled_state_and_read_the_verdict_from_the_pr(self):
         for text, name in ((skill("ship"), "ship"),
                            (skill("merge"), "merge")):
-            self.assertIn("scripts/wait-mergeable.py <PR> --head <SHA>", text, name)
-            self.assertIn("run_in_background: true", text, name)
-            self.assertRegex(text, r"gh pr view <PR> -R <REPO> --json state[^`]*mergeCommit", name)
-            self.assertIn("git/refs/heads/<BRANCH>", text, name)
+            self.assertRegex(text, r"wait-mergeable\.py <PR> --repo <(?:repo|REPO)> --head <SHA> --base <base>", name)
+            self.assertIn("in the background", text, name)
+            self.assertRegex(text, r"gh pr view <PR> -R <(?:repo|REPO)> --json state,mergeCommit,baseRefName", name)
 
     def test_deploy_waits_for_the_verdict_inside_the_turn(self):
         # Owner, 2026-10-20: run 39493655874 was refused for billing 2 s after its T3
