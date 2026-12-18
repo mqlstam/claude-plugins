@@ -68,8 +68,9 @@ _EVERY_WAY = ('    cov = _covers_at(sandbox, _as_if_unmarked(receipts), commit, 
 # `withdraw`'s hold: written by a stopped call before its marks; a whole call takes its own
 # out of the holds it judges after them, and unlinks it as its last write (since b6bc1ed).
 _HOLD_WRITTEN = ('        if stopped:\n'
-                 '            written = {"commit": commit, "reason": reason, "at": _now_utc(), '
-                 '"reviews": held_reviews, "unanswered": unanswered}\n'
+                 '            written = {"commit": commit, "id": secrets.token_hex(8), "reason": '
+                 'reason, "at": _now_utc(),\n'
+                 '                       "reviews": held_reviews, "unanswered": unanswered}\n'
                  '            _write_marker(hold_path, written)\n'
                  '            if own_hold is None:\n'
                  '                holds.append(written)\n')
@@ -89,8 +90,17 @@ _CORRECTION_POSTED = ('    return _put_over_success(\n'
                       'how=cov.how,\n'
                       '        receipts=tuple(cov.receipts), branch=branch, open_head_prs=(), '
                       'posted_before=False,\n'
-                      '        unanswered=unanswered,\n'
+                      '        unanswered=unanswered, hold_url=hold_url,\n'
                       '    )\n')
+# A whole `withdraw` takes a head as its own by the URL of the hold it read (INTERFACE e79):
+# where it ends that hold, the hold's URL; the match on the head's newest status.
+_OWN_URL = ('            own_url = hold_target_url(repo, own_hold) if ends_hold and repo and own_hold '
+            'else None\n')
+_OWN_BY_URL = ('                elif state == "pending" and own_url and '
+               '(_newest_verdict_status(read or []) or {}).get(\n'
+               '                    "target_url"\n'
+               '                ) == own_url:\n')
+_OWN_BY_TEXT = '                elif state == "pending" and own_url and _pointer(read or []) == own_url:\n'
 
 MUTATIONS = {
     "tree-binds": [
@@ -786,10 +796,10 @@ MUTATIONS.update({
          '    judged_at = ""  # the bases the commit was judged at and who named each, once '
          'judged\n'
          '    judge_args = None\n'),
-        ('    refusals: list[str] = []\n'
-         '    posted: list[tuple[str, str, str]] = [(commit, "failure", fail_desc)]\n',
-         '    refusals: list[str] = []\n'
-         '    posted: list[tuple[str, str, str]] = [(commit, "failure", fail_desc)]\n'
+        ('    posted: list[tuple[str, str, str, str | None]] = [(commit, "failure", fail_desc, '
+         'None)]\n',
+         '    posted: list[tuple[str, str, str, str | None]] = [(commit, "failure", fail_desc, '
+         'None)]\n'
          '    if resolved_machine is not None and branch and repo:\n'
          '        judge_args = (server, branch, repo, receipts)\n'),
         ('    rb = _read_back(server, posted, commit, need_prior_pointer=(not marked_written))\n',
@@ -1065,8 +1075,8 @@ MUTATIONS.update({
     ],
     # A stopped call gives `failure` where *Held* gives `pending`.
     "held-heads-failed": [
-        ('        *((h, "pending", _pending_description(c) if c else RECOVERY_DESCRIPTION, pending) for h, c in to_pend),\n',
-         '        *((h, "failure", fail_desc, failed) for h, c in to_pend),\n'),
+        ('        *((h, "pending", *hold_pending(c), pending) for h, c in to_pend),\n',
+         '        *((h, "failure", fail_desc, None, failed) for h, c in to_pend),\n'),
     ],
     # A `withdraw` whose server read of its bases fails after its first post writes no hold.
     "unread-writes-no-hold": [
@@ -1205,8 +1215,8 @@ MUTATIONS.update({
     ],
     # A whole `withdraw` posts the released `pending` and lists the head nowhere.
     "released-unlisted": [
-        ("_released_description(commit, h), released) for h in to_release",
-         "_released_description(commit, h), []) for h in to_release"),
+        ("_released_description(commit, h), None, released) for h in to_release",
+         "_released_description(commit, h), None, []) for h in to_release"),
     ],
     # A whole `withdraw` releases a head another commit's standing hold holds up (F12).
     "released-over-held": [
@@ -1228,11 +1238,19 @@ MUTATIONS.update({
     # alone, which another clone's hold of the same commit may have put (the read of
     # 65a2f3b, F1: the rule at 65a2f3b).
     "released-by-text": [
-        ("            own_pending = _pending_description(commit) if ends_hold else None\n",
-         "            own_pending = (\n"
+        (_OWN_URL,
+         "            own_url = (\n"
          "                _pending_description(commit) if not stopped and all(h[\"commit\"] != "
          "commit for h in holds) else None\n"
          "            )\n"),
+        (_OWN_BY_URL, _OWN_BY_TEXT),
+    ],
+    # A whole `withdraw` takes as its own the heads whose `pending` names its commit's
+    # withdrawal while it ends a hold of that commit, by the description alone, not by the
+    # hold's id in the `target_url` (the rule at 77dceb4; the read of 77dceb4, finding 1).
+    "released-by-commit": [
+        (_OWN_URL, "            own_url = _pending_description(commit) if ends_hold else None\n"),
+        (_OWN_BY_URL, _OWN_BY_TEXT),
     ],
     # A refusal of `publish` drops what git did not answer on its cure's walk (F9).
     "cure-drops-questions": [
@@ -1427,6 +1445,7 @@ WITNESSES = {
     "released-over-held": (("hold-held-on", "held"),),
     "released-not-told": (("hold-ends-untold-parent", "held"),),
     "released-by-text": (("cross-clone-release", "held"),),
+    "released-by-commit": (("both-clones-hold", "held"),),
     "busy-posts": (("withdraw-inside-publish", "lock"),
                    ("rd4-second-withdraw-stale", "lock"),
                    ("mo-race", "lock")),

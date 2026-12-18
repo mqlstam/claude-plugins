@@ -983,3 +983,22 @@ hold stands, gets that hold's `pending`, whose cure brings it to that hold's who
 only where no other hold stands does a head the clone cannot walk (its own hold counted)
 get the fetch's (`released-other-hold-blind`: X's hold stands when the whole `withdraw U`
 cannot walk G, and G gets X's `pending`).
+
+## Added for the read of 77dceb4 (finding 1 and 4; INTERFACE e79)
+
+**A hold's `pending` names its hold (finding 1).** Each hold file carries an `id`, and every
+`pending` a hold posts carries the `target_url` that names the hold's commit and that id
+(`oracle.hold_url`). A `pending` the call posts with a hold's description is that hold's
+only with that URL, of a hold standing in the clone before or after the call
+(`World.pendings`, `World.is_hold_status`). Held (iii)'s own heads are those whose newest,
+as the call read it, names the id of this commit's hold as the call read it
+(`blind_heads`, `released_heads`): a hold of the same commit in this clone is not enough,
+since a second clone that holds the commit too posts the same description
+(`both-clones-hold`, the reader's probe D; the mutation `released-by-commit`). A hold that
+names no id posts no `pending` of its own.
+
+**The oldest hold (finding 4).** A head carrying the call's own hold's `pending` that the
+clone cannot tell while other holds stand gets the oldest standing hold's `pending` (by
+its `at`, then its commit, as the rule orders them); one another hold holds up gets the
+`pending` of a hold standing then.
+

@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from oracle import (KINDS, PROPERTIES, Facts, Red, Review, Ways, answered_posts, contested,
-                    described, explain, final, given_failure, hold_cure, hold_pending, landing,
+                    described, explain, final, given_failure, hold_cure, hold_pending, hold_url, landing,
                     posts_of, published_where, put_back_refused, refused_first, refused_report,
                     rejected_left_out, released_pending, shown, status_key,
                     unconfirmed_holds)
@@ -1146,7 +1146,7 @@ class World:
         actor = self.server.actor
         branch_head = bool(self.server.branches(head))
         tells = not missing and self.tells_several(repo, head)
-        holds_before = set(self.holds(repo))
+        holds_before = self.hold_ids(self.holds(repo))
         answer = self.ask("publish", repo, head, self.server, machine=machine)
         if answer["outcome"] == "busy":
             # Judged in `ask`: it read, posted and wrote nothing, so nothing more holds of it.
@@ -1182,7 +1182,8 @@ class World:
                      f"yet no way {self.home[repo].name} walks shows it at {base[:10]} and "
                      f"its walk with the marks and holds is not whole, or cannot tell it",
                      "keeps-stop")
-        self.pendings(repo, "publish", head, events, actor, holds_before | set(self.holds(repo)),
+        self.pendings(repo, "publish", head, events, actor,
+                      {**holds_before, **self.hold_ids(self.holds(repo))},
                       blind={head} if blind else set())
         self.cannot_tell(repo, head, answer, events, actor, before, first, observed, blind, base)
         if answer["outcome"] == "refused" and posts_of(events, actor):
@@ -1989,6 +1990,30 @@ class World:
             found[path.name[:-len(".hold.json")]] = data if isinstance(data, dict) else None
         return found
 
+    @staticmethod
+    def hold_ids(holds):
+        """Section 2 (INTERFACE e79): each hold's `id` (16 hex digits), by commit, from its
+        file as bytes or as read; None where the file names none."""
+        found = {}
+        for commit, data in holds.items():
+            if isinstance(data, (bytes, str)):
+                try:
+                    data = json.loads(data)
+                except ValueError:
+                    data = None
+            hold_id = data.get("id") if isinstance(data, dict) else None
+            found[commit] = (hold_id if isinstance(hold_id, str)
+                             and re.fullmatch(r"[0-9a-f]{16}", hold_id) else None)
+        return found
+
+    def is_hold_status(self, status, commit, hold_id):
+        """Section 4: whether `status` is the `pending` the hold of `commit` with `hold_id`
+        posts: its description and the `target_url` that names that hold's id (a hold that
+        names no id posts no `pending` of its own)."""
+        return (hold_id is not None and status.get("state") == "pending"
+                and status.get("description") == hold_pending(commit)
+                and status.get("target_url") == hold_url(self.server.name, commit, hold_id))
+
     def held_as_read(self, repo, before):
         """Section 1, Cannot tell, "stands as the call read the clone" (INTERFACE e73): every
         review a hold lists that stood when the call read the clone (`before`: each hold's
@@ -2063,9 +2088,10 @@ class World:
 
     def pendings(self, repo, command, head, events, actor, commits, *, blind=()):
         """Section 1, Held (iv), and Cannot tell is `pending`: a `pending` the call posted is
-        a hold's (`commits`: the clone's holds before or after the call), described as that
-        hold's withdrawal not complete and the cure; or, on a commit the clone cannot walk
-        whole while a mark or a hold stands (`blind`), the fetch's (`RECOVERY`)."""
+        a hold's (`commits`: the clone's holds before or after the call, each with its `id`),
+        described as that hold's withdrawal not complete and the cure, its `target_url`
+        naming that hold's id (INTERFACE e79); or, on a commit the clone cannot walk whole
+        while a mark or a hold stands (`blind`), the fetch's (`RECOVERY`)."""
         for e in events:
             if e.actor != actor or e.action != "post" or e.state != "pending":
                 continue
@@ -2081,9 +2107,11 @@ class World:
             if not commits:
                 self.red(f"{command} {head[:10]} posted pending on {e.commit[:10]} with no "
                          f"hold standing in {self.home[repo].name}", "held")
-            elif e.status["description"] not in {hold_pending(c) for c in commits}:
+            elif not any(self.is_hold_status(e.status, c, hold_id)
+                         for c, hold_id in commits.items()):
                 self.red(f"{command} {head[:10]} posted pending on {e.commit[:10]} described "
-                         f"{e.status['description']!r}, not a hold's withdrawal and the cure",
+                         f"{e.status['description']!r} at {e.status.get('target_url')!r}, not "
+                         "a standing hold's withdrawal, the cure and that hold's id",
                          "never-silent")
 
     def judged_at(self, repo, head, history=None, compared=None):
@@ -2316,7 +2344,8 @@ class World:
                                         holds_before,
                                         independent)
         self.pendings(repo, "withdraw", head, events, actor,
-                      set(holds_before) | set(self.holds(repo)), blind=blind)
+                      {**self.hold_ids(holds_before), **self.hold_ids(self.holds(repo))},
+                      blind=blind)
         self.outcomes.append(("withdraw", repo.name, head, answer["outcome"],
                               *(tuple(answer.get(key) or ())
                                 for key in ("marked", "failed", "kept", "not_judged"))))
@@ -2483,15 +2512,16 @@ class World:
         A head whose request of the call failed or was refused is the next call's. Returns
         those heads, and every head the call judged green that the clone cannot walk whole
         while a mark or a hold stands, the gate able to take its `success` or not, and every
-        head it read with its own hold's `pending` (this commit's hold, standing in this
-        clone as the call read it: `before`, each hold's bytes then; the read of 65a2f3b,
-        F1) that the clone cannot walk whole with that hold counted, or no longer holds
+        head it read with its own hold's `pending` (its `target_url` names the id of this
+        commit's hold standing in this clone as the call read it: `before`, each hold's
+        bytes then; the reads of 65a2f3b, F1, and 77dceb4, finding 1) that the clone cannot
+        walk whole with that hold counted, or no longer holds
         (Held (iii), judged in `released_heads`): the heads the fetch's `pending` may go
         on."""
         if answer["outcome"] == "raised":
             return set(), set()
         held, leaves = self.held(repo), self.stands(repo)
-        own = hold_pending(head) if head in before else None
+        own = self.hold_ids(before).get(head)
         as_read = self.held_as_read(repo, before) if own else set()
         found, blind, asking = set(), set(), set()
         for pull in self.server.open():
@@ -2499,7 +2529,7 @@ class World:
             status = newest_verdict(seen.get(other, []))
             if other == head or other not in last or other in self.rewritten:
                 continue
-            if own and (status.get("state"), status.get("description")) == ("pending", own):
+            if own and self.is_hold_status(status, head, own):
                 judged = self.judged_open(other, seen)
                 if not self.in_clone(repo, other) or (
                         judged and not judged[1].conflict
@@ -2675,10 +2705,12 @@ class World:
         in this clone as the call read it, `before`, and the call judged the commit whole;
         a description alone, which another clone's hold of the same commit may have put,
         never shows it) judges each open head whose newest, as it read it, is that hold's
-        `pending` as a green one, against its marks and the other holds standing after it,
+        `pending` (its `target_url` names that hold's id: INTERFACE e79; the read of 77dceb4,
+        finding 1) as a green one, against its marks and the other holds standing after it,
         by this clone's walk (`covers_here`), in this order: covered (listed in
-        `republish`, judged there); held up by a standing hold of another commit, or one
-        the clone cannot tell while such a hold stands, that hold's `pending`; one it
+        `republish`, judged there); held up by a standing hold of another commit, that
+        hold's `pending`, or one the clone cannot tell while such a hold stands, the oldest
+        standing hold's (finding 4); one it
         cannot walk whole while no other hold stands (its own hold counted: `held_as_read`),
         or does not hold, the fetch's `pending`, listed in `pending`; not covered with the
         marks while covered as if nothing were marked, `failure`; else not this clone's to
@@ -2694,7 +2726,10 @@ class World:
         held = {rid for d in standing.values() if d
                 for rid in d.get("reviews") or () if isinstance(rid, str)}
         as_read = self.held_as_read(repo, before)
-        own = hold_pending(head)
+        own = self.hold_ids(before).get(head)
+        ids = self.hold_ids(standing)
+        oldest = min(standing, default=None,
+                     key=lambda c: ((standing[c] or {}).get("at") or "", c))
         due = set()
 
         def red(why):
@@ -2704,7 +2739,7 @@ class World:
         for pull in self.server.open() if judges else ():
             other = pull["head"]
             if (other == head or other not in last or other in self.rewritten
-                    or newest_verdict(seen.get(other, [])).get("description") != own
+                    or not self.is_hold_status(newest_verdict(seen.get(other, [])), head, own)
                     or contested(events, actor, other)
                     or any(e.commit == other and e.actor == actor
                            and e.action in ("unread", "refused") for e in events)):
@@ -2731,14 +2766,19 @@ class World:
             base = judged[0]
             if self.covers_here(repo, other, base, marks | held):
                 continue
-            if standing and (self.covers_here(repo, other, base, marks)
-                             or self.blind(repo, other, base, held)):
+            if standing and self.covers_here(repo, other, base, marks):
                 self.mark("held-by-another-hold")
-                if now.get("state") != "pending" or now.get("description") not in {
-                        hold_pending(commit_id) for commit_id in standing}:
-                    red(f"left {now.get('description')!r} the newest on {other[:10]}, which "
-                        "a standing hold of another commit holds up, or may: that hold's "
-                        "pending")
+                if not any(self.is_hold_status(now, c, ids[c]) for c in standing):
+                    red(f"left {now.get('description')!r} at {now.get('target_url')!r} the "
+                        f"newest on {other[:10]}, which a standing hold of another commit "
+                        "holds up: that hold's pending")
+                continue
+            if standing and self.blind(repo, other, base, held):
+                self.mark("held-by-another-hold")
+                if not self.is_hold_status(now, oldest, ids[oldest]):
+                    red(f"left {now.get('description')!r} at {now.get('target_url')!r} the "
+                        f"newest on {other[:10]}, which {self.home[repo].name} cannot tell "
+                        f"while other holds stand: the oldest one's pending, {oldest[:10]}'s")
                 continue
             if self.blind(repo, other, base, as_read):
                 self.mark("held-head-blind")

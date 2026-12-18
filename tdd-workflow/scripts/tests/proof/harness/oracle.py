@@ -105,6 +105,12 @@ def hold_cure(commit):
             f"then run withdraw {commit} again and publish again each head it lists")
 
 
+def hold_url(full_name, commit, hold_id):
+    """Section 4 (INTERFACE e79): the `target_url` of the `pending` a hold posts, which names
+    the hold's commit and its `id`: the one thing that says which clone's hold put it."""
+    return f"https://github.com/{full_name}/commit/{commit}#verify-hold-{hold_id}"
+
+
 def hold_pending(commit):
     """Section 4: the description of the `pending` a hold posts, exactly (103 characters)."""
     short = commit[:12]

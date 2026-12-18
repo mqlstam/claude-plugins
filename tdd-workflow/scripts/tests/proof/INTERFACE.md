@@ -229,10 +229,11 @@ Terms the sentence rests on (the product's, not the rule's):
   whole `withdraw` judges an open head whose newest is `pending` as it judges a green one,
   against its marks and the holds still standing: one that needs a withdrawn review gets
   `failure`, one a standing hold still holds up stays `pending`, and one covered is listed
-  in `republish`. A head whose newest is a `pending` this call's own hold put (the hold
-  of this commit standing in this clone as the call read it; a description alone, which
-  another clone's hold of the same commit may have put, never shows that: the read of
-  `65a2f3b`, F1) is judged in this order. One that needs a withdrawn review gets
+  in `republish`. A head whose newest is a `pending` this call's own hold put (its
+  `target_url` names the `id` of the hold of this commit standing in this clone as the
+  call read it; a description alone, or a hold of the same commit in this clone, never
+  shows that, since another clone's hold of the same commit posts the same description:
+  the reads of `65a2f3b`, F1, and of `77dceb4`, finding 1) is judged in this order. One that needs a withdrawn review gets
   `failure`; one covered is listed in `republish`; one a standing hold of another commit
   holds up, or may hold up (the clone cannot tell it while that hold stands, as `held`
   in section 4: the oldest such hold), gets that hold's `pending`; one the clone cannot
@@ -427,11 +428,13 @@ Terms the sentence rests on (the product's, not the rule's):
     after a cut, and in any order"), so it marks the same set however often it runs,
     wherever an earlier run of it ended, and whichever withdrawals came before it.
   - `<commit>.hold.json`: written by a stopped `withdraw` (section 1, *Held*), in the same
-    directory, before its first mark; `{commit, reason, at, reviews, unanswered}`:
-    `reviews` the ids of every receipt file in the directory when it was written,
-    `unanswered` what the call could not get answered. Written once, as a marker is: a
-    later stopped call of the same commit leaves it as it is. Removed only by a whole
-    `withdraw` of the same commit in that clone, after that call's last mark. The clone's
+    directory, before its first mark; `{commit, id, reason, at, reviews, unanswered}`:
+    `id` 16 hex digits drawn at random when it is written, which no other hold (of this
+    or another clone) shares, `reviews` the ids of every receipt file in the directory
+    when it was written, `unanswered` what the call could not get answered. Written once,
+    as a marker is: a later stopped call of the same commit leaves it as it is. Removed
+    only by a whole `withdraw` of the same commit in that clone, as that call's last
+    write (*Held* (iii)). The clone's
     standing holds are the hold files in it.
   - The lock of *One call at a time* (section 1) is the common git directory itself,
     opened read-only by the call and locked with `flock(LOCK_EX | LOCK_NB)` on that
@@ -599,8 +602,11 @@ newest, a `pending` was put over it. `withdrawn` comes before it where both hold
 <commit>), then run withdraw <commit> again and publish again each head it lists`, with
 the hold's full commit id. The `pending` a hold posts has the description
 `withdrawal of <c12> incomplete: fetch the history, run withdraw <c12> again, then
-publish`, `<c12>` the first 12 hex digits of the hold's commit (103 characters). Its
-readback is a `failure`'s: the newest must be `pending` or `failure`, else it posts
+publish`, `<c12>` the first 12 hex digits of the hold's commit (103 characters), and the
+`target_url` `https://github.com/<owner>/<repo>/commit/<commit>#verify-hold-<id>`, the
+hold's full commit id and its `id`: the one thing that says which clone's hold put it,
+since two clones may each hold the same commit and post as one identity (the read of
+`77dceb4`, finding 1). Its readback is a `failure`'s: the newest must be `pending` or `failure`, else it posts
 again, three posts at most, then `unconfirmed`.
 `published`: the status is confirmed on the server, and it names the base of the call.
 `ungoverned`: R is not governed, no `success` was posted, and `reason` says what was read
@@ -782,6 +788,7 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `cure-drops-questions` | A refusal of `publish` names none of the questions git did not answer on its cure's walk. (The unit witness `test_proof_witnesses.CureQuestionWitnessTest`, the builder's world: H, an unreviewed resolution of a conflict merge, one blob of its side taken out; the cure needs git's merge of its parents.) |
 | `held-drops-questions` | `held` names none of the questions the walk with the marks and holds did not get answered. (`held-asks`: G, covered by its twin H's full review, which a stopped `withdraw H` holds, and by an integration read after the hold, whose merge needs a blob taken out of the clone.) |
 | `released-by-text` | A whole `withdraw` takes the heads whose `pending` its own hold put by the description alone (the rule at `65a2f3b`): with no hold of the commit in this clone, it releases a head another clone's hold of the same commit holds up. (`cross-clone-release`: dev's stopped `withdraw U` puts its hold's `pending` on G; a second clone, which never held U, runs `withdraw U` whole and must leave G alone.) |
+| `released-by-commit` | A whole `withdraw` takes as its own the heads whose `pending` names its commit's withdrawal while it ends a hold of that commit in this clone. It matches on the description alone, not on the hold's `id` in the `target_url` (the rule at `77dceb4`). A second clone that holds the same commit then releases a head another clone's hold holds up. (`both-clones-hold`: dev's and B's stopped `withdraw U` each leave a hold of U. B's whole `withdraw U` must leave G alone, whose `pending` names dev's hold's id.) |
 
 ## 7. Running
 

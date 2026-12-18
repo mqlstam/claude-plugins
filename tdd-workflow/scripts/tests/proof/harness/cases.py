@@ -2927,7 +2927,34 @@ def released_other_hold_blind(w):
     w.publish(g, pull=False)
 
 
+def both_clones_hold(w):
+    """Section 1, Held (iii) and (iv) (the read of 77dceb4, finding 1; the reader's probe D,
+    `both_clones_hold.py`): dev's stopped `withdraw U` puts its hold's `pending` on G. A
+    second clone, holding a review of its own, stops on `withdraw U` too and holds U
+    itself. Its whole `withdraw U` finds its own hold of U as it read the clone, yet G's
+    `pending` names dev's hold's id, not its own: it leaves G alone. `publish G` in dev
+    answers `held`; dev's whole `withdraw U` releases G, and dev publishes it again."""
+    g = w.change(w.base, "G", {"g": "gee"})
+    w.review(g)
+    w.publish(g)
+    other = w.clone()
+    k = w.change(w.base, "K", {"k": "kay"}, repo=other)
+    w.review(k, repo=other)
+    u = stopped_by_server(w, "U", w.base, {"u": "you"})
+    for oid in (u, g):
+        git(other, "fetch", "-q", "origin", oid)
+    w.server.arm("statuses", 1, after_post=True)
+    w.withdraw(u, repo=other)
+    if not w.holds(other).get(u):
+        raise RuntimeError("both-clones-hold: the second clone's stopped withdraw U left no hold")
+    w.withdraw(u, repo=other)
+    w.publish(g, pull=False)
+    w.withdraw(u)
+    w.publish(g, pull=False)
+
+
 FIX8_PASS = {"green-after-own-hold": green_after_own_hold,
+             "both-clones-hold": both_clones_hold,
              "cross-clone-release": cross_clone_release,
              "released-other-hold-blind": released_other_hold_blind}
 
