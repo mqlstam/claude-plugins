@@ -14,8 +14,6 @@ from test_release_skills import ROOT, commands, read, skill
 
 INTEGRATION_COMMAND = 'git merge --no-edit -m "chore: integrate origin/main before shipping" origin/main'
 
-DEFAULT_INTEGRATION = 'git merge --no-edit -m "chore: integrate origin/<base> before shipping" refs/remotes/origin/<base>'
-
 # A test or typecheck run: a package manager, its options (`-r`, `--filter <pkg>`, ...)
 # and `run`, then the script `test` or `typecheck`; or `turbo run test|typecheck`. Its
 # words run to the end of the command (a backtick, `&&`, `;`, `|`, a line end) or of the
@@ -173,38 +171,46 @@ class DirectReleaseTest(unittest.TestCase):
 class ReleaseRedesignContractTest(unittest.TestCase):
     def test_version_and_no_retired_mechanisms(self):
         manifest = json.loads(read(os.path.join(ROOT, ".claude-plugin", "plugin.json")))
-        self.assertEqual(manifest["version"], "1.23.0")
+        self.assertEqual(manifest["version"], "1.22.5")
         for relative in ("skills/ship/SKILL.md", "skills/ship/generic.md", "skills/merge/SKILL.md", "skills/quickship/SKILL.md",
                          "skills/feature/phases/04-verify.md", "skills/refactor/phases/05-verify.md",
                          "skills/tdd-methodology/SKILL.md",
                          "scripts/release-approval-gate.py"):
             text = read(os.path.join(ROOT, relative))
-            for retired in ("ship:gate", "ship:land", "gate-lock", "gate-record", "land_queue", "land-queue", "FIFO",
-                            ".verify-state.json", "review-marker", "review-covers"):
+            for retired in ("ship:gate", "ship:land", "gate-lock", "gate-record", "land_queue", "land-queue", "FIFO"):
                 self.assertNotIn(retired, text, relative)
 
-    def test_ship_publishes_verdict_and_uses_pre_queue_check(self):
+    def test_ship_checks_verify_before_merging_main_then_selects_local_fast_lane(self):
         text = skill("ship")
-        self.assertIn("verify-state.py publish", text)
-        self.assertIn("pre-queue-check.md", text)
+        self.assertLess(text.index("verify-state.py check"), text.index(INTEGRATION_COMMAND))
+        self.assertLess(text.index(INTEGRATION_COMMAND), text.index("pnpm ship:check"))
+        self.assertIn("checkout's own `package.json`", text)
+        self.assertIn("--add-tests", text)
+        self.assertIn("--reason", text)
         self.assertNotIn("--force-with-lease", text)
         self.assertNotIn("git rebase", text)
-        self.assertIn("gh pr merge <PR> -R <repo> --squash --match-head-commit <SHA>", text)
+        self.assertIn("gh pr merge <PR> -R <REPO> --squash --match-head-commit <SHA>", text)
 
     def test_a_branch_adopts_its_own_squash_merged_prs_before_merging_main(self):
+        # PR #1422: 82 conflicted paths, 80 of them the branch's squash-merged #1397
+        # replayed against its own later edits.
+        adopt = "python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py adopt-squash --repo <REPO>"
         for name in ("ship", "merge"):
             text = skill(name)
-            self.assertIn("verify-state.py adopt-squash --repo", text, name)
-            self.assertIn(DEFAULT_INTEGRATION, text, name)
+            self.assertIn(adopt, commands(text), name)
+            self.assertLess(text.index("git fetch origin main"), text.index(adopt), name)
+            self.assertLess(text.index(adopt), text.index(INTEGRATION_COMMAND), name)
+        self.assertIn("run `adopt-squash` and the merge command", skill("ship"),
+                      "the re-merge when main moved adopts too")
 
-    def test_pre_queue_check_covers_direct_and_queue_paths(self):
-        check = read(os.path.join(ROOT, "skills", "ship", "pre-queue-check.md"))
-        self.assertIn("checkout's own `package.json`", check)
-        self.assertIn("pnpm precheck", check)
-        self.assertIn("pnpm ship:check", check)
-        self.assertIn("--add-tests", check)
-        self.assertIn("--reason", check)
-        self.assertIn("`queue=no`", check)
+    def test_a_direct_landing_checks_the_merge_reusing_unchanged_passes_and_never_skips_it(self):
+        # Through the merge queue the queue proves the merge result
+        # (pre-queue-check.md); landing directly nothing else does.
+        step = skill("ship").split("**Local validation.**", 1)[1].split("Before every push", 1)[0]
+        direct = " ".join(step.split("**Directly**", 1)[1].split())
+        self.assertIn("byte-identical", direct)
+        self.assertIn("never skip it", direct)
+        self.assertIn("never replace it with commands picked by hand", direct)
 
     def test_deploy_reads_exact_sha_health_before_join_or_tag(self):
         text = skill("deploy")
@@ -217,7 +223,7 @@ class ReleaseRedesignContractTest(unittest.TestCase):
     def test_verify_uses_fast_check_and_has_no_rearming_on_main_merge(self):
         text = read(os.path.join(ROOT, "skills/feature/phases/04-verify.md"))
         self.assertIn("pnpm ship:check", text)
-        self.assertIn("clean merge of main keeps coverage", text)
+        self.assertIn("before merging main", text)
         self.assertIn("generic.md", text)
         refactor = read(os.path.join(ROOT, "skills/refactor/phases/05-verify.md"))
         self.assertIn("skills/feature/phases/04-verify.md", refactor)
@@ -335,14 +341,16 @@ class ReleaseRedesignContractTest(unittest.TestCase):
         verify = read(os.path.join(ROOT, "skills/feature/phases/04-verify.md"))
         self.assertIn("Coverage", verify)
 
-    def test_the_verdict_is_published_to_github_from_receipts(self):
+    def test_the_verdict_is_bound_to_the_reviewed_contents(self):
         verify = read(os.path.join(ROOT, "skills/feature/phases/04-verify.md"))
-        self.assertIn("scripts/verify-state.py publish", verify)
+        self.assertIn("scripts/verify-state.py record", verify)
         for name in ("ship", "quickship", "merge"):
-            self.assertIn("verify-state.py publish", skill(name), name)
-            self.assertIn("review-start --integration", skill(name), name)
+            self.assertIn("scripts/verify-state.py check", skill(name), name)
+            # What is committed must be what was reviewed, not only what is on disk.
+            self.assertIn("verify-state.py check --commit", skill(name), name)
+            # Merging main in is accepted only as git's clean merge, never assumed.
+            self.assertIn("verify-state.py integrate", skill(name), name)
         self.assertTrue(os.path.isfile(os.path.join(ROOT, "scripts/verify-state.py")))
-        self.assertTrue(os.path.isfile(os.path.join(ROOT, "scripts/verify_verdict.py")))
 
     def test_verify_launches_only_agents_that_exist(self):
         text = read(os.path.join(ROOT, "skills/feature/phases/04-verify.md"))
@@ -371,10 +379,14 @@ class MergePreparationContractTest(unittest.TestCase):
         text = skill("merge")
         self.assertNotRegex(text, r"(?:run|invoke) /ship\b")
         self.assertNotIn("gh pr create", text)
-        self.assertIn(DEFAULT_INTEGRATION, text)
-        self.assertIn("verify-state.py publish", text)
+        self.assertIn(INTEGRATION_COMMAND, text)
+        self.assertIn("git push origin <BRANCH>", text)
         self.assertIn("headRefOid", text)
-        self.assertIn("baseRefName", text)
+        self.assertIn("skills/ship/generic.md", text)
+        self.assertLess(text.index("verify-state.py check"),
+                        text.index(INTEGRATION_COMMAND))
+        self.assertLess(text.index("git push origin <BRANCH>"),
+                        text.index("**Wait for GitHub"))
 
 
 class ConventionalIntegrationTest(unittest.TestCase):
@@ -437,25 +449,17 @@ fi
                          "skills/merge/SKILL.md", "skills/quickship/SKILL.md"):
             text = read(os.path.join(ROOT, relative))
             integrations = [command for command in commands(text)
-                            if command.startswith("git merge ") and "origin/" in command]
+                            if command.startswith("git merge ") and "origin/main" in command]
             self.assertTrue(integrations, relative)
-            for template in integrations:
-                for base in (("main", "trunk") if "<base>" in template else ("main",)):
-                    command = template.replace("<base>", base)
-                    self.exercise_merge(relative, command, base)
-
-    def exercise_merge(self, relative, command, base):
-        with self.subTest(skill=relative, command=command), tempfile.TemporaryDirectory() as directory:
-            path = Path(directory)
-            git = self.repository(path)
-            if base == "trunk":
-                self.assertEqual(git("update-ref", "refs/remotes/origin/trunk", "origin/main").returncode, 0)
-                self.assertEqual(git("update-ref", "refs/remotes/origin/main", "HEAD").returncode, 0)
-            result = git(*shlex.split(command)[1:])
-            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-            subject = git("log", "-1", "--format=%s").stdout.strip()
-            self.assertEqual(subject, f"chore: integrate origin/{base} before shipping")
-            self.assertEqual(git("rev-list", "--parents", "-n", "1", "HEAD").stdout.count(" "), 2)
-            self.assertEqual((path / ".git" / "commit-hook-subjects").read_text().splitlines()[-1], subject)
-            self.assertEqual(git("merge-base", "--is-ancestor", f"origin/{base}", "HEAD").returncode, 0)
-            self.assertEqual(git("status", "--porcelain").stdout, "")
+            for command in integrations:
+                with self.subTest(skill=relative, command=command), tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory)
+                    git = self.repository(path)
+                    result = git(*shlex.split(command)[1:])
+                    self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                    subject = git("log", "-1", "--format=%s").stdout.strip()
+                    self.assertEqual(subject, "chore: integrate origin/main before shipping")
+                    self.assertEqual(git("rev-list", "--parents", "-n", "1", "HEAD").stdout.count(" "), 2)
+                    self.assertEqual((path / ".git" / "commit-hook-subjects").read_text().splitlines()[-1], subject)
+                    self.assertEqual(git("merge-base", "--is-ancestor", "origin/main", "HEAD").returncode, 0)
+                    self.assertEqual(git("status", "--porcelain").stdout, "")

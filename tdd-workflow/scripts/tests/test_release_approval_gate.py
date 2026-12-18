@@ -2645,9 +2645,8 @@ class LookupPathTest(unittest.TestCase):
             world.pr_state("42", gate.Ledger(world=world).repo_of(temp_dir(self)))
         for _argv, env in run.calls:
             self.assertIsNotNone(env)
-            # `env` is the environment a lookup gets: one variable at a time, never the whole.
-            self.assertIsNone(env.get("GH_REPO"))
-            self.assertIsNone(env.get("GIT_DIR"))
+            self.assertNotIn("GH_REPO", env)
+            self.assertNotIn("GIT_DIR", env)
 
 
 ROOT, WEB = "/work/endoxia", "/work/endoxia/packages/web"

@@ -21,11 +21,9 @@ process alone, rather than its group, leaves the child running to its own end.
 
 `run` captures: `subprocess.run(timeout=...)` reads its pipes to EOF, and a process the
 child started that keeps them open holds that read for ever. So the child writes to
-temporary files, never to a pipe. `run_secret` is the one exception: what it carries (a
-token, a signature) must not touch a file, so its child talks through pipes, and it is only
-for a command that starts nothing outliving it. `run_attached` passes the caller's own
-stdin, stdout and stderr through instead, for a command whose input and output are the
-caller's (`gh pr edit --body-file -`, git's progress).
+temporary files, never to a pipe. `run_attached` passes the caller's own stdin, stdout
+and stderr through instead, for a command whose input and output are the caller's
+(`gh pr edit --body-file -`, git's progress).
 """
 from __future__ import annotations
 
@@ -221,41 +219,6 @@ def run(argv: list[str], timeout: float, cwd=None, env=None, input: bytes | str 
         done = subprocess.CompletedProcess(argv, TIMED_OUT if timed_out else child.returncode, out, err)
         done.timed_out = timed_out
         return done
-
-
-def run_secret(argv: list[str], timeout: float, env=None, input: bytes | None = None) -> subprocess.CompletedProcess:
-    """`argv` ended with its tree at `timeout` seconds, its stdin, stdout and stderr through
-    pipes only, never a file: for what must not be written anywhere (a token, a signature).
-    Only for a command that starts no process outliving it (`gh auth token`, `openssl`): a
-    pipe held open by one would hold the read, so past the bound the pipes are given up."""
-    with _terminal_kept() as restore:
-        try:
-            child = _spawn(argv, env=env, stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        except OSError as error:
-            failed = subprocess.CompletedProcess(argv, 127, b"", f"{argv[0]} could not start: {error}".encode())
-            failed.timed_out = False
-            return failed
-        try:
-            out, err = child.communicate(input=input, timeout=timeout)
-            timed_out = False
-        except subprocess.TimeoutExpired:
-            _signal_tree(child, signal.SIGKILL)
-            try:
-                out, err = child.communicate(timeout=REAP_S)
-            except subprocess.TimeoutExpired:  # a process that left the tree holds the pipes
-                for pipe in (child.stdin, child.stdout, child.stderr):
-                    if pipe is not None:
-                        pipe.close()
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    child.wait(timeout=REAP_S)
-                out, err = b"", b""
-            restore()
-            timed_out = True
-            err += _note(argv, timeout).encode()
-    done = subprocess.CompletedProcess(argv, TIMED_OUT if timed_out else child.returncode, out, err)
-    done.timed_out = timed_out
-    return done
 
 
 def run_attached(argv: list[str], timeout: float, env=None, grace: float | None = None) -> int:

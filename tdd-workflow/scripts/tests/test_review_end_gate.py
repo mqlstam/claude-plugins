@@ -24,7 +24,7 @@ class ReviewEndGateTest(unittest.TestCase):
                                agent_id="a1b2", agent_type="claude-tdd-workflow:correctness-reviewer"))
 
     def test_the_reviewer_cannot_claim_an_attested_run(self):
-        reason = hook(f"{VS} review-end 0123456789abcdef READY --reviewer attested:gemini:gemini-4-neon:x",
+        reason = hook(f"{VS} review-end 0123456789abcdef READY --reviewer attested:codex:x",
                       agent_id="a1b2", agent_type="correctness-reviewer")
         self.assertIn("--reviewer native", reason)
 
@@ -48,18 +48,7 @@ class ReviewEndGateTest(unittest.TestCase):
         self.assertIsNone(hook("git status --short # verify-state.py review-end is next\ngit diff --stat"))
 
     def test_a_delegated_reviewer_ends_in_the_attested_form(self):
-        for reviewer in (
-            "attested:claude:opus-4.6:verify-r1",
-            "attested:gemini:gemini-4-neon:verify-r2",
-            "attested:acme:future-9:verify-r3",
-        ):
-            self.assertIsNone(hook(f"{VS} review-end 0123456789abcdef READY --reviewer {reviewer}"), reviewer)
-
-    def test_a_merging_session_ends_in_the_reader_form_only_from_main_session(self):
-        self.assertIsNone(hook(f"{VS} review-end 0123456789abcdef READY --reviewer reader:claude:opus-4.6:session-1"))
-        reason = hook(f"{VS} review-end 0123456789abcdef READY --reviewer reader:claude:opus-4.6:session-1",
-                      agent_id="a1b2", agent_type="correctness-reviewer")
-        self.assertIn("--reviewer native", reason)
+        self.assertIsNone(hook(f"{VS} review-end 0123456789abcdef READY --reviewer attested:claude:verify-r1"))
 
     def test_any_delegated_reader_ends_under_its_real_name(self):
         for reader in ("attested:antigravity:gemini-4-neon:verify-r1", "attested:cursor:grok-4.7:verify-r1",
@@ -72,7 +61,7 @@ class ReviewEndGateTest(unittest.TestCase):
         self.assertNotIn("codex|claude", reason)
 
     def test_review_end_is_one_plain_command(self):
-        reason = hook(f"{VS} review-end 0123456789abcdef READY --reviewer attested:acme:m1:x && echo done")
+        reason = hook(f"{VS} review-end 0123456789abcdef READY --reviewer attested:codex:x && echo done")
         self.assertIn("one plain command", reason)
 
     def test_a_search_for_the_word_is_not_ending_a_review(self):
@@ -82,8 +71,7 @@ class ReviewEndGateTest(unittest.TestCase):
         self.assertIsNone(hook("rg 'verify-state.py review-end' scripts | head"))
 
     def test_other_verify_state_calls_pass(self):
-        self.assertIsNone(hook(f"{VS} publish"))
-        self.assertIsNone(hook(f"{VS} withdraw " + "a" * 40 + ' --reason "wrong"'))
+        self.assertIsNone(hook(f"{VS} record"))
         self.assertIsNone(hook(f"{VS} review-start --full"))
 
 

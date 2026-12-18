@@ -1,9 +1,9 @@
 # Generic local validation
 
 Use only when this checkout has neither a `precheck` nor a `ship:check` script. Read its own `package.json`;
-never infer the commands from a remote branch. For shipping, use the resolved default branch <base> and integrate as /ship
-does: run any command `verify-state.py adopt-squash --repo <REPO>` (`<REPO>` as /ship defines it) prints, and then
-`git merge --no-edit -m "chore: integrate origin/<base> before shipping" refs/remotes/origin/<base>`,
+never infer the commands from a remote branch. For shipping, integrate as /ship
+step 4 does, `verify-state.py adopt-squash --repo <REPO>` (`<REPO>` as /ship defines it) and then
+`git merge --no-edit -m "chore: integrate origin/main before shipping" origin/main`,
 then validate the merged tree. The explicit subject satisfies conventional commit
 hooks; keep those hooks enabled.
 For VERIFY, run beside the read-only review, and again on the tree after any fix.
