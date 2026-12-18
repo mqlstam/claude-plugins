@@ -789,11 +789,11 @@ class NamedTestsSection11Test(unittest.TestCase):
             orig_post = w.server.post_status
             post_count = {"n": 0}
 
-            def flaky_post(cid, state, desc):
+            def flaky_post(cid, state, desc, target_url=None):
                 post_count["n"] += 1
                 if post_count["n"] == 3:
                     raise HarnessUnread("cut between posts")
-                return orig_post(cid, state, desc)
+                return orig_post(cid, state, desc, target_url=target_url)
 
             w.server.post_status = flaky_post
             ans1 = vs.withdraw(str(w.dev), a, "defect", w.server, machine="desktop")
@@ -932,7 +932,7 @@ class NamedTestsSection11Test(unittest.TestCase):
             orig_statuses = w.server.statuses
 
             # 1. Restore POST raises Unread -> unconfirmed (posted=True), CLI exits 5.
-            def fail_post(_cid, _state, _desc):
+            def fail_post(_cid, _state, _desc, target_url=None):
                 raise HarnessUnread("post failed")
 
             w.server.post_status = fail_post
@@ -960,8 +960,8 @@ class NamedTestsSection11Test(unittest.TestCase):
             w.server.statuses = orig_statuses
             w.server.post_status(a, "success", "overwrote again")
 
-            def overwritten_immediately(cid, state, desc):
-                orig_post(cid, state, desc)
+            def overwritten_immediately(cid, state, desc, target_url=None):
+                orig_post(cid, state, desc, target_url=target_url)
                 if state == "failure":
                     orig_post(cid, "success", "another racer")
 
