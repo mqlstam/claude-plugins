@@ -202,7 +202,8 @@ Terms the sentence rests on (the product's, not the rule's):
   call not confirmed, a request of the call failed or refused.
 - *Held*: a `withdraw` **stops** when a question the judgement of the named commit needs
   goes unanswered after its first post: by this machine (its identifier), by this clone
-  (the commit, a base checked against the commit, any answer git owes the traversal), or
+  (the commit, a base checked against the commit, any answer git owes the traversal,
+  whether a hold of the commit standing in it was written here: its `origin`), or
   by the server (the base R names now, the statuses that name the others). Which one does
   not matter. "Several merge bases", and a named base that git shows is not under the
   commit, are answers. A stopped `withdraw` in a clone that holds a review writes a
@@ -219,8 +220,16 @@ Terms the sentence rests on (the product's, not the rule's):
   covered with the marks, the holds left out). A head still covered with the marks by a
   way through what the call could not walk is held up, never failed. (ii) speaks of the
   heads the call read: a call cut before it read the list leaves them to its next run.
-  (iii) A hold ends only when a `withdraw` of the same commit in that clone judges it
-  whole: it writes its marks, makes every correction below, and removes the hold as its
+  (iii) A hold ends only when a `withdraw` of the same commit at the hold's origin (the
+  machine label and the real common git directory the stopped call ran with, as a
+  receipt's `origin`) judges it whole. Called anywhere else, where the same directory is
+  reached by another path or under another machine label (a move, a mount, a synced or
+  network folder, a machine identifier written again) or where a copy carries the hold
+  file, `withdraw` stops: it answers `incomplete`, ends no hold, takes no `pending` of
+  that hold as its own, and its cure is `run withdraw <commit> in <git_dir> on machine
+  <machine>`, the origin's (the routes read of `a7ca8af`, W4: called under a second label,
+  a whole call believed none of the receipts, marked nothing and ended the hold, and the
+  first label's `publish` then took a false `success`). Judged whole: it writes its marks, makes every correction below, and removes the hold as its
   last write, only when the call answers `withdrawn`; otherwise the hold stands and the
   answer is `unread` or `unconfirmed` (section 4's order), naming the posts not confirmed
   and the hold, and listing in `released` the heads it did release: a released head's
@@ -231,7 +240,7 @@ Terms the sentence rests on (the product's, not the rule's):
   `failure`, one a standing hold still holds up stays `pending`, and one covered is listed
   in `republish`. A head whose newest is a `pending` this call's own hold put (its
   `target_url` names the `<place>` of the hold of this commit standing in this clone as
-  the call read it, computed in this clone; a description alone, or a hold of the same commit in this clone, never
+  the call read it, a hold whose origin is this call's; a description alone, or a hold of the same commit in this clone, never
   shows that, since another clone's hold of the same commit posts the same description:
   the reads of `65a2f3b`, F1, and of `77dceb4`, finding 1) is judged in this order. One that needs a withdrawn review gets
   `failure`; one covered is listed in `republish`; one a standing hold of another commit
@@ -263,6 +272,37 @@ Terms the sentence rests on (the product's, not the rule's):
   stop: over it, rules 2 and 3 are tried for no one. (The orchestrator, 2026-12-16: a note
   saying where the call stopped left ways a later `publish` used. The decision is
   `stopped-withdrawal-decision.md`.)
+  *Limits of the hold* (the routes read of `a7ca8af`; each is a way the world is moved
+  that the rule cannot see, and each shows):
+  (L1) A copy put at the hold's origin, the same path on the same machine, after the
+  original was moved away, is that clone (*Made*), and so is a restore there: in the
+  original, put back, every answer names the hold while a head it held up reads
+  `withdrawal of <c12> complete: publish <h12> again where it was published`.
+  (L2) Two machines, virtual machines or containers with one machine identifier are one
+  machine: `/etc/machine-id` (macOS: `IOPlatformUUID`) reads the same on both; it shows
+  as (L1).
+  (L3) A git directory restored from a backup older than its last `withdraw` has lost that
+  call's hold or marks: heads read `withdrawal of <c12> incomplete` while no answer names a
+  hold, or a head is green while its review's commit has a `failure`.
+  (L4) A hold file edited, replaced or copied by hand is outside the claim: after a whole
+  `withdraw` ends the hold a head still reads `withdrawal of <c12> incomplete`; a hold
+  at its own origin whose `id` was taken out stops every `withdraw` with a cure naming
+  this very place, and the way out is (L5)'s.
+  (L5) A hold whose origin is gone (the clone moved for good, the machine identifier
+  written again, none readable when the hold was written, or a hold file without `origin`)
+  is ended by no `withdraw`: every answer names it and `withdraw` answers `incomplete`
+  with a cure naming a place that no longer exists, or `unknown` for each part of the
+  origin the hold file does not hold (`in unknown on machine unknown` where it has no
+  `origin`). The way out is
+  that place put back, or the hold file removed by hand, `withdraw <commit>` run here, and
+  each head reading `withdrawal of <c12> incomplete` published again; receipts made at the
+  old origin are not believed here, so none covers a head.
+  (L6) The repository renamed or moved between a stopped and a whole `withdraw`: after
+  `withdrawn` a head still reads `withdrawal of <c12> incomplete`, its link naming the old
+  `<owner>/<repo>`; one `publish` of it cures it.
+  (L7) A hold without a valid `id` or without a full origin has no `<place>`: its
+  `pending`s carry no link, are never taken as own and never released; one `publish` of
+  such a head after the hold ended cures it.
 - *Final*: a `failure` on a commit is final for that commit. `publish` never leaves a
   `success` as the newest `verify/verdict` on a commit that has a `failure` among its
   statuses when the call's reads could see it: a `publish` whose first read of the
@@ -428,11 +468,13 @@ Terms the sentence rests on (the product's, not the rule's):
     after a cut, and in any order"), so it marks the same set however often it runs,
     wherever an earlier run of it ended, and whichever withdrawals came before it.
   - `<commit>.hold.json`: written by a stopped `withdraw` (section 1, *Held*), in the same
-    directory, before its first mark; `{commit, id, reason, at, reviews, unanswered}`:
-    `id` 16 hex digits drawn at random when it is written, `reviews` the ids of every receipt file in the directory
+    directory, before its first mark; `{commit, id, origin, reason, at, reviews, unanswered}`:
+    `id` 16 hex digits drawn at random when it is written, `origin` `{machine, git_dir}`
+    the stopped call's machine label (null where it had none) and the real path of its
+    common git directory, as a receipt's, `reviews` the ids of every receipt file in the directory
     when it was written, `unanswered` what the call could not get answered. Written once,
     as a marker is: a later stopped call of the same commit leaves it as it is. Removed
-    only by a whole `withdraw` of the same commit in that clone, as that call's last
+    only by a whole `withdraw` of the same commit at that origin, as that call's last
     write (*Held* (iii)). The clone's
     standing holds are the hold files in it.
   - The lock of *One call at a time* (section 1) is the common git directory itself,
@@ -604,13 +646,18 @@ the hold's full commit id. The `pending` a hold posts has the description
 publish`, `<c12>` the first 12 hex digits of the hold's commit (103 characters), and the
 `target_url` `https://github.com/<owner>/<repo>/commit/<commit>#verify-hold-<place>`, the
 hold's full commit id and `<place>` the first 16 hex digits of the SHA-256 of the hold's
-`id`, the label of the machine the call runs on and the real path of this clone's common
-git directory, one per line, as a receipt's `origin` names a clone: the one thing that
+`id`, its `origin`'s machine label and its `origin`'s `git_dir`, one per line, as bytes
+(the path as the file system's bytes, `os.fsencode`: a path that is not UTF-8 is a
+path; the routes read of `a7ca8af`, row 19, where the encoding raised after the hold was
+written and before its `pending`), read from the hold file, so every `pending` of one
+hold carries one link wherever it was posted: the one thing that
 says which clone's hold put it, since two clones may each hold the same commit and post
 as one identity, and a copy of a clone carries its hold file with the same `id` (the
-reads of `77dceb4`, finding 1, and of `3677fe0`, finding 1). A call computes `<place>`
-in the clone it runs in; a copy of the clone at another path or on another machine
-computes another, as a receipt made elsewhere is not this clone's. Its readback is a `failure`'s: the newest must be `pending` or `failure`, else it posts
+reads of `77dceb4`, finding 1, and of `3677fe0`, finding 1). Only a call at the hold's
+origin takes it as its own (*Held* (iii)): a copy of the clone at another path or on
+another machine carries the hold with the original's origin and stops, as a receipt made
+elsewhere is not this clone's. A hold without a valid `id` or a full origin has no
+`<place>` and posts its `pending` with no `target_url` (*Limits of the hold*, (L7)). Its readback is a `failure`'s: the newest must be `pending` or `failure`, else it posts
 again, three posts at most, then `unconfirmed`.
 `published`: the status is confirmed on the server, and it names the base of the call.
 `ungoverned`: R is not governed, no `success` was posted, and `reason` says what was read
@@ -793,7 +840,8 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 | `held-drops-questions` | `held` names none of the questions the walk with the marks and holds did not get answered. (`held-asks`: G, covered by its twin H's full review, which a stopped `withdraw H` holds, and by an integration read after the hold, whose merge needs a blob taken out of the clone.) |
 | `released-by-text` | A whole `withdraw` takes the heads whose `pending` its own hold put by the description alone (the rule at `65a2f3b`): with no hold of the commit in this clone, it releases a head another clone's hold of the same commit holds up. (`cross-clone-release`: dev's stopped `withdraw U` puts its hold's `pending` on G; a second clone, which never held U, runs `withdraw U` whole and must leave G alone.) |
 | `released-by-commit` | A whole `withdraw` takes as its own the heads whose `pending` names its commit's withdrawal while it ends a hold of that commit in this clone. It matches on the description alone, not on the hold's `id` in the `target_url` (the rule at `77dceb4`). A second clone that holds the same commit then releases a head another clone's hold holds up. (`both-clones-hold`: dev's and B's stopped `withdraw U` each leave a hold of U. B's whole `withdraw U` must leave G alone, whose `pending` names dev's hold's id.) |
-| `hold-url-by-file-id` | A hold's `pending` names the hold file's `id` in its `target_url`, not the clone's place (the rule at `3677fe0`). A copy of a clone carries the hold file and its `id`, so the copy's whole `withdraw` takes the original's `pending` as its own and releases a head the original's hold still holds up. (`copy-clone-hold`: dev's stopped `withdraw U` puts its hold's `pending` on G, and dev's clone is copied to another path. The copy's whole `withdraw U` must leave G alone.) |
+| `hold-url-by-file-id` | A hold's `pending` names the hold file's `id` in its `target_url`, not the place from its `id` and `origin` (the rule at `3677fe0`), so the link of every `pending` of the hold is not section 4's. (`copy-clone-hold`: dev's stopped `withdraw U` puts its hold's `pending` on G with a link that names no place.) |
+| `hold-ended-off-origin` | Any whole `withdraw` ends the hold of its commit and takes its `pending`s as its own, and a hold's place is computed in the calling clone (the rule at `a7ca8af`). The same directory used under a second machine label believes none of the reviews, marks nothing and ends the hold, and the first label's `publish` then takes a false `success`. (`second-label-hold`, the reader's W4: dev's stopped `withdraw H` holds H2's review. Under a second label, `withdraw H` must stop, `incomplete` with the cure naming dev's origin, and leave the hold standing. Back on the first label, `publish H2` answers `held`.) |
 
 ## 7. Running
 

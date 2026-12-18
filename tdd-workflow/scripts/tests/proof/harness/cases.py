@@ -2964,9 +2964,10 @@ def copy_clone_hold(w, *, other_machine=False):
     reader's probe F, `copied_clone_hold.py`): dev's stopped `withdraw U` puts its hold's
     `pending` on G, which dev's review covers. The clone is copied with its hold file, the
     hold's `id` included (*Made*: an ordinary move of the world), to another path, or to
-    the same path on another machine. The copy's whole `withdraw U` believes none of dev's
-    reviews, yet G's `pending` names dev's place, not the copy's: it leaves G alone. Back
-    in dev, `publish G` answers `held`, and dev's own whole `withdraw U` judges G."""
+    the same path on another machine. The copy is not the hold's origin (INTERFACE e83): its
+    `withdraw U` stops, `incomplete` with the cure naming dev's place, ends no hold and
+    leaves G alone. Back in dev, `publish G` answers `held`, and dev's own whole
+    `withdraw U` judges G."""
     g = w.change(w.base, "G", {"g": "gee"})
     w.review(g)
     w.publish(g)
@@ -2999,6 +3000,59 @@ FIX10_PASS = {"copy-clone-hold": copy_clone_hold,
               "copy-machine-hold": lambda w: copy_clone_hold(w, other_machine=True)}
 
 
+def second_label_hold(w):
+    """Section 1, Held (iii), at the hold's origin (the routes read of a7ca8af, W4): dev
+    reviews H and publishes it, then H2 as a delta on H's review. dev's `withdraw H` is
+    stopped by the server: its hold, written on `desktop`, puts its `pending` on H2. The
+    same directory is then used under a second machine label: its `withdraw H` believes
+    none of the reviews and is not at the hold's origin, so it stops, `incomplete` with
+    the cure naming the origin, and the hold stands. Back on `desktop`, `publish H2`
+    answers `held`, never `published`; dev's whole `withdraw H` marks, fails H2 and ends
+    the hold."""
+    h = w.change(w.base, "H", {"h": "aitch"})
+    first = w.review(h)
+    w.publish(h)
+    h2 = w.change(h, "H2", {"later": "later"})
+    w.review(h2, after=first)
+    w.publish(h2)
+    w.server.arm("statuses", 1, after_post=True)
+    w.withdraw(h)
+    if not w.holds(w.dev).get(h):
+        raise RuntimeError("second-label-hold: the stopped withdraw H left no hold")
+    label = w.machines[w.dev]
+    w.machines[w.dev] = "laptop"
+    w.mark("copy-machine")
+    w.withdraw(h)
+    w.machines[w.dev] = label
+    w.publish(h2, pull=False)
+    w.withdraw(h)
+    w.publish(h2, pull=False)
+
+
+def moved_clone_hold(w):
+    """Section 1, Held (iii), at the hold's origin (the routes read of a7ca8af, row 4): dev's
+    stopped `withdraw U` puts its hold's `pending` on G. The clone is moved while the hold
+    stands: from its new path the reviews are not this clone's and the hold's origin is
+    not its place, so `withdraw U` there stops, `incomplete` with the cure naming the old
+    path, and ends no hold. Moved back, `publish G` answers `held`, and dev's whole
+    `withdraw U` judges G."""
+    g = w.change(w.base, "G", {"g": "gee"})
+    w.review(g)
+    w.publish(g)
+    u = stopped_by_server(w, "U", w.base, {"u": "you"})
+    moved = w.root / "moved"
+    w.dev.rename(moved)
+    w.register(moved, machine=w.machines[w.dev])
+    w.withdraw(u, repo=moved)
+    moved.rename(w.dev)
+    w.publish(g, pull=False)
+    w.withdraw(u)
+    w.publish(g, pull=False)
+
+
+FIX11_PASS = {"second-label-hold": second_label_hold, "moved-clone-hold": moved_clone_hold}
+
+
 OBJECTS_PASS = {f"objects-{where}-{direction}": (
     lambda w, hook=hook, direction=direction: moved_inside(w, hook, direction))
     for where, hook in (("git", "merge-tree"), ("request", "request"))
@@ -3017,6 +3071,7 @@ CASES = {
     **ADDITIONS, **THIRD_PASS, **FOURTH_PASS, **FIFTH_PASS, **SIXTH_PASS, **SEVENTH_PASS,
     **EIGHTH_PASS, **NINTH_PASS, **FIX2_PASS, **FIX3_PASS, **FIX4_PASS, **FIX5_PASS,
     **FIX6_PASS, **HOLD_PASS, **OBJECTS_PASS, **FIX7_PASS, **FIX8_PASS, **FIX10_PASS,
+    **FIX11_PASS,
     "shallow-side": lambda w: shallow_side(w, False),
     "shallow-side-whole": lambda w: shallow_side(w, True),
 }

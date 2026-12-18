@@ -1147,7 +1147,7 @@ class World:
         actor = self.server.actor
         branch_head = bool(self.server.branches(head))
         tells = not missing and self.tells_several(repo, head)
-        holds_before = self.hold_urls(repo, self.holds(repo))
+        holds_before = self.hold_urls(self.holds(repo))
         answer = self.ask("publish", repo, head, self.server, machine=machine)
         if answer["outcome"] == "busy":
             # Judged in `ask`: it read, posted and wrote nothing, so nothing more holds of it.
@@ -1184,7 +1184,7 @@ class World:
                      f"its walk with the marks and holds is not whole, or cannot tell it",
                      "keeps-stop")
         self.pendings(repo, "publish", head, events, actor,
-                      {**holds_before, **self.hold_urls(repo, self.holds(repo))},
+                      {**holds_before, **self.hold_urls(self.holds(repo))},
                       blind={head} if blind else set())
         self.cannot_tell(repo, head, answer, events, actor, before, first, observed, blind, base)
         if answer["outcome"] == "refused" and posts_of(events, actor):
@@ -1992,9 +1992,11 @@ class World:
         return found
 
     @staticmethod
-    def hold_ids(holds):
-        """Section 2 (INTERFACE e79): each hold's `id` (16 hex digits), by commit, from its
-        file as bytes or as read; None where the file names none."""
+    def hold_fields(holds):
+        """Section 2 (INTERFACE e83): each hold's `id` (16 hex digits) and `origin`
+        (machine label, real common git directory), by commit, from its file as bytes or as
+        read; None for either where the file names none (an origin without a label is no
+        full origin)."""
         found = {}
         for commit, data in holds.items():
             if isinstance(data, (bytes, str)):
@@ -2002,21 +2004,38 @@ class World:
                     data = json.loads(data)
                 except ValueError:
                     data = None
-            hold_id = data.get("id") if isinstance(data, dict) else None
-            found[commit] = (hold_id if isinstance(hold_id, str)
-                             and re.fullmatch(r"[0-9a-f]{16}", hold_id) else None)
+            data = data if isinstance(data, dict) else {}
+            hold_id, origin = data.get("id"), data.get("origin")
+            origin = origin if isinstance(origin, dict) else {}
+            machine, path = origin.get("machine"), origin.get("git_dir")
+            found[commit] = (
+                hold_id if isinstance(hold_id, str) and re.fullmatch(r"[0-9a-f]{16}", hold_id)
+                else None,
+                (machine, path) if isinstance(machine, str) and machine
+                and isinstance(path, str) and path else None)
         return found
 
-    def hold_urls(self, repo, holds):
-        """Section 4 (INTERFACE e81): the `target_url` of each hold's `pending` as a call in
-        `repo` posts it, by commit: the hold's place computed in the clone the call runs in,
-        its machine and the real path of its common git directory (`place`), so that a copy
-        of the clone, at another path or on another machine, posts and owns another. None
-        where the hold names no id."""
-        machine, git_dir_path = self.place(repo)
-        return {commit: None if hold_id is None else hold_url(
-                    self.server.name, commit, hold_place(hold_id, machine, git_dir_path))
-                for commit, hold_id in self.hold_ids(holds).items()}
+    @classmethod
+    def hold_ids(cls, holds):
+        """Each hold's `id`, by commit; None where the file names none."""
+        return {commit: hold_id for commit, (hold_id, _) in cls.hold_fields(holds).items()}
+
+    def hold_urls(self, holds):
+        """Section 4 (INTERFACE e83): the `target_url` of each hold's `pending`, by commit:
+        the hold's place from its file, its `id` and its `origin`, so every `pending` of one
+        hold carries one URL wherever it was posted. None where the hold has no valid id or
+        no full origin (*Limits of the hold*, L7)."""
+        return {commit: hold_url(self.server.name, commit, hold_place(hold_id, *origin))
+                if hold_id and origin else None
+                for commit, (hold_id, origin) in self.hold_fields(holds).items()}
+
+    def at_origin(self, repo, holds, commit):
+        """Section 1, Held (iii) (INTERFACE e83, e84 L4): whether the hold of `commit` among
+        `holds` was written at this call's place, its machine label and the real path of its
+        common git directory (`place`), as a receipt's `origin`, and names its `id`; a hold
+        without a valid id or a full origin is at none: every `withdraw` stops on it."""
+        hold_id, origin = self.hold_fields(holds).get(commit, (None, None))
+        return hold_id is not None and origin is not None and origin == self.place(repo)
 
     @staticmethod
     def is_hold_status(status, commit, url):
@@ -2357,8 +2376,7 @@ class World:
                                         holds_before,
                                         independent)
         self.pendings(repo, "withdraw", head, events, actor,
-                      {**self.hold_urls(repo, holds_before),
-                       **self.hold_urls(repo, self.holds(repo))},
+                      {**self.hold_urls(holds_before), **self.hold_urls(self.holds(repo))},
                       blind=blind)
         self.outcomes.append(("withdraw", repo.name, head, answer["outcome"],
                               *(tuple(answer.get(key) or ())
@@ -2535,7 +2553,8 @@ class World:
         if answer["outcome"] == "raised":
             return set(), set()
         held, leaves = self.held(repo), self.stands(repo)
-        own = self.hold_urls(repo, before).get(head)
+        own = (self.hold_urls(before).get(head) if self.at_origin(repo, before, head)
+               else None)
         as_read = self.held_as_read(repo, before) if own else set()
         found, blind, asking = set(), set(), set()
         for pull in self.server.open():
@@ -2608,7 +2627,14 @@ class World:
             self.red(f"withdraw {head[:10]} ({outcome}) in {name} {why}", "held")
 
         stopped = self.stopped_by_server(events, actor, head)
-        whole = not stopped and outcome != "incomplete" and needed <= self.markers(repo)
+        # Held (iii) (INTERFACE e83, e84): a hold of the commit written at another origin
+        # (a copy, a move, another machine label on one directory), or naming no id or no
+        # full origin, is a question this clone cannot answer. The call stops there: it ends no hold and owns none of its
+        # `pending`s (the routes read of a7ca8af, W4).
+        foreign = head in before and head not in inner and not self.at_origin(repo, before,
+                                                                               head)
+        whole = (not stopped and not foreign and outcome != "incomplete"
+                 and needed <= self.markers(repo))
         for commit_id, data in before.items():
             if commit_id in inner:
                 continue
@@ -2637,18 +2663,41 @@ class World:
                     data = json.loads(after[commit_id])
                 except ValueError:
                     data = None
-                fields = {"commit", "reason", "at", "reviews", "unanswered"}
+                fields = {"commit", "id", "origin", "reason", "at", "reviews", "unanswered"}
+                machine, path = self.place(repo)
                 if not isinstance(data, dict) or not fields <= data.keys():
                     red(f"wrote a hold without the fields {sorted(fields)}")
+                elif data["origin"] != {"machine": machine, "git_dir": path}:
+                    red(f"wrote a hold of origin {data['origin']!r}, where the call ran on "
+                        f"{machine!r} in {path!r}")
                 elif data["commit"] != head or set(data["reviews"] or ()) != receipts:
                     red(f"wrote a hold of {str(data['commit'])[:10]} listing "
                         f"{sorted(data['reviews'] or ())}, where the receipts there are "
                         f"{sorted(receipts)}")
         stands = head in after
         failed = any(e.action == "unread" and e.actor == actor for e in events)
+        if foreign:
+            self.mark("hold-foreign")
+            try:
+                origin = json.loads(before[head]).get("origin")
+            except (ValueError, AttributeError):
+                origin = None
+            origin = origin if isinstance(origin, dict) else {}
+            machine, path = origin.get("machine"), origin.get("git_dir")
+            # e84 (L5): `unknown` for each part of the origin the hold file does not hold.
+            cure = (f"run withdraw {head} in {path if isinstance(path, str) and path else 'unknown'}"
+                    f" on machine {machine if isinstance(machine, str) and machine else 'unknown'}")
+            if outcome == "withdrawn":
+                red(f"where its hold was written at another origin ({machine!r}, {path!r}) or "
+                    "names no id: that call stops, incomplete")
+            elif outcome in ("incomplete", "unread", "unconfirmed") and not any(
+                    isinstance(q, dict) and q.get("cure") == cure
+                    for q in answer.get("unanswered") or ()):
+                red(f"where its hold was written at another origin or names no id, and named "
+                    f"no question with the cure {cure!r}")
         if outcome == "incomplete":
             self.mark("withdraw-incomplete")
-            if not failed and not self.unanswerable(repo, head):
+            if not failed and not foreign and not self.unanswerable(repo, head):
                 self.red(f"withdraw {head[:10]} answered incomplete, yet {name} holds every "
                          "object R reaches from it and every request was answered",
                          "what-is-refused")
@@ -2740,8 +2789,9 @@ class World:
         held = {rid for d in standing.values() if d
                 for rid in d.get("reviews") or () if isinstance(rid, str)}
         as_read = self.held_as_read(repo, before)
-        own = self.hold_urls(repo, before).get(head)
-        urls = self.hold_urls(repo, standing)
+        own = (self.hold_urls(before).get(head) if self.at_origin(repo, before, head)
+               else None)
+        urls = self.hold_urls(standing)
         oldest = min(standing, default=None,
                      key=lambda c: ((standing[c] or {}).get("at") or "", c))
         due = set()

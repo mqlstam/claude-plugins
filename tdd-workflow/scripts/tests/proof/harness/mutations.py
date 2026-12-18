@@ -67,13 +67,18 @@ _EVERY_WAY = ('    cov = _covers_at(sandbox, _as_if_unmarked(receipts), commit, 
               'every=True)\n')
 # `withdraw`'s hold: written by a stopped call before its marks; a whole call takes its own
 # out of the holds it judges after them, and unlinks it as its last write (since b6bc1ed).
-_HOLD_WRITTEN = ('        if stopped:\n'
-                 '            written = {"commit": commit, "id": secrets.token_hex(8), "reason": '
-                 'reason, "at": _now_utc(),\n'
-                 '                       "reviews": held_reviews, "unanswered": unanswered}\n'
+_HOLD_WRITTEN = ('        if stopped and own_hold is None:\n'
+                 '            written = {"commit": commit, "id": secrets.token_hex(8), "origin": '
+                 'dict(here), "reason": reason,\n'
+                 '                       "at": _now_utc(), "reviews": held_reviews, "unanswered": '
+                 'unanswered}\n'
                  '            _write_marker(hold_path, written)\n'
-                 '            if own_hold is None:\n'
-                 '                holds.append(written)\n')
+                 '            holds.append(written)\n')
+# Whether `withdraw` stops (5355ac7: a hold of the commit standing here is a reason too).
+_STOPPED = '        stopped = bool(unanswered) and (bool(held_reviews) or own_hold is not None)\n'
+# Where a stopped `withdraw` answers.
+_STOP_REPLY = ('    if stopped:\n'
+               '        cure = _hold_origin_cure(own_hold) if off_origin else hold_cure(commit)\n')
 _MARKS_COMMENT = ('        # Every receipt this withdrawal marks, its markers written by an earlier '
                   'run of it\n'
                   '        # included; only a missing marker is written.\n')
@@ -94,10 +99,8 @@ _CORRECTION_POSTED = ('    return _put_over_success(\n'
                       '    )\n')
 # A whole `withdraw` takes a head as its own by the URL of the hold it read (INTERFACE e79):
 # where it ends that hold, the hold's URL; the match on the head's newest status.
-_OWN_URL = ('            own_url = (\n'
-            '                hold_target_url(repo, own_hold, resolved_machine, common_dir) if ends_hold '
-            'and repo and own_hold else None\n'
-            '            )\n')
+_OWN_URL = ('            own_url = hold_target_url(repo, own_hold) if ends_hold and repo and own_hold '
+            'else None\n')
 _OWN_BY_URL = ('                elif state == "pending" and own_url and '
                '(_newest_verdict_status(read or []) or {}).get(\n'
                '                    "target_url"\n'
@@ -1006,18 +1009,13 @@ MUTATIONS.update({
     ],
     # A stopped `withdraw` writes a note of where it stopped and no hold (ce4f598).
     "stop-says-only": [
-        ('        stopped = bool(unanswered) and bool(held_reviews)\n',
+        (_STOPPED,
          '        stopped = False\n'
          '        base_notes.extend(f"not judged: {part}" for part in unanswered)\n'),
     ],
     # A `withdraw` that judged nothing (no base judged at) answers `withdrawn`.
     "stop-answers-withdrawn": [
-        ('    if stopped:\n'
-         '        return reply(\n'
-         '            "incomplete",\n',
-         '    if stopped and judged_at:\n'
-         '        return reply(\n'
-         '            "incomplete",\n'),
+        (_STOP_REPLY, _STOP_REPLY.replace("if stopped:", "if stopped and judged_at:")),
     ],
     # A failed ancestry check reads as "not an ancestor", and a commit the clone lacks is under
     # no commit, whether or not the clone's history of it is whole.
@@ -1059,12 +1057,11 @@ MUTATIONS.update({
     ],
     # The hold lists only the reviews that end on the commit's tree.
     "hold-on-the-judged-part": [
-        ('        stopped = bool(unanswered) and bool(held_reviews)\n',
+        (_STOPPED,
          '        held_reviews = sorted(\n'
          '            rid for rid, r in receipts.items() if in_clone and r.tree == '
          'sandbox.tree_of(commit)\n'
-         '        )\n'
-         '        stopped = bool(unanswered) and bool(held_reviews)\n'),
+         '        )\n' + _STOPPED),
     ],
     # A stopped call gives no `pending` to the heads a hold may hold up: they are kept.
     "held-heads-kept": [
@@ -1131,12 +1128,8 @@ MUTATIONS.update({
     # A `withdraw` that judged nothing of a commit this clone holds answers `withdrawn`
     # (mo-shallow-then-whole-one-date).
     "judged-nothing-here-withdrawn": [
-        ('    if stopped:\n'
-         '        return reply(\n'
-         '            "incomplete",\n',
-         '    if stopped and (marked_written or not in_clone):\n'
-         '        return reply(\n'
-         '            "incomplete",\n'),
+        (_STOP_REPLY,
+         _STOP_REPLY.replace("if stopped:", "if stopped and (marked_written or not in_clone):")),
     ],
     # Cannot tell is `pending` (INTERFACE section 1): a claim covered as if nothing were
     # marked, whose judgement with the marks git did not answer, is read as false.
@@ -1254,12 +1247,34 @@ MUTATIONS.update({
         (_OWN_URL, "            own_url = _pending_description(commit) if ends_hold else None\n"),
         (_OWN_BY_URL, _OWN_BY_TEXT),
     ],
-    # A hold's URL names the hold file's `id` alone, not the clone's place (the rule at
-    # 3677fe0; the read of 3677fe0, finding 1): a copy of the clone carries the same id.
+    # A hold's URL names the hold file's `id` alone, not the place from its `id` and its
+    # `origin` (the rule at 3677fe0): the link of every `pending` of the hold is not section
+    # 4's. Since e83 ownership is decided at the hold's origin, so this breaks the link form.
     "hold-url-by-file-id": [
-        ('    lines = "\\n".join((hold["id"], machine, os.path.realpath(str(common_dir))))\n'
-         '    place = hashlib.sha256(lines.encode("utf-8")).hexdigest()[:HOLD_PLACE_DIGITS]\n',
+        ('    lines = b"\\n".join(\n'
+         '        (hold["id"].encode("utf-8"), origin["machine"].encode("utf-8"), '
+         'os.fsencode(origin["git_dir"]))\n'
+         '    )\n'
+         '    place = hashlib.sha256(lines).hexdigest()[:HOLD_PLACE_DIGITS]\n',
          '    place = hold["id"]\n'),
+    ],
+    # Any whole `withdraw` ends the hold of its commit and owns its `pending`s, and a hold's
+    # place is computed in the calling clone (the rule at a7ca8af; the routes read of
+    # a7ca8af, W4): every hold read is taken as written where the call runs.
+    "hold-ended-off-origin": [
+        ('    here = {"machine": resolved_machine, "git_dir": os.path.realpath(str(common_dir))}\n',
+         '    here = {"machine": resolved_machine, "git_dir": os.path.realpath(str(common_dir))}\n'
+         '    for h in holds:\n'
+         '        h["origin"] = dict(here)\n'),
+        ('    holds = _read_holds(common_dir / "verify-reviews")\n'
+         '\n'
+         '    # Step 1: the default branch',
+         '    holds = _read_holds(common_dir / "verify-reviews")\n'
+         '    for h in holds:\n'
+         '        h["origin"] = {"machine": resolved_machine, "git_dir": '
+         'os.path.realpath(str(common_dir))}\n'
+         '\n'
+         '    # Step 1: the default branch'),
     ],
     # A refusal of `publish` drops what git did not answer on its cure's walk (F9).
     "cure-drops-questions": [
@@ -1455,7 +1470,8 @@ WITNESSES = {
     "released-not-told": (("hold-ends-untold-parent", "held"),),
     "released-by-text": (("cross-clone-release", "held"),),
     "released-by-commit": (("both-clones-hold", "held"),),
-    "hold-url-by-file-id": (("copy-clone-hold", "held"),),
+    "hold-url-by-file-id": (("copy-clone-hold", "never-silent"),),
+    "hold-ended-off-origin": (("second-label-hold", "held"),),
     "busy-posts": (("withdraw-inside-publish", "lock"),
                    ("rd4-second-withdraw-stale", "lock"),
                    ("mo-race", "lock")),

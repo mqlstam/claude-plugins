@@ -1008,8 +1008,8 @@ its `at`, then its commit, as the rule orders them); one another hold holds up g
 included, so the id alone does not say which clone's hold put a `pending`. The URL names
 the hold's place: the first 16 hex digits of the SHA-256 of the hold's `id`, the machine
 label and the real path of the clone's common git directory, joined by newlines
-(`oracle.hold_place`), computed for the clone the call runs in from `World.place`, the
-same machine and path a receipt's `origin` names (`World.hold_urls`). Every check of a
+(`oracle.hold_place`). Since e83 the machine and the path are the hold's `origin`, read
+from its file (below). Every check of a
 hold's `pending` (`pendings`, `blind_heads`, `released_heads`) compares with that URL, so
 a copy at another path or on another machine never owns the original's `pending`
 (`copy-clone-hold` and `copy-machine-hold`, the reader's probe F; the mutation
@@ -1021,3 +1021,21 @@ carry the `pending` of a hold that holds it up: one that lists a review of a way
 the head with the marks (`covering`), or one whose file cannot be read, which holds every
 review. The `pending` of a standing hold that holds the head up on no way is red.
 
+## Added for the routes read of a7ca8af (INTERFACE e83)
+
+**A hold has an origin.** A stopped call writes into its hold `origin`, `{machine, git_dir}`:
+the call's machine label and the real path of its common git directory, the pair
+`World.place` gives a receipt (`judge_holds` reds a hold written with any other). The
+hold's place, and so the URL of every `pending` it posts wherever it is posted, comes from
+the file: its `id` and its origin, as bytes, the path through `os.fsencode`
+(`oracle.hold_place`, `World.hold_urls`). A hold without a valid `id` or a full origin has
+no URL.
+
+**Only a call at the origin ends a hold or owns its `pending`s.** A `withdraw` of the
+commit where its hold stands with another origin (`World.at_origin`: a copy, a move,
+another machine label on one directory), or names no valid `id` or no full origin, stops. It never answers `withdrawn`, ends no hold
+(`judge_holds`: not whole), owns none of its `pending`s (`blind_heads` and
+`released_heads` match no own URL, so any released post is red), and names among its
+questions the cure `run withdraw <commit> in <git_dir> on machine <machine>` with the
+hold's origin, `unknown` for each part its file does not hold (e84). Its `incomplete` needs no other unanswered question (`second-label-hold`,
+the reader's W4; `moved-clone-hold`; the copy cases; the mutation `hold-ended-off-origin`).

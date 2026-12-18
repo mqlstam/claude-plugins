@@ -1,6 +1,7 @@
 """Evidence from the diffs shown, independent of how a status was obtained."""
 
 import hashlib
+import os
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Optional
@@ -107,10 +108,11 @@ def hold_cure(commit):
 
 
 def hold_place(hold_id, machine, git_dir):
-    """Section 4 (INTERFACE e81): a hold's place, the first 16 hex digits of the SHA-256 of
-    the hold's `id`, the machine label and the real path of the clone's common git
-    directory, one per line: what a receipt's `origin` names a clone by, with the hold."""
-    return hashlib.sha256("\n".join((hold_id, machine, git_dir)).encode()).hexdigest()[:16]
+    """Section 4 (INTERFACE e83): a hold's place, the first 16 hex digits of the SHA-256 of
+    the hold's `id`, its origin's machine label and its origin's `git_dir`, one per line, as
+    bytes: the id and the label in UTF-8, the path as the file system's bytes."""
+    data = b"\n".join((hold_id.encode("utf-8"), machine.encode("utf-8"), os.fsencode(git_dir)))
+    return hashlib.sha256(data).hexdigest()[:16]
 
 
 def hold_url(full_name, commit, place):
