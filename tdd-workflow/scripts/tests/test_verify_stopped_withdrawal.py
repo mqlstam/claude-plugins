@@ -66,6 +66,12 @@ def _hold(w: World, commit: str, repo: Path | None = None) -> dict | None:
     return json.loads(path.read_text()) if path.exists() else None
 
 
+def _hold_url(w: World, hold: dict) -> str:
+    """The `target_url` a hold's `pending` carries: its commit and its id (INTERFACE.md
+    section 4)."""
+    return f"https://github.com/{w.server.full_name()}/commit/{hold['commit']}#verify-hold-{hold['id']}"
+
+
 def _base_now(w: World, head: str) -> str | None:
     bases = hgit(w.remote, "merge-base", "--all", w.server.tip, head).split()
     return bases[0] if len(bases) == 1 else None
@@ -746,6 +752,31 @@ class HoldIsNeverSilentTest(unittest.TestCase):
 
         _run_world(build)
 
+    def test_publish_puts_the_holds_id_on_its_pending(self):
+        """`publish` over a `success` on a commit whose cover needs a held review answers
+        `held` and puts the hold's `pending`, its `target_url` naming the hold's commit and
+        id: which clone's hold put it (INTERFACE.md section 4; the read of 77dceb4, finding
+        1)."""
+
+        def build(w: World):
+            g = w.change(w.base, "G", {"g": "publish-hold-id-g"})
+            w.review(g)
+            self.assertEqual(_publish(w, g)["outcome"], "published")
+            u = w.change(w.base, "U", {"u": "publish-hold-id-u"})
+            w.send(u)
+            w.server.arm("statuses", 1, after_post=True)
+            self.assertEqual(_withdraw(w, u)["outcome"], "unread")
+            one = hgit(w.remote, "merge-base", w.server.tip, g).strip()
+            w.server.put(g, "success", "published elsewhere",
+                         f"https://github.com/{w.server.full_name()}/compare/{one}...{g}")
+            answer = vs.publish(str(w.dev), g, w.server, machine="desktop")
+            self.assertEqual(answer["outcome"], "held", answer["reason"])
+            newest = w.server.newest(g)
+            self.assertEqual((newest["state"], newest["description"], newest["target_url"]),
+                             ("pending", vv._pending_description(u), _hold_url(w, _hold(w, u))))
+
+        w = _run_world(build)
+        self.assertEqual([str(red) for red in w.problems], [])
 
 class AFinishedHoldsPendingTest(unittest.TestCase):
     """*Held* (iii): the `pending` a hold put on a head outlives the hold only where this
@@ -802,6 +833,7 @@ class AFinishedHoldsPendingTest(unittest.TestCase):
             whole = _withdraw(w, k1)
             self.assertEqual((whole["outcome"], whole["pending"], whole["released"]), ("withdrawn", [g], []), whole)
             self.assertEqual(w.server.newest(g)["description"], vv._pending_description(k2))
+            self.assertEqual(w.server.newest(g)["target_url"], _hold_url(w, _hold(w, k2)))
 
         w = _run_world(build)
         self.assertEqual([str(red) for red in w.problems], [])
@@ -838,6 +870,46 @@ class AFinishedHoldsPendingTest(unittest.TestCase):
         w = _run_world(build)
         self.assertEqual([str(red) for red in w.problems], [])
 
+    def test_a_hold_of_the_same_commit_in_another_clone_is_not_this_calls(self):
+        """dev and B each hold U. dev's stopped call put its hold's `pending` on G; B's
+        whole call reads its own hold of U, but G's `target_url` names the id of dev's hold:
+        the description is the same, and B releases nothing. G keeps dev's `pending` and URL
+        while dev's hold stands, until dev's own whole call judges it (the read of 77dceb4,
+        finding 1)."""
+
+        def build(w: World):
+            g = w.change(w.base, "G", {"g": "both-holds-g"})
+            w.review(g)
+            self.assertEqual(_publish(w, g)["outcome"], "published")
+            b = w.clone()
+            k = w.change(w.base, "K", {"k": "both-holds-k"}, repo=b)
+            w.review(k, repo=b)
+            u = w.change(w.base, "U", {"u": "both-holds-u"})
+            w.send(u)
+            w.server.arm("statuses", 1, after_post=True)
+            self.assertEqual(_withdraw(w, u)["outcome"], "unread")
+            dev_hold = _hold(w, u)
+            self.assertRegex(dev_hold["id"], r"^[0-9a-f]{16}$")
+            on_g = w.server.newest(g)
+            self.assertEqual((on_g["description"], on_g["target_url"]),
+                             (vv._pending_description(u), _hold_url(w, dev_hold)))
+            for oid in (u, g):
+                hgit(b, "fetch", "-q", "origin", oid)
+            w.server.arm("statuses", 1, after_post=True)
+            self.assertEqual(_withdraw(w, u, b)["outcome"], "unread")
+            self.assertNotEqual(_hold(w, u, b)["id"], dev_hold["id"])
+            in_b = _withdraw(w, u, b)
+            self.assertEqual((in_b["outcome"], in_b["released"], in_b["pending"]), ("withdrawn", [], []), in_b)
+            self.assertIsNone(_hold(w, u, b))
+            self.assertEqual(w.server.newest(g), on_g)
+            self.assertEqual(_hold(w, u), dev_hold)
+            whole = _withdraw(w, u)
+            self.assertEqual((whole["outcome"], whole["republish"], whole["released"]), ("withdrawn", [g], []), whole)
+            self.assertIsNone(_hold(w, u))
+
+        w = _run_world(build)
+        self.assertEqual([str(red) for red in w.problems], [])
+
     def test_the_hold_ends_only_once_every_correction_is_confirmed(self):
         """The whole `withdraw H` is cut at its release of Y: H's hold stands, the answer
         names it and the post, and Y keeps the hold's `pending`. Run again, the call finds
@@ -856,6 +928,8 @@ class AFinishedHoldsPendingTest(unittest.TestCase):
             hgit(w.dev, "fetch", "-q", "origin", f"refs/world/{y}:refs/world/{y}")
             w.cut_history(w.dev, s2)
             self.assertEqual(_withdraw(w, h)["outcome"], "incomplete")
+            first = _hold(w, h)
+            self.assertEqual(w.server.newest(y)["target_url"], _hold_url(w, first))
             w.restore_history(w.dev)
             # The second POST: the first is the named commit's `failure`.
             w.server.arm("post_status", 2, "unrecorded")
@@ -864,8 +938,10 @@ class AFinishedHoldsPendingTest(unittest.TestCase):
             self.assertEqual([hold["commit"] for hold in cut["holds"]], [h])
             self.assertIn(f"post_status(pending) failed for {y[:12]}", cut["reason"])
             self.assertTrue(cut["unanswered"], cut)
-            self.assertIsNotNone(_hold(w, h))
+            # The run after the cut reads the same hold, with the same id.
+            self.assertEqual(_hold(w, h), first)
             self.assertEqual(w.server.newest(y)["description"], vv._pending_description(h))
+            self.assertEqual(w.server.newest(y)["target_url"], _hold_url(w, first))
             whole = _withdraw(w, h)
             self.assertEqual((whole["outcome"], whole["released"], whole["holds"]), ("withdrawn", [y], []), whole)
             self.assertIsNone(_hold(w, h))
@@ -906,6 +982,7 @@ class AFinishedHoldsPendingTest(unittest.TestCase):
             whole = _withdraw(w, u)
             self.assertEqual((whole["outcome"], whole["pending"], whole["released"]), ("withdrawn", [g], []), whole)
             self.assertEqual(w.server.newest(g)["description"], vv._pending_description(x))
+            self.assertEqual(w.server.newest(g)["target_url"], _hold_url(w, _hold(w, x)))
             asked = [q for q in whole["unanswered"] if q["question"].startswith(f"at open head {g[:12]}")]
             self.assertTrue(asked, whole["unanswered"])
             self.assertTrue(any("merge" in q["question"] for q in asked), asked)

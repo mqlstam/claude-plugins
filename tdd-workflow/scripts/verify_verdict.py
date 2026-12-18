@@ -29,6 +29,7 @@ import json
 import http.client
 import os
 import re
+import secrets
 import socket
 import stat
 import sys
@@ -1399,6 +1400,20 @@ def _pending_description(commit: str) -> str:
     return f"withdrawal of {c12} incomplete: fetch the history, run withdraw {c12} again, then publish"
 
 
+# A hold's id: 64 random bits, which no two holds (of one clone or of two) share in any
+# number of holds a repository sees.
+HOLD_ID = re.compile(r"[0-9a-f]{16}")
+
+
+def hold_target_url(repo: str, hold: dict) -> str | None:
+    """The `target_url` of every `pending` a hold posts (INTERFACE.md section 4): its commit
+    and its id, the one thing that says which clone's hold put it, since two clones may
+    each hold one commit and post as one identity. None for a hold file that names no id."""
+    if not hold.get("id"):
+        return None
+    return f"https://github.com/{repo}/commit/{hold['commit']}#verify-hold-{hold['id']}"
+
+
 def _released_description(commit: str, head: str) -> str:
     """The `pending` a whole withdrawal of `commit` puts over its own hold's on a head that is
     not this clone's to judge (INTERFACE.md section 1, *Held* (iii))."""
@@ -1413,9 +1428,9 @@ def _receipt_ids(reviews_dir: Path) -> list[str]:
 
 
 def _read_holds(reviews_dir: Path) -> list[dict]:
-    """The standing holds, oldest first: each hold file as `{commit, reason, at, reviews,
-    unanswered}`. A hold file that cannot be read holds every review the directory has now:
-    a hold is never read as gone."""
+    """The standing holds, oldest first: each hold file as `{commit, id, reason, at, reviews,
+    unanswered}` (`id` empty where the file names none). A hold file that cannot be read
+    holds every review the directory has now: a hold is never read as gone."""
     if not reviews_dir.is_dir():
         return []
     holds: list[dict] = []
@@ -1427,8 +1442,10 @@ def _read_holds(reviews_dir: Path) -> list[dict]:
             isinstance(rid, str) for rid in reviews
         ):
             data = {"reason": "an unreadable hold file", "reviews": _receipt_ids(reviews_dir)}
+        hold_id = data.get("id")
         holds.append({
             "commit": commit,
+            "id": hold_id if isinstance(hold_id, str) and HOLD_ID.fullmatch(hold_id) else "",
             "reason": data.get("reason") if isinstance(data.get("reason"), str) else "",
             "at": data.get("at") if isinstance(data.get("at"), str) else "",
             "reviews": list(data["reviews"]),
@@ -2516,12 +2533,14 @@ def _put_over_success(
     open_head_prs: tuple[dict, ...],
     posted_before: bool,
     unanswered: tuple[dict, ...] = (),
+    hold_url: str | None = None,
 ) -> _PublishResult:
     """Put a withdrawal's `failure`, or a hold's or a recovery's `pending`, over a `success`
     (landing-v2.md §5 steps 3, 4 and 6, §8) and read it back once: `confirmed` when it is the
     newest (`withdrawn` when a `failure` is). A `failure` the readback shows under the call's
     `pending` is final (*Final*) and is put back over it. `posted_before`: this call's own
-    `success` was recorded already (step 6), so `posted` holds whatever happens here."""
+    `success` was recorded already (step 6), so `posted` holds whatever happens here.
+    `hold_url`: the `target_url` of a hold's `pending` (`hold_target_url`)."""
 
     def answer(outcome: str, posted: bool, why: str) -> _PublishResult:
         return _PublishResult(
@@ -2537,7 +2556,7 @@ def _put_over_success(
         )
 
     try:
-        server.post_status(head, state, description[:DESCRIPTION_LIMIT])
+        server.post_status(head, state, description[:DESCRIPTION_LIMIT], target_url=hold_url)
     except Exception as exc:
         if _is_error(exc, "Refused") or _is_error(exc, "NotFound"):
             # Nothing was written: the `success` is still the newest.
@@ -2619,6 +2638,7 @@ def _correct(
     repo: str,
     common_dir: Path,
     receipts: dict[str, _Receipt],
+    holds: list[dict],
     branch: str,
 ) -> _PublishResult:
     """§5 step 3 where a mark or a hold stands and the claim is not shown: a `failure` among
@@ -2634,11 +2654,13 @@ def _correct(
         return _PublishResult(outcome=outcome, how=cov.how, receipts=tuple(cov.receipts), head=head,
                               branch=branch, reason=reason, unanswered=unanswered)
 
+    hold_url = None
     if claim.state == "false":
         state, confirmed, reason = "failure", "withdrawn", "a review this commit needs was withdrawn in this clone"
         description = _mark_description(common_dir, cov.receipts) or _withdrawal_description(reason)
     elif claim.hold is not None:
         state, confirmed, description = "pending", "held", _pending_description(claim.hold)
+        hold_url = hold_target_url(repo, next(h for h in holds if h["commit"] == claim.hold))
         reason = (
             _held_reason(receipts, cov.receipts, claim.hold)
             if claim.state == "held"
@@ -2669,7 +2691,7 @@ def _correct(
     return _put_over_success(
         head, state, description, server, confirmed=confirmed, reason=reason, how=cov.how,
         receipts=tuple(cov.receipts), branch=branch, open_head_prs=(), posted_before=False,
-        unanswered=unanswered,
+        unanswered=unanswered, hold_url=hold_url,
     )
 
 
@@ -2757,7 +2779,7 @@ def _publish_locked(
                 "cannot", _not_covered(base_res.reason), holds[0]["commit"] if holds else None, (base_res.reason,)
             )
             return _correct(head, server, cannot, base=base_res.base, repo=full_name, common_dir=common_dir,
-                             receipts=receipts, branch=branch)
+                             receipts=receipts, holds=holds, branch=branch)
         if base_res.status in ("unread", "not_found"):
             # GitHub did not answer, or has no such commit: no statuses of it to read.
             return _PublishResult(
@@ -2784,7 +2806,7 @@ def _publish_locked(
         cov = claim.cov
         if claim.state in ("false", "held", "cannot"):
             return _correct(head, server, claim, base=base_res.base, repo=full_name, common_dir=common_dir,
-                             receipts=receipts, branch=branch)
+                             receipts=receipts, holds=holds, branch=branch)
         if claim.state == "unshown":
             msg = cov.reason
             if skipped_origins:
@@ -3230,12 +3252,13 @@ def _refusal_note(head: str, exc: Exception) -> str:
 
 def _read_back(
     server,
-    posted: list[tuple[str, str, str]],
+    posted: list[tuple[str, str, str, str | None]],
     named_commit: str,
     need_prior_pointer: bool,
 ) -> _ReadbackResult:
     """Read back the newest verify/verdict on every commit the call posted on, as (commit,
-    state, description), retrying up to WITHDRAW_POST_LIMIT posts in all.
+    state, description, target_url), retrying up to WITHDRAW_POST_LIMIT posts in all, each
+    re-post the status as it was posted.
 
     The newest must be `failure`, or after a `pending` `pending` or `failure`. A `success`
     found there is never judged: once the call has posted on a commit, no later read decides
@@ -3248,7 +3271,7 @@ def _read_back(
     commit_prior_pointer: str | None = None
     errors = []
     restored = []
-    for head_oid, state, description in posted:
+    for head_oid, state, description, url in posted:
         originally_pending = state == "pending"
         errors_before = len(errors)
         confirmed = refused = False
@@ -3264,7 +3287,7 @@ def _read_back(
             if head_oid == named_commit and need_prior_pointer and commit_prior_pointer is None:
                 commit_prior_pointer = _prior_publish_description(st_list)
             if state == "pending" and _has_verdict_failure(st_list):
-                state, description = "failure", _overwritten_failure_description(st_list)
+                state, description, url = "failure", _overwritten_failure_description(st_list), None
                 stands = ("failure",)
             newest = _newest_verdict_status(st_list)
             if newest is not None and newest.get("state") in stands:
@@ -3272,7 +3295,7 @@ def _read_back(
                 break
             if attempt < WITHDRAW_POST_LIMIT:
                 try:
-                    server.post_status(head_oid, state, description)
+                    server.post_status(head_oid, state, description, target_url=url)
                     if state == "failure" and originally_pending and head_oid not in restored:
                         restored.append(head_oid)
                 except Exception as exc:
@@ -3488,7 +3511,8 @@ def _withdraw_locked(
         own_hold = next((h for h in holds if h["commit"] == commit), None)
         stopped = bool(unanswered) and bool(held_reviews)
         if stopped:
-            written = {"commit": commit, "reason": reason, "at": _now_utc(), "reviews": held_reviews, "unanswered": unanswered}
+            written = {"commit": commit, "id": secrets.token_hex(8), "reason": reason, "at": _now_utc(),
+                       "reviews": held_reviews, "unanswered": unanswered}
             _write_marker(hold_path, written)
             if own_hold is None:
                 holds.append(written)
@@ -3635,15 +3659,17 @@ def _withdraw_locked(
                 if read is not None:
                     pointers[head_oid] = _pointer(read)
 
-            # A whole call ends its own hold: the `pending` that hold put on a head is replaced
-            # where this clone does not judge the head again (*Held* (iii)).
-            own_pending = _pending_description(commit) if ends_hold else None
+            # A whole call ends its own hold: the `pending` that hold put on a head, which its
+            # `target_url` names by the hold's id (another clone's hold of this commit posts the
+            # same description), is replaced where this clone does not judge the head again
+            # (*Held* (iii)).
+            own_url = hold_target_url(repo, own_hold) if ends_hold and repo and own_hold else None
 
             for head_oid, url, read, state in work:
                 how, hold, read, stops = judge(head_oid, url, read)
                 if read is None and (
                     (how in ("not_judged", "absent") and state == "success")
-                    or (own_pending and state == "pending" and how in ("not_judged", "absent", "held", "cannot"))
+                    or (own_url and state == "pending" and how in ("not_judged", "absent", "held", "cannot"))
                 ):
                     # Its pointer, or whose `pending` it carries, comes from its own statuses,
                     # the call's last read of it, which it is judged from.
@@ -3676,7 +3702,9 @@ def _withdraw_locked(
                     not_judged_here(head_oid, read)
                 elif how == "kept":
                     (republish if state == "pending" else kept).append(head_oid)
-                elif state == "pending" and own_pending and _pointer(read or []) == own_pending:
+                elif state == "pending" and own_url and (_newest_verdict_status(read or []) or {}).get(
+                    "target_url"
+                ) == own_url:
                     # The `pending` names a withdrawal that is complete. A standing hold that
                     # holds the head up, or may (the clone cannot tell it while that hold
                     # stands: `cannot`, the oldest), gives its own, whose cure brings the head
@@ -3703,14 +3731,24 @@ def _withdraw_locked(
     # head is named, keeps its success and stays out of `failed` and `pending`; the other
     # heads, the pointers and the readback still run, and the answer is `unconfirmed`.
     refusals: list[str] = []
-    posted: list[tuple[str, str, str]] = [(commit, "failure", fail_desc)]
-    for head_oid, state, description, into in [
-        *((h, "failure", fail_desc, failed) for h in to_fail),
-        *((h, "pending", _pending_description(c) if c else RECOVERY_DESCRIPTION, pending) for h, c in to_pend),
-        *((h, "pending", _released_description(commit, h), released) for h in to_release),
+
+    def hold_pending(c: str | None) -> tuple[str, str | None]:
+        """The `pending` the hold of `c` in this clone posts, with its `target_url`; the
+        fetch's, with none, where no hold gives it."""
+        if c is None:
+            return RECOVERY_DESCRIPTION, None
+        assert repo is not None  # a head is judged only once the repository is named
+        return _pending_description(c), hold_target_url(repo, next(h for h in holds if h["commit"] == c))
+
+    # Each (commit, state, description, target_url) the call posted.
+    posted: list[tuple[str, str, str, str | None]] = [(commit, "failure", fail_desc, None)]
+    for head_oid, state, description, url, into in [
+        *((h, "failure", fail_desc, None, failed) for h in to_fail),
+        *((h, "pending", *hold_pending(c), pending) for h, c in to_pend),
+        *((h, "pending", _released_description(commit, h), None, released) for h in to_release),
     ]:
         try:
-            server.post_status(head_oid, state, description)
+            server.post_status(head_oid, state, description, target_url=url)
         except Exception as exc:
             if _is_error(exc, "NotFound"):
                 not_judged.append(head_oid)
@@ -3723,7 +3761,7 @@ def _withdraw_locked(
                 continue
             raise
         into.append(head_oid)
-        posted.append((head_oid, state, description))
+        posted.append((head_oid, state, description, url))
 
     # Step 4 (What it reads back): `failure` (or `pending`) is the newest verify/verdict on
     # every commit the call posted on.
