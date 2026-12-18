@@ -65,22 +65,24 @@ _CLAIM_AT_HEAD = '                claim = _judge_claim(sandbox, receipts, holds,
 # What `withdraw` marks (`_receipts_to_mark`): every way, every review read as unmarked.
 _EVERY_WAY = ('    cov = _covers_at(sandbox, _as_if_unmarked(receipts), commit, base, {}, set(), {}, '
               'every=True)\n')
-# `withdraw`'s hold: written by a stopped call before its marks, removed by a whole one after.
+# `withdraw`'s hold: written by a stopped call before its marks; a whole call takes its own
+# out of the holds it judges after them, and unlinks it as its last write (since b6bc1ed).
 _HOLD_WRITTEN = ('        if stopped:\n'
                  '            written = {"commit": commit, "reason": reason, "at": _now_utc(), '
                  '"reviews": held_reviews, "unanswered": unanswered}\n'
                  '            _write_marker(hold_path, written)\n'
                  '            if own_hold is None:\n'
-                 '                own_hold = written\n'
                  '                holds.append(written)\n')
 _MARKS_COMMENT = ('        # Every receipt this withdrawal marks, its markers written by an earlier '
                   'run of it\n'
                   '        # included; only a missing marker is written.\n')
-_HOLD_REMOVED = ('        hold_removed = False\n'
-                 '        if not unanswered and own_hold is not None:\n'
-                 '            hold_path.unlink(missing_ok=True)\n'
-                 '            holds.remove(own_hold)\n'
-                 '            hold_removed = True\n')
+_AFTER_MARKS = ('            marked_written.append(rid)\n'
+                '        # A whole call judges the heads against the holds of other commits; its '
+                'own stands in\n')
+_HOLD_ENDS = ('        ends_hold = not unanswered and own_hold is not None\n'
+              '        own_at = holds.index(own_hold) if ends_hold else 0\n'
+              '        if ends_hold:\n'
+              '            holds.remove(own_hold)\n')
 # `publish`'s correction of a claim it cannot show, put over the newest `success`.
 _CORRECTION_POSTED = ('    return _put_over_success(\n'
                       '        head, state, description, server, confirmed=confirmed, reason=reason, '
@@ -1022,13 +1024,13 @@ MUTATIONS.update({
     # The hold is written after the marks.
     "hold-after-marks": [
         (_HOLD_WRITTEN + _MARKS_COMMENT, _MARKS_COMMENT),
-        ('            marked_written.append(rid)\n' + _HOLD_REMOVED,
-         '            marked_written.append(rid)\n' + _HOLD_WRITTEN + _HOLD_REMOVED),
+        (_AFTER_MARKS, '            marked_written.append(rid)\n' + _HOLD_WRITTEN
+         + _AFTER_MARKS.split('\n', 1)[1]),
     ],
     # A whole call removes the hold before its marks.
     "hold-released-early": [
-        ('            marked_written.append(rid)\n' + _HOLD_REMOVED, '            marked_written.append(rid)\n'),
-        (_MARKS_COMMENT, _HOLD_REMOVED + _MARKS_COMMENT),
+        (_MARKS_COMMENT, '        if not unanswered and own_hold is not None:\n'
+                         '            hold_path.unlink(missing_ok=True)\n' + _MARKS_COMMENT),
     ],
     # A stopped rerun, or another commit's whole withdrawal, removes the holds standing when
     # the call began.
@@ -1037,11 +1039,10 @@ MUTATIONS.update({
          '        hold_path = reviews_dir / f"{commit}.hold.json"\n'
          '        prior_holds = sorted(reviews_dir.glob("*.hold.json")) if reviews_dir.is_dir() '
          'else []\n'),
-        (_HOLD_REMOVED,
-         '        hold_removed = False\n'
-         '        for prior in prior_holds:\n'
+        (_HOLD_ENDS,
+         _HOLD_ENDS
+         + '        for prior in prior_holds:\n'
          '            prior.unlink(missing_ok=True)\n'
-         '            hold_removed = True\n'
          '        holds[:] = [h for h in holds if (reviews_dir / f"{h[\'commit\']}.hold.json").exists()]\n'),
     ],
     # The hold lists only the reviews that end on the commit's tree.
