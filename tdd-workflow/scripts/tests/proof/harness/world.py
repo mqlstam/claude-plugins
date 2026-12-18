@@ -14,7 +14,8 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from oracle import (KINDS, PROPERTIES, Facts, Red, Review, Ways, answered_posts, contested,
-                    described, explain, final, given_failure, hold_cure, hold_pending, hold_url, landing,
+                    described, explain, final, given_failure, hold_cure, hold_pending, hold_place,
+                    hold_url, landing,
                     posts_of, published_where, put_back_refused, refused_first, refused_report,
                     rejected_left_out, released_pending, shown, status_key,
                     unconfirmed_holds)
@@ -1146,7 +1147,7 @@ class World:
         actor = self.server.actor
         branch_head = bool(self.server.branches(head))
         tells = not missing and self.tells_several(repo, head)
-        holds_before = self.hold_ids(self.holds(repo))
+        holds_before = self.hold_urls(repo, self.holds(repo))
         answer = self.ask("publish", repo, head, self.server, machine=machine)
         if answer["outcome"] == "busy":
             # Judged in `ask`: it read, posted and wrote nothing, so nothing more holds of it.
@@ -1183,7 +1184,7 @@ class World:
                      f"its walk with the marks and holds is not whole, or cannot tell it",
                      "keeps-stop")
         self.pendings(repo, "publish", head, events, actor,
-                      {**holds_before, **self.hold_ids(self.holds(repo))},
+                      {**holds_before, **self.hold_urls(repo, self.holds(repo))},
                       blind={head} if blind else set())
         self.cannot_tell(repo, head, answer, events, actor, before, first, observed, blind, base)
         if answer["outcome"] == "refused" and posts_of(events, actor):
@@ -2006,13 +2007,25 @@ class World:
                              and re.fullmatch(r"[0-9a-f]{16}", hold_id) else None)
         return found
 
-    def is_hold_status(self, status, commit, hold_id):
-        """Section 4: whether `status` is the `pending` the hold of `commit` with `hold_id`
-        posts: its description and the `target_url` that names that hold's id (a hold that
-        names no id posts no `pending` of its own)."""
-        return (hold_id is not None and status.get("state") == "pending"
+    def hold_urls(self, repo, holds):
+        """Section 4 (INTERFACE e81): the `target_url` of each hold's `pending` as a call in
+        `repo` posts it, by commit: the hold's place computed in the clone the call runs in,
+        its machine and the real path of its common git directory (`place`), so that a copy
+        of the clone, at another path or on another machine, posts and owns another. None
+        where the hold names no id."""
+        machine, git_dir_path = self.place(repo)
+        return {commit: None if hold_id is None else hold_url(
+                    self.server.name, commit, hold_place(hold_id, machine, git_dir_path))
+                for commit, hold_id in self.hold_ids(holds).items()}
+
+    @staticmethod
+    def is_hold_status(status, commit, url):
+        """Section 4: whether `status` is the `pending` the hold of `commit` posts, its
+        `target_url` `url` (`hold_urls`; a hold that names no id posts no `pending` of its
+        own)."""
+        return (url is not None and status.get("state") == "pending"
                 and status.get("description") == hold_pending(commit)
-                and status.get("target_url") == hold_url(self.server.name, commit, hold_id))
+                and status.get("target_url") == url)
 
     def held_as_read(self, repo, before):
         """Section 1, Cannot tell, "stands as the call read the clone" (INTERFACE e73): every
@@ -2107,8 +2120,8 @@ class World:
             if not commits:
                 self.red(f"{command} {head[:10]} posted pending on {e.commit[:10]} with no "
                          f"hold standing in {self.home[repo].name}", "held")
-            elif not any(self.is_hold_status(e.status, c, hold_id)
-                         for c, hold_id in commits.items()):
+            elif not any(self.is_hold_status(e.status, c, url)
+                         for c, url in commits.items()):
                 self.red(f"{command} {head[:10]} posted pending on {e.commit[:10]} described "
                          f"{e.status['description']!r} at {e.status.get('target_url')!r}, not "
                          "a standing hold's withdrawal, the cure and that hold's id",
@@ -2344,7 +2357,8 @@ class World:
                                         holds_before,
                                         independent)
         self.pendings(repo, "withdraw", head, events, actor,
-                      {**self.hold_ids(holds_before), **self.hold_ids(self.holds(repo))},
+                      {**self.hold_urls(repo, holds_before),
+                       **self.hold_urls(repo, self.holds(repo))},
                       blind=blind)
         self.outcomes.append(("withdraw", repo.name, head, answer["outcome"],
                               *(tuple(answer.get(key) or ())
@@ -2521,7 +2535,7 @@ class World:
         if answer["outcome"] == "raised":
             return set(), set()
         held, leaves = self.held(repo), self.stands(repo)
-        own = self.hold_ids(before).get(head)
+        own = self.hold_urls(repo, before).get(head)
         as_read = self.held_as_read(repo, before) if own else set()
         found, blind, asking = set(), set(), set()
         for pull in self.server.open():
@@ -2726,8 +2740,8 @@ class World:
         held = {rid for d in standing.values() if d
                 for rid in d.get("reviews") or () if isinstance(rid, str)}
         as_read = self.held_as_read(repo, before)
-        own = self.hold_ids(before).get(head)
-        ids = self.hold_ids(standing)
+        own = self.hold_urls(repo, before).get(head)
+        urls = self.hold_urls(repo, standing)
         oldest = min(standing, default=None,
                      key=lambda c: ((standing[c] or {}).get("at") or "", c))
         due = set()
@@ -2768,14 +2782,20 @@ class World:
                 continue
             if standing and self.covers_here(repo, other, base, marks):
                 self.mark("held-by-another-hold")
-                if not any(self.is_hold_status(now, c, ids[c]) for c in standing):
+                # The holds that hold it up: each lists a review of a way that covers it
+                # with the marks (one whose file cannot be read holds every review).
+                on_ways = self.covering(repo, other, base, marks)[1]
+                holding = [c for c, d in standing.items()
+                           if not d or on_ways & set(d.get("reviews") or ())]
+                if not any(self.is_hold_status(now, c, urls[c]) for c in holding):
                     red(f"left {now.get('description')!r} at {now.get('target_url')!r} the "
-                        f"newest on {other[:10]}, which a standing hold of another commit "
-                        "holds up: that hold's pending")
+                        f"newest on {other[:10]}, which the hold of "
+                        f"{', '.join(c[:10] for c in holding)} holds up: that hold's pending "
+                        "(the read of 3677fe0, finding 5)")
                 continue
             if standing and self.blind(repo, other, base, held):
                 self.mark("held-by-another-hold")
-                if not self.is_hold_status(now, oldest, ids[oldest]):
+                if not self.is_hold_status(now, oldest, urls[oldest]):
                     red(f"left {now.get('description')!r} at {now.get('target_url')!r} the "
                         f"newest on {other[:10]}, which {self.home[repo].name} cannot tell "
                         f"while other holds stand: the oldest one's pending, {oldest[:10]}'s")

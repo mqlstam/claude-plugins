@@ -987,8 +987,8 @@ cannot walk G, and G gets X's `pending`).
 ## Added for the read of 77dceb4 (finding 1 and 4; INTERFACE e79)
 
 **A hold's `pending` names its hold (finding 1).** Each hold file carries an `id`, and every
-`pending` a hold posts carries the `target_url` that names the hold's commit and that id
-(`oracle.hold_url`). A `pending` the call posts with a hold's description is that hold's
+`pending` a hold posts carries the `target_url` that names the hold's commit and, since
+e81, its place (below; `oracle.hold_url`). A `pending` the call posts with a hold's description is that hold's
 only with that URL, of a hold standing in the clone before or after the call
 (`World.pendings`, `World.is_hold_status`). Held (iii)'s own heads are those whose newest,
 as the call read it, names the id of this commit's hold as the call read it
@@ -1000,5 +1000,24 @@ names no id posts no `pending` of its own.
 **The oldest hold (finding 4).** A head carrying the call's own hold's `pending` that the
 clone cannot tell while other holds stand gets the oldest standing hold's `pending` (by
 its `at`, then its commit, as the rule orders them); one another hold holds up gets the
-`pending` of a hold standing then.
+`pending` of a hold that holds it up (since the read of 3677fe0, below).
+
+## Added for the read of 3677fe0 (finding 1 and 5; INTERFACE e81)
+
+**A hold's URL names its place (finding 1).** A copy of a clone carries its hold file, `id`
+included, so the id alone does not say which clone's hold put a `pending`. The URL names
+the hold's place: the first 16 hex digits of the SHA-256 of the hold's `id`, the machine
+label and the real path of the clone's common git directory, joined by newlines
+(`oracle.hold_place`), computed for the clone the call runs in from `World.place`, the
+same machine and path a receipt's `origin` names (`World.hold_urls`). Every check of a
+hold's `pending` (`pendings`, `blind_heads`, `released_heads`) compares with that URL, so
+a copy at another path or on another machine never owns the original's `pending`
+(`copy-clone-hold` and `copy-machine-hold`, the reader's probe F; the mutation
+`hold-url-by-file-id`). The oracle reads the repository's name as `server.name`, which
+the fake server does not count as a request.
+
+**The hold that holds a head up (finding 5).** A head another standing hold holds up must
+carry the `pending` of a hold that holds it up: one that lists a review of a way covering
+the head with the marks (`covering`), or one whose file cannot be read, which holds every
+review. The `pending` of a standing hold that holds the head up on no way is red.
 

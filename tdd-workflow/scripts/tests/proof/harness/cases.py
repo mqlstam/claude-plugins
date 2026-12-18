@@ -2959,6 +2959,46 @@ FIX8_PASS = {"green-after-own-hold": green_after_own_hold,
              "released-other-hold-blind": released_other_hold_blind}
 
 
+def copy_clone_hold(w, *, other_machine=False):
+    """Section 1, Held (iii), and section 4's hold URL (the read of 3677fe0, finding 1; the
+    reader's probe F, `copied_clone_hold.py`): dev's stopped `withdraw U` puts its hold's
+    `pending` on G, which dev's review covers. The clone is copied with its hold file, the
+    hold's `id` included (*Made*: an ordinary move of the world), to another path, or to
+    the same path on another machine. The copy's whole `withdraw U` believes none of dev's
+    reviews, yet G's `pending` names dev's place, not the copy's: it leaves G alone. Back
+    in dev, `publish G` answers `held`, and dev's own whole `withdraw U` judges G."""
+    g = w.change(w.base, "G", {"g": "gee"})
+    w.review(g)
+    w.publish(g)
+    u = stopped_by_server(w, "U", w.base, {"u": "you"})
+    held = w.hold_ids(w.holds(w.dev))
+    if other_machine:
+        # The original disk stays unchanged while the copy occupies the very same path.
+        original = w.root / "original"
+        w.dev.rename(original)
+        copy = shutil.copytree(original, w.dev, symlinks=True)
+        old_machine = w.machines[copy]
+        w.machines[copy] = "laptop"
+        w.mark("copy-machine")
+    else:
+        copy = w.register(shutil.copytree(w.dev, w.root / "duplicate", symlinks=True))
+        w.mark("copy-clone")
+    if w.hold_ids(w.holds(copy)) != held:
+        raise RuntimeError("copy-clone-hold: the copy does not carry dev's hold and its id")
+    w.withdraw(u, repo=copy)
+    if other_machine:
+        copy.rename(w.root / "laptop-disk")
+        original.rename(w.dev)
+        w.machines[w.dev] = old_machine
+    w.publish(g, pull=False)
+    w.withdraw(u)
+    w.publish(g, pull=False)
+
+
+FIX10_PASS = {"copy-clone-hold": copy_clone_hold,
+              "copy-machine-hold": lambda w: copy_clone_hold(w, other_machine=True)}
+
+
 OBJECTS_PASS = {f"objects-{where}-{direction}": (
     lambda w, hook=hook, direction=direction: moved_inside(w, hook, direction))
     for where, hook in (("git", "merge-tree"), ("request", "request"))
@@ -2976,7 +3016,7 @@ CASES = {
     "clone-driver": lambda w: conflict(w, driver=True),
     **ADDITIONS, **THIRD_PASS, **FOURTH_PASS, **FIFTH_PASS, **SIXTH_PASS, **SEVENTH_PASS,
     **EIGHTH_PASS, **NINTH_PASS, **FIX2_PASS, **FIX3_PASS, **FIX4_PASS, **FIX5_PASS,
-    **FIX6_PASS, **HOLD_PASS, **OBJECTS_PASS, **FIX7_PASS, **FIX8_PASS,
+    **FIX6_PASS, **HOLD_PASS, **OBJECTS_PASS, **FIX7_PASS, **FIX8_PASS, **FIX10_PASS,
     "shallow-side": lambda w: shallow_side(w, False),
     "shallow-side-whole": lambda w: shallow_side(w, True),
 }

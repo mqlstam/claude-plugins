@@ -94,8 +94,10 @@ _CORRECTION_POSTED = ('    return _put_over_success(\n'
                       '    )\n')
 # A whole `withdraw` takes a head as its own by the URL of the hold it read (INTERFACE e79):
 # where it ends that hold, the hold's URL; the match on the head's newest status.
-_OWN_URL = ('            own_url = hold_target_url(repo, own_hold) if ends_hold and repo and own_hold '
-            'else None\n')
+_OWN_URL = ('            own_url = (\n'
+            '                hold_target_url(repo, own_hold, resolved_machine, common_dir) if ends_hold '
+            'and repo and own_hold else None\n'
+            '            )\n')
 _OWN_BY_URL = ('                elif state == "pending" and own_url and '
                '(_newest_verdict_status(read or []) or {}).get(\n'
                '                    "target_url"\n'
@@ -1252,6 +1254,13 @@ MUTATIONS.update({
         (_OWN_URL, "            own_url = _pending_description(commit) if ends_hold else None\n"),
         (_OWN_BY_URL, _OWN_BY_TEXT),
     ],
+    # A hold's URL names the hold file's `id` alone, not the clone's place (the rule at
+    # 3677fe0; the read of 3677fe0, finding 1): a copy of the clone carries the same id.
+    "hold-url-by-file-id": [
+        ('    lines = "\\n".join((hold["id"], machine, os.path.realpath(str(common_dir))))\n'
+         '    place = hashlib.sha256(lines.encode("utf-8")).hexdigest()[:HOLD_PLACE_DIGITS]\n',
+         '    place = hold["id"]\n'),
+    ],
     # A refusal of `publish` drops what git did not answer on its cure's walk (F9).
     "cure-drops-questions": [
         ('                unanswered=tuple({"question": q, "cure": _fetch_cure(f"publish {head}")} '
@@ -1446,6 +1455,7 @@ WITNESSES = {
     "released-not-told": (("hold-ends-untold-parent", "held"),),
     "released-by-text": (("cross-clone-release", "held"),),
     "released-by-commit": (("both-clones-hold", "held"),),
+    "hold-url-by-file-id": (("copy-clone-hold", "held"),),
     "busy-posts": (("withdraw-inside-publish", "lock"),
                    ("rd4-second-withdraw-stale", "lock"),
                    ("mo-race", "lock")),

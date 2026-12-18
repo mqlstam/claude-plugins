@@ -1,5 +1,6 @@
 """Evidence from the diffs shown, independent of how a status was obtained."""
 
+import hashlib
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Optional
@@ -105,10 +106,18 @@ def hold_cure(commit):
             f"then run withdraw {commit} again and publish again each head it lists")
 
 
-def hold_url(full_name, commit, hold_id):
-    """Section 4 (INTERFACE e79): the `target_url` of the `pending` a hold posts, which names
-    the hold's commit and its `id`: the one thing that says which clone's hold put it."""
-    return f"https://github.com/{full_name}/commit/{commit}#verify-hold-{hold_id}"
+def hold_place(hold_id, machine, git_dir):
+    """Section 4 (INTERFACE e81): a hold's place, the first 16 hex digits of the SHA-256 of
+    the hold's `id`, the machine label and the real path of the clone's common git
+    directory, one per line: what a receipt's `origin` names a clone by, with the hold."""
+    return hashlib.sha256("\n".join((hold_id, machine, git_dir)).encode()).hexdigest()[:16]
+
+
+def hold_url(full_name, commit, place):
+    """Section 4 (INTERFACE e81): the `target_url` of the `pending` a hold posts, which names
+    the hold's commit and its place (`hold_place`): the one thing that says which clone's
+    hold put it, since a copy of a clone carries its hold file with the same `id`."""
+    return f"https://github.com/{full_name}/commit/{commit}#verify-hold-{place}"
 
 
 def hold_pending(commit):
