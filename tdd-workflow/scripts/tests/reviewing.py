@@ -1,4 +1,6 @@
-"""Helpers for tests that start and end VERIFY reviews through verify-state.py."""
+"""The way a READY verdict is reached since 1.22.0: a review of the current contents,
+ended READY by its reviewer, then VERIFY's `record`. Tests that need a covering verdict
+use this instead of a bare `record`, which no longer writes one."""
 import re
 
 
@@ -16,8 +18,8 @@ def end(runner, review_id, verdict="READY", reviewer="native"):
         raise AssertionError(f"review-end failed: {result.stdout}{result.stderr}")
 
 
-def reviewed(runner, *flags, verdict="READY", reviewer="native"):
-    """review-start followed by review-end; returns the review id."""
+def reviewed_record(runner, *flags):
+    """review-start, review-end READY, record: the result of `record`."""
     review_id, _ = start(runner, *flags)
-    end(runner, review_id, verdict=verdict, reviewer=reviewer)
-    return review_id
+    end(runner, review_id)
+    return runner("record")

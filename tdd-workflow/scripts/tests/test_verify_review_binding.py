@@ -1,8 +1,10 @@
-"""Review lifecycle binding: review-start (--full, --delta, --from, --commit, --integration),
-review-end (origin recording, reader restrictions, once-only), and covers."""
-import importlib.util
+"""A VERIFY verdict exists only as the end of a review of exactly those contents.
+
+Each case is a sequence the worker's transcripts showed (2026-11-12..12-12): a refusal
+of `check` or `integrate`, then a `record` with no reviewer in between. 185 of 238 such
+records had none. These run through the CLI in real git repositories."""
+import hashlib
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -10,19 +12,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from reviewing import end, reviewed, start  # noqa: E402
+from reviewing import end, reviewed_record, start  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parents[1] / "verify-state.py"
-
-
-def load_verify_state():
-    spec = importlib.util.spec_from_file_location("verify_state_binding", SCRIPT)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-vs = load_verify_state()
 
 
 def git(cwd, *args):
@@ -44,7 +36,6 @@ class Binding(unittest.TestCase):
         (self.root / "shared.py").write_text("s = 'base'\n")
         git(self.root, "add", "-A")
         git(self.root, "commit", "-q", "-m", "base")
-        self.base = git(self.root, "rev-parse", "HEAD")
         git(self.root, "push", "-q", "origin", "main")
         git(self.root, "fetch", "-q", "origin")
         git(self.root, "checkout", "-q", "-b", "feature")
@@ -66,126 +57,72 @@ class Binding(unittest.TestCase):
             self.assertIn(needle, result.stdout)
         return result.stdout
 
-    def commit(self, msg="work"):
-        git(self.root, "add", "-A")
-        git(self.root, "commit", "-q", "-m", msg)
-        return git(self.root, "rev-parse", "HEAD")
+    def state(self):
+        return json.loads((self.root / ".claude" / ".verify-state.json").read_text())
 
-    def test_review_end_records_real_machine_id_and_common_git_dir(self):
-        rid = reviewed(self.run_, reviewer="attested:gemini:gemini-4-neon:verify-r1")
-        common = Path(os.path.realpath(git(self.root, "rev-parse", "--path-format=absolute", "--git-common-dir")))
-        receipt = json.loads((common / "verify-reviews" / f"{rid}.receipt.json").read_text())
-        self.assertEqual(receipt["reviewer"], "attested:gemini:gemini-4-neon:verify-r1")
-        self.assertEqual(receipt["origin"]["git_dir"], str(common))
-        self.assertEqual(receipt["origin"]["machine"], vs.read_machine_id())
-        self.assertTrue(receipt["origin"]["machine"])
+    # --- the shortcut is gone -------------------------------------------------------
 
-    def test_a_receipt_is_written_once(self):
+    def test_missing_then_record_is_refused(self):
+        # Worker: 96 records after "no VERIFY verdict" with no reviewer between.
+        self.refused("check", says=("missing",))
+        self.refused("record", says=("no reviewer's READY receipt", "review-start"))
+        self.assertFalse((self.root / ".claude" / ".verify-state.json").exists())
+
+    def test_mismatch_then_record_is_refused_and_a_delta_review_covers(self):
+        # Worker: 49 records after "differs from what VERIFY reviewed", most within 1-3 s.
+        self.assertEqual(reviewed_record(self.run_).returncode, 0)
+        (self.root / "app.py").write_text("a = 3\n")
+        self.refused("check", says=("modified: app.py", "review-start --delta"))
+        self.refused("record", says=("no reviewer's READY receipt",))
+        review_id, out = start(self.run_, "--delta")
+        self.assertIn("app.py", out.split("Paths to read")[1])
+        self.assertNotIn("shared.py", out.split("Paths to read")[1])
+        end(self.run_, review_id)
+        self.assertEqual(self.code("record"), 0)
+        self.assertEqual(self.code("check"), 0)
+        self.assertEqual(self.state()["review"]["kind"], "delta")
+
+    def test_a_ready_receipt_for_other_contents_does_not_cover(self):
         review_id, _ = start(self.run_)
-        end(self.run_, review_id, "NEEDS_FIX")
-        self.refused("review-end", review_id, "READY", "--reviewer", "native", says=("already ended",))
+        (self.root / "app.py").write_text("a = 'edited after the review started'\n")
+        end(self.run_, review_id)
+        self.refused("record", says=("no reviewer's READY receipt",))
 
-    def test_review_end_accepts_reader_on_full_and_delta_but_refuses_on_integration(self):
-        rid, _ = start(self.run_)
-        self.assertEqual(
-            self.code("review-end", rid, "READY", "--reviewer", "reader:claude:opus-4.6:session-42"), 0
-        )
-        head = self.commit("feat: read by merging session")
-        cov = vs.covers(str(self.root), head, self.base)
-        self.assertTrue(cov["covered"])
-
-        # Now create a conflict merge and verify `reader:` is refused on integration review (§4.2).
-        self.conflict_merge()
-        int_id, _ = start(self.run_, "--integration")
-        self.refused("review-end", int_id, "READY", "--reviewer", "reader:claude:opus-4.6:session-42",
-                     says=("integration review cannot be ended as `reader`",))
-        self.assertEqual(self.code("review-end", int_id, "READY", "--reviewer", "native"), 0)
-
-    def test_review_start_full_commit_snapshots_a_commit_without_touching_working_tree(self):
-        head = self.commit("feat: committed work")
-        (self.root / "app.py").write_text("a = 'dirty working tree'\n")
-        rid, out = start(self.run_, "--full", "--commit", head)
-        self.assertIn(f"tree {git(self.root, 'rev-parse', f'{head}^{{tree}}')}", out)
-        end(self.run_, rid, "READY", "reader:acme:future-9:coord-1")
-        self.assertTrue(vs.covers(str(self.root), head, self.base)["covered"])
-
-    def test_edit_during_review_cannot_change_what_was_read(self):
+    def test_an_edit_during_the_review_cannot_change_what_was_read(self):
+        # The reviewer reads the request's tree; an edit restored before the end is
+        # neither in it nor able to make the receipt cover something else.
         review_id, out = start(self.run_)
         tree = out.split("tree ")[1].split(",")[0].split()[0]
         (self.root / "app.py").write_text("a = 'B'\n")
         self.assertEqual(git(self.root, "show", f"{tree}:app.py"), "a = 2")
         (self.root / "app.py").write_text("a = 2\n")
         end(self.run_, review_id)
-        head = self.commit("feat: restored")
-        self.assertTrue(vs.covers(str(self.root), head, self.base)["covered"])
+        self.assertEqual(self.code("record"), 0)
 
-    def test_needs_fix_then_fix_and_delta_ready_covers(self):
+    def test_needs_fix_then_a_fix_and_a_delta_ready_covers(self):
         review_id, _ = start(self.run_)
         end(self.run_, review_id, "NEEDS_FIX")
+        self.refused("record")
         (self.root / "app.py").write_text("a = 'fixed'\n")
         delta, out = start(self.run_, "--delta")
         self.assertIn(f"after review {review_id}", out)
         end(self.run_, delta)
-        head = self.commit("fix: addressed findings")
-        cov = vs.covers(str(self.root), head, self.base)
-        self.assertTrue(cov["covered"])
-        self.assertEqual(cov["receipts"], [review_id, delta])
+        self.assertEqual(self.code("record"), 0)
 
     def test_a_rejected_finding_gets_a_reread_of_the_same_paths(self):
-        (self.root / "shared.py").unlink()
+        # VERIFY step 3 rejects a false finding with a reason and changes nothing; a
+        # reviewer reads the same paths again with that reason and decides.
         review_id, first = start(self.run_)
         end(self.run_, review_id, "NEEDS_FIX")
         reread, out = start(self.run_, "--delta")
         self.assertIn("re-reads its findings", out)
-        self.assertIn("shared.py", out.split("Paths to read")[1])
+        self.assertEqual(out.split("Paths to read")[1].split()[1:], first.split("Paths to read")[1].split()[1:])
         end(self.run_, reread)
-        head = self.commit("feat: reread")
-        self.assertTrue(vs.covers(str(self.root), head, self.base)["covered"])
+        self.assertEqual(self.code("record"), 0)
 
-    def test_reread_settles_a_second_needs_fix_through_review_start(self):
-        # F1, as 04-verify's "you reject the finding" course runs it: full NEEDS_FIX, a fix
-        # read as a delta that ends NEEDS_FIX, the finding rejected and nothing changed.
-        full, _ = start(self.run_)
-        end(self.run_, full, "NEEDS_FIX")
-        (self.root / "app.py").write_text("a = 'fixed'\n")
-        delta, _ = start(self.run_, "--delta")
-        end(self.run_, delta, "NEEDS_FIX")
-        first, out = start(self.run_, "--delta")
-        self.assertIn(f"after review {delta}", out)
-        self.assertIn("re-reads its findings", out)
-        end(self.run_, first, "NEEDS_FIX")
-        second, out = start(self.run_, "--delta")
-        self.assertIn(f"after review {first}", out)
-        self.assertIn("re-reads its findings", out)
-        end(self.run_, second, "READY")
-        head = self.commit("fix: findings answered")
-        cov = vs.covers(str(self.root), head, self.base)
-        self.assertTrue(cov["covered"], cov["reason"])
-        self.assertEqual(cov["receipts"], [full, delta, first, second])
-
-    def test_the_full_readers_course_is_covered_with_all_three_receipts(self):
-        """The full read's exp1, by the plain commands: full NEEDS_FIX, the fix committed and
-        read as a delta that ends NEEDS_FIX, then `review-start --delta` with nothing changed,
-        a re-read, READY. Each plain `--delta` continues the review that ended last, also
-        when the two ended within one second; the head is covered with all three named."""
-        full, _ = start(self.run_)
-        end(self.run_, full, "NEEDS_FIX")
-        (self.root / "app.py").write_text("a = 'fixed'\n")
-        self.commit("fix")
-        delta, out = start(self.run_, "--delta")
-        self.assertIn(f"after review {full}", out)
-        self.assertNotIn("re-reads its findings", out)
-        end(self.run_, delta, "NEEDS_FIX")
-        reread, out = start(self.run_, "--delta")
-        self.assertIn(f"after review {delta}", out)
-        self.assertIn("re-reads its findings", out)
-        end(self.run_, reread, "READY")
-        head = git(self.root, "rev-parse", "HEAD")
-        cov = vs.covers(str(self.root), head, self.base)
-        self.assertTrue(cov["covered"], cov["reason"])
-        self.assertEqual(cov["receipts"], [full, delta, reread])
-
-    def test_a_hidden_gitlink_is_no_reread_and_shows_in_overflow(self):
+    def test_a_hidden_gitlink_is_no_reread(self):
+        # Codex re-read finding 1: with diff.ignoreSubmodules=all an added gitlink made a
+        # delta look unchanged, so a re-read of the old paths covered it.
         review_id, _ = start(self.run_)
         end(self.run_, review_id, "NEEDS_FIX")
         git(self.root, "config", "diff.ignoreSubmodules", "all")
@@ -194,39 +131,124 @@ class Binding(unittest.TestCase):
         self.assertNotIn("re-reads its findings", out)
         self.assertIn("vendor/lib", out.split("Paths to read")[1])
 
+    def test_the_overflow_listing_shows_a_hidden_gitlink(self):
+        # Codex round-3 finding: past 200 paths the printed listing command hid gitlinks.
+        review_id, _ = start(self.run_)
+        end(self.run_, review_id)
+        for i in range(201):
+            (self.root / f"f{i:03}.py").write_text(f"x = {i}\n")
+        git(self.root, "config", "diff.ignoreSubmodules", "all")
+        git(self.root, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},vendor/lib")
+        _, out = start(self.run_, "--delta")
+        listing = out.split("more: ")[1].strip().split()
+        self.assertIn("vendor/lib", git(self.root, *listing[1:]))
+
+    def test_a_reread_keeps_the_base_a_deletion_shows_against(self):
+        # Codex re-read finding 2: the re-read lost its base, so a deleted file vanished.
+        (self.root / "shared.py").unlink()
+        review_id, first = start(self.run_)
+        end(self.run_, review_id, "NEEDS_FIX")
+        _, out = start(self.run_, "--delta")
+        self.assertIn("re-reads its findings", out)
+        base = first.split("base ")[1].split()[0].rstrip(",")
+        self.assertIn(f"base {base}", out)
+        self.assertIn("shared.py", out.split("Paths to read")[1])
+
     def test_a_delta_with_nothing_changed_after_ready_is_refused(self):
         review_id, _ = start(self.run_)
         end(self.run_, review_id)
-        self.refused("review-start", "--delta", says=("nothing changed", "publish"))
+        self.refused("review-start", "--delta", says=("nothing changed", "run `record`"))
 
-    def test_a_delta_from_another_place_or_122_receipt_is_refused(self):
+    def test_a_legacy_verdict_cannot_root_a_chain_through_an_integration(self):
+        # Codex VERIFY finding 1: legacy verdict, conflict merge, integration READY, then
+        # a small delta READY made a FORMAT 6 verdict no reviewer had read the feature for.
+        self.legacy_verdict()
+        git(self.root, "commit", "-q", "-am", "feature")
+        self.main_moves("s = 'main'\n")
+        (self.root / "shared.py").write_text("s = 'feature'\n")
+        git(self.root, "commit", "-q", "-am", "feature edits shared")
+        self.legacy_verdict()
+        subprocess.run(["git", "merge", "--no-edit", "origin/main"], cwd=self.root, capture_output=True)
+        (self.root / "shared.py").write_text("s = 'resolved'\n")
+        git(self.root, "add", "shared.py")
+        git(self.root, "commit", "-q", "--no-edit")
+        merge_review, _ = start(self.run_, "--integration")
+        end(self.run_, merge_review)
+        self.assertEqual(self.code("record"), 0)  # grandfathered, as a clean integrate is
+        (self.root / "app.py").write_text("a = 'small change'\n")
+        self.refused("review-start", "--delta", merge_review, says=("before 1.22.0",))
+
+    def test_a_correction_after_an_integration_review_is_covered_by_its_delta(self):
+        # Codex VERIFY finding 4: the integration receipt blocked the delta's.
+        self.conflict_merge()
+        merge_review, _ = start(self.run_, "--integration")
+        end(self.run_, merge_review)
+        (self.root / "shared.py").write_text("s = 'corrected after the merge review'\n")
+        delta, _ = start(self.run_, "--delta", merge_review)
+        end(self.run_, delta)
+        self.assertEqual(self.code("record"), 0, self.run_("record").stdout)
+        self.assertEqual(self.code("check"), 0)
+
+    def test_a_hidden_submodule_change_is_not_a_clean_integration(self):
+        # Codex VERIFY finding 2: with diff.ignoreSubmodules=all a changed gitlink in an
+        # otherwise clean merge passed `integrate`.
+        self.assertEqual(reviewed_record(self.run_).returncode, 0)
+        git(self.root, "commit", "-q", "-am", "feature")
+        self.main_moves("s = 'main'\n")
+        git(self.root, "merge", "-q", "--no-edit", "--no-commit", "origin/main")
+        git(self.root, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},vendor/lib")
+        git(self.root, "commit", "-q", "--no-edit")
+        git(self.root, "config", "diff.ignoreSubmodules", "all")
+        self.refused("integrate", says=("vendor/lib",))
+
+    def test_a_delta_needs_an_ended_review_to_extend(self):
+        self.refused("review-start", "--delta", says=("review-start --full",))
         review_id, _ = start(self.run_)
-        end(self.run_, review_id)
-        common = Path(os.path.realpath(git(self.root, "rev-parse", "--path-format=absolute", "--git-common-dir")))
-        rec_path = common / "verify-reviews" / f"{review_id}.receipt.json"
-        rec = json.loads(rec_path.read_text())
-        rec["origin"] = {"machine": "other-machine", "git_dir": "/other/.git"}
-        rec_path.write_text(json.dumps(rec))
-        (self.root / "app.py").write_text("a = 3\n")
-        self.refused("review-start", "--delta", review_id, says=("made in other-machine:/other/.git", "full review"))
+        (self.root / "app.py").write_text("a = 4\n")
+        self.refused("review-start", "--delta", review_id, says=("no request or no receipt",))
 
-        del rec["origin"]
-        rec_path.write_text(json.dumps(rec))
-        self.refused("review-start", "--delta", review_id, says=("predates 1.23.0", "full review"))
+    def legacy_verdict(self):
+        """A FORMAT 5 verdict for the current contents, as `record` wrote before 1.22.0."""
+        contents = json.loads(subprocess.run(
+            [sys.executable, "-c", "import importlib.util,json,sys;"
+             f"s=importlib.util.spec_from_file_location('v',{str(SCRIPT)!r});m=importlib.util.module_from_spec(s);"
+             "s.loader.exec_module(m);from pathlib import Path;print(json.dumps(m.tree_contents(Path('.'))))"],
+            cwd=self.root, capture_output=True, text=True, check=True).stdout)
+        lines = "".join(f"{entry} {path}\n" for path, entry in sorted(contents.items()))
+        (self.root / ".claude").mkdir(exist_ok=True)
+        (self.root / ".claude" / ".verify-state.json").write_text(json.dumps({
+            "format": 5, "verdict": "READY", "headSha": git(self.root, "rev-parse", "HEAD"),
+            "treeDigest": hashlib.sha256(lines.encode()).hexdigest(), "contents": contents, "accepted": []}))
+
+    def test_a_legacy_verdict_still_checks_but_is_never_extended(self):
+        self.legacy_verdict()
+        self.assertEqual(self.code("check"), 0)
+        (self.root / "app.py").write_text("a = 5\n")
+        self.refused("review-start", "--delta", says=("review-start --full",))
+
+    def test_a_receipt_is_written_once(self):
+        review_id, _ = start(self.run_)
+        end(self.run_, review_id, "NEEDS_FIX")
+        self.refused("review-end", review_id, "READY", "--reviewer", "native", says=("already ended",))
+
+    def test_review_end_names_its_reviewer(self):
+        review_id, _ = start(self.run_)
+        self.refused("review-end", review_id, "READY", "--reviewer", "me", says=("--reviewer names the run",))
+        self.assertEqual(self.code("review-end", review_id, "READY", "--reviewer", "attested:codex:verify-r1"), 0)
+        self.assertEqual(self.code("record"), 0)
+        self.assertEqual(self.state()["review"]["reviewer"], "attested:codex:verify-r1")
 
     def test_any_reader_t3_offers_is_recorded_under_its_real_provider_and_model(self):
         # 2026-12-13: Codex's quota ran out and a Gemini read could only be recorded as
         # `attested:codex:gemini-...`. The identity's shape is checked, never a list.
-        common = Path(os.path.realpath(git(self.root, "rev-parse", "--path-format=absolute", "--git-common-dir")))
         for reader in ("attested:antigravity:gemini-4-neon:verify-r1", "attested:cursor:grok-4.7:verify-r1",
-                       "attested:zephyr-labs:quill/9-max@2:verify-r1",
-                       "reader:zephyr-labs:quill/9-max@2:session-1"):
+                       "attested:zephyr-labs:quill/9-max@2:verify-r1"):  # a provider no one has heard of
             with self.subTest(reader=reader):
                 (self.root / "app.py").write_text(f"reader = {reader!r}\n")  # contents of its own
                 review_id, _ = start(self.run_)
                 self.assertEqual(self.code("review-end", review_id, "READY", "--reviewer", reader), 0)
-                receipt = json.loads((common / "verify-reviews" / f"{review_id}.receipt.json").read_text())
-                self.assertEqual(receipt["reviewer"], reader)
+                self.assertEqual(self.code("record"), 0)
+                self.assertEqual(self.state()["review"]["reviewer"], reader)
 
     def test_the_earlier_identities_stay_valid(self):
         # The forms written before 1.22.5, tonight's workaround included, are not refused.
@@ -239,11 +261,17 @@ class Binding(unittest.TestCase):
     def test_an_identity_without_its_parts_is_refused(self):
         for reader in ("attested:", "attested:codex", "attested::verify-r1", "attested:codex:a b", "nativex",
                        "attested:codex:gpt-6.3-astra::", "attested:codex:gpt-6.3-astra::verify-r1",
-                       "attested:openrouter:deepseek/r1:free:", "reader:", "reader:codex"):
+                       "attested:openrouter:deepseek/r1:free:"):
             with self.subTest(reader=reader):
                 review_id, _ = start(self.run_)
                 self.refused("review-end", review_id, "READY", "--reviewer", reader,
                              says=("attested:<provider>:<model>:<clientRequestId>",))
+
+    def test_review_state_stays_out_of_the_checkout(self):
+        review_id, _ = start(self.run_)
+        common = Path(git(self.root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        self.assertTrue((common / "verify-reviews" / f"{review_id}.json").is_file())
+        self.assertEqual(git(self.root, "status", "--porcelain", "--ignored", "--", ".claude"), "")
 
     # --- integration of main ---------------------------------------------------------
 
@@ -254,199 +282,51 @@ class Binding(unittest.TestCase):
         git(self.root, "push", "-q", "origin", "main")
         git(self.root, "fetch", "-q", "origin")
         git(self.root, "checkout", "-q", "feature")
-        return git(self.root, "rev-parse", "origin/main")
+
+    def test_a_clean_integration_needs_no_review(self):
+        self.assertEqual(reviewed_record(self.run_).returncode, 0)
+        git(self.root, "commit", "-q", "-am", "feature")
+        self.main_moves("s = 'main'\n")
+        git(self.root, "merge", "-q", "--no-edit", "origin/main")
+        self.assertEqual(self.code("integrate"), 0)
+        self.assertEqual(self.code("check", "--commit", "HEAD"), 0)
 
     def conflict_merge(self):
         (self.root / "shared.py").write_text("s = 'feature'\n")
-        reviewed(self.run_)
-        self.commit("feature edits shared")
-        main_tip = self.main_moves("s = 'main'\n")
+        self.assertEqual(reviewed_record(self.run_).returncode, 0)
+        git(self.root, "commit", "-q", "-am", "feature")
+        self.main_moves("s = 'main'\n")
         subprocess.run(["git", "merge", "--no-edit", "origin/main"], cwd=self.root, capture_output=True)
         (self.root / "shared.py").write_text("s = 'resolved'\n")
         git(self.root, "add", "shared.py")
         git(self.root, "commit", "-q", "--no-edit")
-        return git(self.root, "rev-parse", "HEAD"), main_tip
 
-    def test_direct_landing_binds_the_committed_tree_and_fetched_tip(self):
-        (self.root / "app.py").write_text("staged only\n")
-        git(self.root, "add", "app.py")
-        (self.root / "app.py").write_text("reviewed instead\n")
-        reviewed(self.run_)
-        git(self.root, "commit", "-qm", "staged")
-        bad = git(self.root, "rev-parse", "HEAD")
-        self.assertNotEqual(self.code("check-direct", bad, self.base), 0)
-        good = self.commit("reviewed")
-        self.assertEqual(self.code("check-direct", good, self.base), 0)
-        self.assertNotEqual(self.code("check-direct", good, bad), 0)
-        self.assertNotEqual(self.code("check-direct", "HEAD", self.base), 0)
-        other = self.commit_extra_change()
-        self.assertNotEqual(self.code("check-direct", other, self.base), 0)
-        self.assertNotEqual(self.code("check-direct", good, self.base), 0)
-        # HEAD moved after the check. The literal refspec still sends only the reviewed ID.
-        git(self.root, "push", "origin", good + ":refs/heads/main")
-        self.assertEqual(git(self.root, "ls-remote", "origin", "refs/heads/main").split()[0], good)
-
-    def test_conflict_push_uses_the_new_commit_and_trunk(self):
-        (self.root / "shared.py").write_text("s = 'feature'\n")
-        reviewed(self.run_)
-        old = self.commit("feature edits shared")
-        git(self.root, "push", "origin", old + ":refs/heads/topic")
-        tip = self.main_moves("s = 'trunk'\n")
-        git(self.root, "push", "origin", tip + ":refs/heads/trunk")
-        git(self.root, "remote", "set-head", "origin", "trunk")
-        self.assertNotEqual(subprocess.run(["git", "merge", "--no-edit", "refs/remotes/origin/trunk"],
-                                          cwd=self.root, capture_output=True).returncode, 0)
-        (self.root / "shared.py").write_text("s = 'resolved'\n")
-        new = self.commit("resolve trunk")
-        rid, _ = start(self.run_, "--integration", "--commit", new)
-        end(self.run_, rid)
-        self.assertTrue(vs.covers(str(self.root), new, tip)["covered"])
-        for sent in (old, new):
-            git(self.root, "push", "origin", sent + ":refs/heads/topic")
-            self.assertEqual(git(self.root, "ls-remote", "origin", "refs/heads/topic").split()[0], sent)
-        self.assertNotEqual(old, new)
-
-    def commit_extra_change(self):
-        (self.root / "extra").write_text("unreviewed\n")
-        return self.commit("unreviewed")
-
-    def test_literal_markers_in_conflicted_file_require_whole_file(self):
-        example = "<<<<<<< example\nleft\n=======\nright\n>>>>>>> sample\nplain\nmore\n"
-        (self.root / "shared.py").write_text(example + "feature\n")
-        reviewed(self.run_)
-        self.commit("example and feature")
-        self.main_moves(example + "main\n")
-        subprocess.run(["git", "merge", "--no-edit", "origin/main"], cwd=self.root, capture_output=True)
-        (self.root / "shared.py").write_text(example.replace("example", "edited") + "resolved\n")
-        self.commit("resolve and edit example")
-        _, report = start(self.run_, "--integration")
-        self.assertIn("Integration class: beyond-hunks", report)
-
-    def test_new_literal_markers_and_raw_non_ascii_path(self):
-        path = self.root / "é"
-        path.write_text("feature\n")
-        reviewed(self.run_)
-        self.commit("add path")
-        git(self.root, "checkout", "-q", "main")
-        path.write_text("main\n")
-        tip = self.commit("same path")
-        git(self.root, "push", "-q", "origin", "main")
-        git(self.root, "fetch", "-q", "origin")
-        git(self.root, "checkout", "-q", "feature")
-        subprocess.run(["git", "merge", "--no-edit", tip], cwd=self.root, capture_output=True)
-        path.write_text("<<<<<<< example\nleft\n=======\nright\n>>>>>>> label\nresolved\n")
-        self.commit("insert example")
-        rid, report = start(self.run_, "--integration")
-        self.assertEqual(vs.request_of(self.root, rid)["paths"], ["é"])
-        self.assertIn("Integration class: beyond-hunks", report)
-
-    def test_integration_review_and_delta_from_covered_merge_commit(self):
-        merge_head, main_tip = self.conflict_merge()
-        self.assertFalse(vs.covers(str(self.root), merge_head, main_tip)["covered"])
-        int_id, out = start(self.run_, "--integration")
-        request = vs.request_of(self.root, int_id)
-        # Both endpoints, including the conflict-marker blobs, outlive the sandbox.
-        diff = git(self.root, "diff", "--ignore-submodules=none", request["base"], request["tree"])
-        self.assertIn("+s = 'resolved'", diff)
-        self.assertIn("-<<<<<<<", diff)
-        self.assertIn("Integration class: hunks-only", out)
+    def test_a_conflict_then_record_is_refused_and_an_integration_review_covers(self):
+        # Worker: 28 records after "the merge had conflicts" with no reviewer between.
+        self.conflict_merge()
+        digest = self.state()["treeDigest"]
+        self.refused("integrate", says=("conflicted: shared.py", "review-start\n--integration"))
+        self.refused("record", says=("no reviewer's READY receipt",))
+        review_id, out = start(self.run_, "--integration")
         self.assertEqual(out.split("Paths to read")[1].split(), ["(1):", "shared.py"])
-        end(self.run_, int_id)
-        cov = vs.covers(str(self.root), merge_head, main_tip)
-        self.assertTrue(cov["covered"])
-        self.assertEqual(cov["how"], "reviewed integration")
-
-        # Fix after integration: delta starting from the covered merge commit (§4).
-        (self.root / "shared.py").write_text("s = 'fixed after integration'\n")
-        delta_id, out = start(self.run_, "--delta", "--from", merge_head)
-        self.assertIn(f"from commit {merge_head[:12]}", out)
-        self.assertIn("shared.py", out.split("Paths to read")[1])
-        end(self.run_, delta_id)
-        fix_head = self.commit("fix: after integration")
-        cov2 = vs.covers(str(self.root), fix_head, main_tip)
-        self.assertTrue(cov2["covered"])
-        self.assertEqual(cov2["how"], "reviewed")
-        self.assertIn(int_id, cov2["receipts"])
-        self.assertIn(delta_id, cov2["receipts"])
-
-    def test_clean_merge_needs_no_integration_review_and_is_covered_by_rule_2(self):
-        reviewed(self.run_)
-        self.commit("feature")
-        main_tip = self.main_moves("s = 'main'\n")
-        git(self.root, "merge", "-q", "--no-edit", "origin/main")
-        merge_head = git(self.root, "rev-parse", "HEAD")
-        self.refused("review-start", "--integration", says=("clean merge", "publish"))
-        cov = vs.covers(str(self.root), merge_head, main_tip)
-        self.assertTrue(cov["covered"])
-        self.assertEqual(cov["how"], "clean merge of main")
-
-    def test_review_start_refuses_what_publish_would_refuse(self):
-        """F7 (the full read's exp2): after a clean merge of main, a plain `--delta` continues
-        the receipt from before the merge; a commit of it is never covered, so review-start
-        refuses before a reviewer reads, writes nothing, and names the delta from the merge.
-        That delta is accepted and its commit covered (§4, review-start asks the rule)."""
-        reviews = Path(git(self.root, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "verify-reviews"
-        reviewed(self.run_)
-        self.commit("feature")
-        main_tip = self.main_moves("s = 'main'\n")
-        git(self.root, "merge", "-q", "--no-edit", "origin/main")
-        merge_head = git(self.root, "rev-parse", "HEAD")
-        self.assertTrue(vs.covers(str(self.root), merge_head, main_tip)["covered"])
-        (self.root / "app.py").write_text("a = 3\n")
-
-        def state():
-            return sorted(reviews.iterdir()), git(self.root, "for-each-ref", "refs/verify-reviews/")
-
-        before = state()
-        out = self.refused("review-start", "--delta", says=(f"`review-start --delta --from {merge_head}`",))
-        self.assertNotIn("git fetch origin", out)
-        self.assertEqual(state(), before)
-
-        delta_id = reviewed(self.run_, "--delta", "--from", merge_head)
-        fix_head = self.commit("fix after the merge")
-        cov = vs.covers(str(self.root), fix_head, main_tip)
-        self.assertTrue(cov["covered"], cov["reason"])
-        self.assertIn(delta_id, cov["receipts"])
-
-        # The base-null doubt: with no tracked main the rule cannot be asked about any review
-        # (it takes the base from that main), so each kind is refused, naming how to track
-        # one and to run the same review again (the delta read's D6).
-        git(self.root, "update-ref", "-d", "refs/remotes/origin/HEAD")
-        git(self.root, "update-ref", "-d", "refs/remotes/origin/main")
-        (self.root / "app.py").write_text("a = 4\n")
-        before = state()
-        for kind in (("--full",), ("--delta", "--from", fix_head)):
-            out = self.refused("review-start", *kind, says=(
-                "tracks no main", "`git remote set-head origin --auto`", "then the same `review-start` again"))
-            self.assertNotIn("review-start --full", out)
-        self.assertEqual(state(), before)
-
-    def test_review_start_names_the_commit_it_was_given(self):
-        """D2 of the delta read: `review-start --commit <C>` refused names a review of C, not of
-        the checkout's HEAD, and that review starts (INTERFACE "The cure holds")."""
-        reviewed(self.run_)
-        self.commit("feature")
-        main_tip = self.main_moves("s = 'main'\n")
-        git(self.root, "merge", "-q", "--no-edit", "origin/main")
-        merge_head = git(self.root, "rev-parse", "HEAD")
-        (self.root / "app.py").write_text("a = 3\n")
-        fix = self.commit("fix after the merge")
-        git(self.root, "checkout", "-q", "--detach", self.base)
-        self.refused("review-start", "--delta", "--commit", fix,
-                     says=(f"`review-start --delta --from {merge_head} --commit {fix}`",))
-        reviewed(self.run_, "--delta", "--from", merge_head, "--commit", fix)
-        self.assertTrue(vs.covers(str(self.root), fix, main_tip)["covered"])
+        end(self.run_, review_id)
+        self.assertEqual(self.code("record"), 0)
+        self.assertEqual(self.code("check", "--commit", "HEAD"), 0)
+        self.assertEqual(self.state()["treeDigest"], digest)
+        self.assertEqual(self.state()["accepted"][-1]["review"]["id"], review_id)
 
     def test_an_integration_review_needs_a_clean_checkout(self):
         self.conflict_merge()
         (self.root / "shared.py").write_text("s = 'unstaged correction'\n")
         self.refused("review-start", "--integration", says=("must equal HEAD",))
 
-    def test_review_state_stays_out_of_the_checkout(self):
-        review_id, _ = start(self.run_)
-        common = Path(git(self.root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
-        self.assertTrue((common / "verify-reviews" / f"{review_id}.json").is_file())
-        self.assertEqual(git(self.root, "status", "--porcelain", "--ignored", "--", ".claude"), "")
+    def test_an_integration_receipt_does_not_cover_a_moved_head(self):
+        self.conflict_merge()
+        review_id, _ = start(self.run_, "--integration")
+        end(self.run_, review_id)
+        (self.root / "app.py").write_text("a = 'after the merge review'\n")
+        git(self.root, "commit", "-q", "-am", "later")
+        self.refused("record")
 
 
 if __name__ == "__main__":

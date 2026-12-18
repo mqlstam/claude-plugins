@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 """Wait until GitHub has settled a PR's mergeability for the commit just pushed.
 
-    python3 wait-mergeable.py <pr> --head <sha> --repo owner/name [--base <branch>] [--queue]
+    python3 wait-mergeable.py <pr> --head <sha> --repo owner/name [--queue]
 
 Run it with `run_in_background: true` and act on the completion notification.
-`--queue` when the base branch requires a merge queue (`publish` printed `queue=yes`).
+`--queue` when the base branch requires a merge queue (`merge-queue.py mode` exit 0).
 `--repo` is required: gh's default repository need not be the PR's (a fork, `gh repo
-set-default`), and a state read there belongs to another PR. `publish` prints `repo=`.
-`--base` refuses a PR whose base branch was retargeted to another branch before the merge
-call (exit 8, `base_moved`, or `landed_elsewhere` if already merged into another branch).
+set-default`), and a state read there belongs to another PR. `mode` prints `repo=`.
 
 Why: GitHub recomputes mergeability in the background after every push. Until it
 has, `mergeStateStatus` reads UNKNOWN, or still describes the PREVIOUS head, and a
@@ -26,8 +24,6 @@ Exit status and the last line printed (`merge_state=<STATE> head=<sha>`):
   6  UNSTABLE at the bound: mergeable, but a check that is not required is
      failing or still pending. Name it (`gh pr checks <pr>`) when you merge.
   7  the PR is no longer open (merged or closed): read `gh pr view`.
-  8  the PR's base branch is not `--base` (retargeted before the merge, or already
-     merged into another branch): STOP and report.
   2  usage, or `gh` could not be run.
 
 With `--queue` the queue, not this PR, builds on main, so two states change:
@@ -67,7 +63,7 @@ SETTLED_QUEUE = {"CLEAN": 0, "HAS_HOOKS": 0, "BEHIND": 0, "DIRTY": 3}
 
 
 def read(pr: str, repo: str) -> dict | None:
-    cmd = ["gh", "pr", "view", pr, "--json", "state,mergeStateStatus,headRefOid,baseRefName,mergeCommit", "--repo", repo]
+    cmd = ["gh", "pr", "view", pr, "--json", "state,mergeStateStatus,headRefOid", "--repo", repo]
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
@@ -81,8 +77,7 @@ def read(pr: str, repo: str) -> dict | None:
 
 
 def wait(pr: str, head: str, repo: str, deadline_s: float, poll_s: float,
-         clock=time.monotonic, sleep=time.sleep, queue: bool = False,
-         base: str | None = None) -> tuple[int, str]:
+         clock=time.monotonic, sleep=time.sleep, queue: bool = False) -> tuple[int, str]:
     end = clock() + deadline_s
     settled = SETTLED_QUEUE if queue else SETTLED
     last = "UNKNOWN"
@@ -91,19 +86,8 @@ def wait(pr: str, head: str, repo: str, deadline_s: float, poll_s: float,
         view = read(pr, repo)
         if view is not None:
             last_head = str(view.get("headRefOid") or "-")
-            actual_base = str(view.get("baseRefName") or "")
-            if view.get("state") == "MERGED" and base is not None and actual_base != base:
-                merge_id = (view.get("mergeCommit") or {}).get("oid") or "-"
-                moved = "" if last_head.startswith(head) or head.startswith(last_head) else f"head_moved expected_head={head} "
-                return 8, (f"landed_elsewhere base={actual_base or '-'} commit={merge_id} pr={pr} {moved}"
-                           f"head={last_head} (expected {base}): PR merged into "
-                           f"{actual_base or '-'}, not {base}; STOP and report")
             if view.get("state") != "OPEN":
                 return 7, f"pr_state={view.get('state')} head={last_head}"
-            if base is not None and actual_base != base:
-                return 8, (f"base_moved pr={pr} base={actual_base or '-'} (expected {base}) "
-                           f"head={last_head}: PR targets {actual_base or '-'}, not {base}; "
-                           "STOP and report")
             if last_head.startswith(head) or head.startswith(last_head):
                 last = str(view.get("mergeStateStatus") or "UNKNOWN")
                 if last in settled:
@@ -126,25 +110,17 @@ def _repo(text: str) -> str:
     return text
 
 
-def _branch(text: str) -> str:
-    if not text or any(ch.isspace() for ch in text):
-        raise argparse.ArgumentTypeError(f"{text!r} is not a branch name")
-    return text
-
-
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("pr")
     ap.add_argument("--head", required=True, help="the commit just pushed")
-    ap.add_argument("--repo", required=True, type=_repo, help="owner/name of the PR's repository (`publish` prints it)")
-    ap.add_argument("--base", type=_branch, help="expected base branch (`publish` prints `base=`); refuses a retargeted PR")
+    ap.add_argument("--repo", required=True, type=_repo, help="owner/name of the PR's repository (`mode` prints it)")
     ap.add_argument("--deadline-s", type=float, default=DEADLINE_S)
     ap.add_argument("--poll-s", type=float, default=POLL_S)
     ap.add_argument("--queue", action="store_true",
-                    help="the base branch lands through a merge queue (`publish` printed `queue=yes`)")
+                    help="the base branch lands through a merge queue (merge-queue.py mode)")
     args = ap.parse_args(argv)
-    code, line = wait(args.pr, args.head, args.repo, args.deadline_s, args.poll_s,
-                      queue=args.queue, base=args.base)
+    code, line = wait(args.pr, args.head, args.repo, args.deadline_s, args.poll_s, queue=args.queue)
     print(line, flush=True)
     return code
 
