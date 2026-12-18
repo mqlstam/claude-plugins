@@ -6,6 +6,7 @@ whole. Real git in scratch worlds under /tmp and the property suite's server mod
 GitHub."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -66,10 +67,14 @@ def _hold(w: World, commit: str, repo: Path | None = None) -> dict | None:
     return json.loads(path.read_text()) if path.exists() else None
 
 
-def _hold_url(w: World, hold: dict) -> str:
-    """The `target_url` a hold's `pending` carries: its commit and its id (INTERFACE.md
-    section 4)."""
-    return f"https://github.com/{w.server.full_name()}/commit/{hold['commit']}#verify-hold-{hold['id']}"
+def _hold_url(w: World, hold: dict, repo: Path | None = None) -> str:
+    """The `target_url` a hold's `pending` posted from a clone (w.dev unless named) carries:
+    its commit and its place there, the first 16 hex digits of the SHA-256 of the hold's id,
+    the machine label and the real path of the clone's common git directory, one per line
+    (INTERFACE.md section 4)."""
+    common = os.path.realpath(str(vv.GitPort.common_git_dir(str(repo or w.dev))))
+    place = hashlib.sha256("\n".join((hold["id"], "desktop", common)).encode("utf-8")).hexdigest()[:16]
+    return f"https://github.com/{w.server.full_name()}/commit/{hold['commit']}#verify-hold-{place}"
 
 
 def _base_now(w: World, head: str) -> str | None:
@@ -901,6 +906,39 @@ class AFinishedHoldsPendingTest(unittest.TestCase):
             in_b = _withdraw(w, u, b)
             self.assertEqual((in_b["outcome"], in_b["released"], in_b["pending"]), ("withdrawn", [], []), in_b)
             self.assertIsNone(_hold(w, u, b))
+            self.assertEqual(w.server.newest(g), on_g)
+            self.assertEqual(_hold(w, u), dev_hold)
+            whole = _withdraw(w, u)
+            self.assertEqual((whole["outcome"], whole["republish"], whole["released"]), ("withdrawn", [g], []), whole)
+            self.assertIsNone(_hold(w, u))
+
+        w = _run_world(build)
+        self.assertEqual([str(red) for red in w.problems], [])
+
+    def test_a_copy_of_the_clone_takes_no_pending_of_the_original_as_its_own(self):
+        """dev's stopped `withdraw U` put its hold's `pending` on G. A copy of dev's clone at
+        another path carries the hold file, id included, yet the place its whole `withdraw
+        U` computes names the copy, not dev: G's URL is not its own, and it releases nothing.
+        G keeps dev's `pending` and URL while dev's hold stands, until dev's own whole call
+        judges it (the read of 3677fe0, finding 1; INTERFACE e81)."""
+
+        def build(w: World):
+            g = w.change(w.base, "G", {"g": "copied-hold-g"})
+            w.review(g)
+            self.assertEqual(_publish(w, g)["outcome"], "published")
+            u = w.change(w.base, "U", {"u": "copied-hold-u"})
+            w.send(u)
+            w.server.arm("statuses", 1, after_post=True)
+            self.assertEqual(_withdraw(w, u)["outcome"], "unread")
+            dev_hold = _hold(w, u)
+            on_g = w.server.newest(g)
+            self.assertEqual(on_g["target_url"], _hold_url(w, dev_hold))
+            copy = w.register(shutil.copytree(w.dev, w.root / "duplicate", symlinks=True))
+            self.assertEqual(_hold(w, u, copy), dev_hold)
+            self.assertNotEqual(_hold_url(w, dev_hold, copy), on_g["target_url"])
+            in_copy = _withdraw(w, u, copy)
+            self.assertEqual((in_copy["outcome"], in_copy["released"]), ("withdrawn", []), in_copy)
+            self.assertIsNone(_hold(w, u, copy))
             self.assertEqual(w.server.newest(g), on_g)
             self.assertEqual(_hold(w, u), dev_hold)
             whole = _withdraw(w, u)
