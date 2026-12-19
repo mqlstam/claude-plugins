@@ -9,6 +9,7 @@
     verify-state.py withdraw <commit> --reason <text>
     verify-state.py check-direct <commit> <fetched-main>
     verify-state.py adopt-squash --repo <owner/name>
+    verify-state.py adopt-old-receipts
 
 Landing v2 (plugin 1.23.0):
 - Coverage has one source: the review receipts in `<git-common-dir>/verify-reviews/`
@@ -50,6 +51,9 @@ Landing v2 (plugin 1.23.0):
   It writes no status. Use the same literal commit ID as the push source.
 - `adopt-squash` prints the `git merge -s ours` command for the agent to run; it runs no
   merge itself.
+- `adopt-old-receipts` gives each receipt ended before 1.23.0, which names no origin, this
+  clone's place, once, in the clone where those reviews were made (plugin 1.24.0, the move
+  from 1.22.x). Without it no review ended before the upgrade covers anything.
 """
 from __future__ import annotations
 
@@ -308,7 +312,10 @@ def receipt_of(root: Path, review_id: str | None) -> dict | None:
 def _origin_mismatch_reason(receipt: dict, current_machine: str | None, current_git_dir: str) -> str | None:
     origin = receipt.get("origin")
     if not isinstance(origin, dict):
-        return "this review predates 1.23.0 (no origin recorded); here it takes a full review"
+        return (
+            "this review predates 1.23.0 (no origin recorded); run `verify-state.py adopt-old-receipts` "
+            "in the clone where it was made, or here it takes a full review"
+        )
     orig_machine = origin.get("machine")
     orig_git_dir = origin.get("git_dir")
     if not isinstance(orig_machine, str) or not orig_machine or not isinstance(orig_git_dir, str) or not orig_git_dir:
@@ -734,6 +741,42 @@ def review_end(root: Path, review_id: str, verdict: str, reviewer: str) -> int:
     return 0
 
 
+# --- adopt-old-receipts (the move from 1.22.x, plugin 1.24.0) ---------------------
+
+
+def adopt_old_receipts(root: Path) -> int:
+    """Give every receipt of this clone that names no `origin` this clone's place: the
+    machine's identifier and the real common git directory, as `review-end` writes them
+    since 1.23.0, beside the time of the adoption. A receipt ended before 1.23.0 names no
+    place, and the rule believes none without one, so without this every review ended
+    before the upgrade would take a full review again. The command asserts that those
+    reviews were made here, which nothing in an old receipt shows: it is run in the clone
+    where they were made, as 1.22.x believed them there. Where a clone was moved or copied
+    before it runs, the place it is run takes them, as 1.22.x took them anywhere. A receipt
+    that names an origin, valid or not, stays as it is, so a second run adopts nothing."""
+    machine_id = read_machine_id()
+    if machine_id is None:
+        print(
+            "refused: missing machine identifier (/etc/machine-id on Linux or IOPlatformUUID on macOS); "
+            "cannot record receipt origin"
+        )
+        return 1
+    common_real = os.path.realpath(str(common_git_dir(root)))
+    directory = reviews_dir(root)
+    adopted = 0
+    at = now()
+    for path in sorted(directory.glob("*.receipt.json")) if directory.is_dir() else []:
+        receipt = read_json(path)
+        if receipt is None or "origin" in receipt:
+            continue
+        receipt["origin"] = {"machine": machine_id, "git_dir": common_real}
+        receipt["adopted"] = at
+        write_json(path, receipt)
+        adopted += 1
+    print(f"adopted {adopted} receipt(s) without an origin as made at {machine_id}:{common_real}")
+    return 0
+
+
 # --- adopt-squash (prints the command; never runs git merge itself, §6 & §12) -----
 
 
@@ -915,7 +958,8 @@ def _usage() -> int:
         "review-end <id> READY|NEEDS_FIX --reviewer <identity> | "
         "publish [<commit>] | "
         "withdraw <commit> --reason <text> | "
-        "check-direct <commit> <fetched-main> | adopt-squash --repo <owner/name>\n"
+        "check-direct <commit> <fetched-main> | adopt-squash --repo <owner/name> | "
+        "adopt-old-receipts\n"
         "withdraw judges the commit in this clone: fetch it first (`git fetch origin <commit>`), "
         "or the withdrawal stops and holds every review here until it is run again",
         file=sys.stderr,
@@ -983,6 +1027,9 @@ def main(argv: list[str]) -> int:
             root = toplevel()
             print_holds(root)
             return adopt_squash(root, args[2])
+        if args == ["adopt-old-receipts"]:
+            root = toplevel()
+            return _one_at_a_time(root, "adopt-old-receipts", lambda: adopt_old_receipts(root))
     except Refusal as refusal:
         print(f"refused: {refusal}")
         return 1

@@ -214,6 +214,38 @@ class Binding(unittest.TestCase):
         rec_path.write_text(json.dumps(rec))
         self.refused("review-start", "--delta", review_id, says=("predates 1.23.0", "full review"))
 
+    def test_a_review_ended_before_123_covers_again_once_its_clone_adopts_it(self):
+        # 2026-12-18: 1.23.0 believed no receipt without an origin, and every review in
+        # Endoxia's clones was ended by 1.22.x, so every open PR would have needed a full
+        # review again. The clone where they were made adopts them; elsewhere they stay out.
+        common = Path(os.path.realpath(git(self.root, "rev-parse", "--path-format=absolute", "--git-common-dir")))
+        old_id, _ = start(self.run_)
+        end(self.run_, old_id)
+        head = self.commit("feat: reviewed under 1.22.x")
+        foreign_id, _ = start(self.run_, "--full", "--commit", self.base)
+        end(self.run_, foreign_id)
+        old_path = common / "verify-reviews" / f"{old_id}.receipt.json"
+        foreign_path = common / "verify-reviews" / f"{foreign_id}.receipt.json"
+        old = json.loads(old_path.read_text())
+        del old["origin"]
+        old_path.write_text(json.dumps(old))
+        foreign = json.loads(foreign_path.read_text())
+        foreign["origin"] = {"machine": "other-machine", "git_dir": "/other/.git"}
+        foreign_path.write_text(json.dumps(foreign))
+        self.assertFalse(vs.covers(str(self.root), head, self.base)["covered"])
+
+        result = self.run_("adopt-old-receipts")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("adopted 1 receipt(s)", result.stdout)
+        adopted = json.loads(old_path.read_text())
+        self.assertEqual(adopted["origin"], {"machine": vs.read_machine_id(), "git_dir": str(common)})
+        self.assertEqual({k: v for k, v in adopted.items() if k not in ("origin", "adopted")}, old)
+        self.assertEqual(json.loads(foreign_path.read_text()), foreign)
+        self.assertTrue(vs.covers(str(self.root), head, self.base)["covered"])
+        (self.root / "app.py").write_text("a = 3\n")
+        start(self.run_, "--delta", old_id)
+        self.assertIn("adopted 0 receipt(s)", self.run_("adopt-old-receipts").stdout)
+
     def test_any_reader_t3_offers_is_recorded_under_its_real_provider_and_model(self):
         # 2026-12-13: Codex's quota ran out and a Gemini read could only be recorded as
         # `attested:codex:gemini-...`. The identity's shape is checked, never a list.
