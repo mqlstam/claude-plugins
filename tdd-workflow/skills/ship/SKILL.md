@@ -111,9 +111,9 @@ Yours:
 - `head_moved`: someone pushed. Only for an open PR, until the ruleset requires `verify/verdict`, run
   `$S/merge-queue.py dequeue <PR> --repo <repo>` first (its auto-merge may still be on),
   then report it; that head lands only with its own verdict.
-- An answer that ignores receipts `(no origin)`: those reviews were ended before 1.23.0.
-  In the clone where they were made, `$S/verify-state.py adopt-old-receipts` once, then
-  `publish` again; anywhere else the change takes a full review.
+- An answer that ignores receipts `(no origin)`: those reviews were ended by a plugin
+  before 1.23.0. A clone adopts them once, at the upgrade and before its first `withdraw`
+  (`$S/verify-state.py adopt-old-receipts`); one it refuses takes a full review.
 - A verdict that turns out wrong:
   `$S/verify-state.py withdraw <commit> --reason "<why>"`, in a clone that holds the
   commit (`git fetch origin <commit>` first), and

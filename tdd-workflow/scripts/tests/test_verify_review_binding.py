@@ -244,7 +244,33 @@ class Binding(unittest.TestCase):
         self.assertTrue(vs.covers(str(self.root), head, self.base)["covered"])
         (self.root / "app.py").write_text("a = 3\n")
         start(self.run_, "--delta", old_id)
-        self.assertIn("adopted 0 receipt(s)", self.run_("adopt-old-receipts").stdout)
+        # Once per clone: a receipt without an origin ended later takes a full review.
+        late_id, _ = start(self.run_)
+        end(self.run_, late_id)
+        late_path = common / "verify-reviews" / f"{late_id}.receipt.json"
+        late = json.loads(late_path.read_text())
+        del late["origin"]
+        late_path.write_text(json.dumps(late))
+        self.refused("adopt-old-receipts", says=("adopted its old receipts at", "full review"))
+        self.assertNotIn("origin", json.loads(late_path.read_text()))
+
+    def test_old_receipts_are_not_adopted_after_a_withdrawal(self):
+        # READ-1 F1: a withdrawal marks only receipts the rule believes, so one without an
+        # origin stays unmarked; adopting it afterwards would bring the withdrawn review back.
+        common = Path(os.path.realpath(git(self.root, "rev-parse", "--path-format=absolute", "--git-common-dir")))
+        old_id, _ = start(self.run_)
+        end(self.run_, old_id)
+        old_path = common / "verify-reviews" / f"{old_id}.receipt.json"
+        old = json.loads(old_path.read_text())
+        del old["origin"]
+        old_path.write_text(json.dumps(old))
+        for marker in ("0123456789abcdef.withdrawn.json", f"{'a' * 40}.hold.json"):
+            path = common / "verify-reviews" / marker
+            path.write_text("{}\n")
+            self.refused("adopt-old-receipts", says=("withdrawal has run", "full review"))
+            self.assertEqual(json.loads(old_path.read_text()), old)
+            self.assertFalse((common / "verify-reviews" / "old-receipts-adopted.json").exists())
+            path.unlink()
 
     def test_any_reader_t3_offers_is_recorded_under_its_real_provider_and_model(self):
         # 2026-12-13: Codex's quota ran out and a Gemini read could only be recorded as
