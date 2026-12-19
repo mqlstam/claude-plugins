@@ -284,18 +284,54 @@ class Fixes1223Test(Base):
             os.kill(pid, 0)
         except ProcessLookupError:
             return False
-        # A zombie still answers kill(0): read its state where the system shows it.
+        # A zombie still answers kill(0), and so does a task while its parent reaps it: it
+        # then shows X ("Dead" in proc(5)) until its pid is freed. Read the state where the
+        # system shows it.
         try:
             state = Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1]
         except OSError:  # it ended while being read, or there is no /proc
             return not sys.platform.startswith("linux")  # gone on Linux; no /proc elsewhere
-        return not state.startswith("Z")
+        return state[:1] not in ("Z", "X")
 
     def gone(self, *pids):
+        # One reading per pass decides, so no later reading can contradict the one that
+        # ended the wait.
         end = time.monotonic() + 5
-        while any(self.alive(p) for p in pids) and time.monotonic() < end:
+        while True:
+            if not any(self.alive(p) for p in pids):
+                return True
+            if time.monotonic() >= end:
+                return False
             time.sleep(0.05)
-        return not any(self.alive(p) for p in pids)
+
+    def test_the_reading_that_ends_the_wait_decides_it(self):
+        # The fault CI on bfca75d met: a reading says the child is dead, ending the wait, and
+        # a later one says alive (a task being reaped shows X while kill(0) still finds it).
+        readings = iter([False])
+        with unittest.mock.patch.object(self, "alive", lambda pid: next(readings, True)):
+            self.assertTrue(self.gone(os.getpid()), "a later reading overruled the one that ended the wait")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the state is read from /proc")
+    def test_a_zombie_is_gone_at_the_first_reading(self):
+        # Green on bfca75d's helpers too (they already counted Z as dead): this holds the
+        # zombie branch on a real zombie; the test above holds the fix.
+        pid = os.fork()
+        if pid == 0:
+            os._exit(0)
+        try:
+            # A child that exits at once is a zombie within milliseconds; 10 s only bounds a
+            # fork that went wrong.
+            end = time.monotonic() + 10
+            while not Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1].startswith("Z"):
+                self.assertLess(time.monotonic(), end, "the child never became a zombie")
+                time.sleep(0.01)
+            self.assertFalse(self.alive(pid))
+            start = time.monotonic()
+            self.assertTrue(self.gone(pid))
+            # One reading answers at once; 1 s is far above that and far below gone()'s 5 s wait.
+            self.assertLess(time.monotonic() - start, 1)
+        finally:
+            os.waitpid(pid, 0)
 
     def hook_like(self, pids):
         """A fake gh that starts a grandchild (a hook, git's ssh) and waits on it."""
@@ -512,6 +548,20 @@ class Fixes1223Test(Base):
             with self.assertRaises(tok.TokenError):
                 tok.app_jwt(self.config, NOW)
         self.assertLess(time.monotonic() - start, 10)
+
+    def test_the_signature_never_passes_through_a_file(self):
+        """The App's signature is what a token is minted from: openssl hands it over a pipe.
+        The stand-in answers only when its stdin and stdout are pipes; a temporary file there,
+        even an unlinked one, is refused."""
+        env = self.fake_on_path("openssl", "\n".join((
+            "import os, stat, sys",
+            "if not all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in (0, 1)):",
+            "    sys.exit('not a pipe')",
+            "sys.stdin.buffer.read()",
+            "sys.stdout.buffer.write(b'signature')")))
+        with unittest.mock.patch.dict(os.environ, env):
+            jwt = tok.app_jwt(self.config, NOW)
+        self.assertEqual(jwt.rsplit(".", 1)[1], tok._b64(b"signature"))
 
     def test_a_branch_push_carries_no_tag_under_push_follow_tags(self):
         root = Path(self.tmp.name)
