@@ -5,22 +5,37 @@ name: tdd-workflow tests
 
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
 
 permissions:
   contents: read
 
+# Every run step under `bash -eo pipefail`: a command that fails fails its step, also
+# inside a pipe.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   suite:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Each bound ends a hung test instead of GitHub's six hours, at twice the slowest
+        # time GitHub took for that job. The property suite's seed range and mutation
+        # witnesses run in tdd-workflow-proof.yml.
+        include:
+          - os: ubuntu-latest
+            # This job took 20m51s at 40a8954 (run 50358956426). Twice that rounds up to 42 minutes.
+            timeout: 42
+          - os: macos-latest
+            # This job, after the system-only split, took 12m44s at 919bd2c (run 50183050033).
+            # Twice that rounds up to 26 minutes.
+            timeout: 26
     runs-on: ${{ matrix.os }}
-    # The suite takes under a minute on a laptop; ten leaves room for a slow runner and
-    # ends a hung test instead of GitHub's six hours.
-    timeout-minutes: 10
+    timeout-minutes: ${{ matrix.timeout }}
     steps:
       # GitHub's own checkout, pinned to the commit of v7.0.1.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -30,8 +45,16 @@ jobs:
         run: |
           git config --global user.name "tdd-workflow tests"
           git config --global user.email "tests@invalid"
+      # Linux runs every test. The macOS job runs those a system can change and skips the
+      # ones whose result no system changes (tests/logic_only.py): at 0378cc0 (run
+      # 50048198401) the macOS runner took 2 to 9 times Linux's time per test file.
+      - name: The tests a system can change, alone, on macOS
+        if: runner.os == 'macOS'
+        run: echo "TDD_WORKFLOW_SYSTEM_ONLY=1" >> "$GITHUB_ENV"
       - name: Suite
         run: |
           python3 --version
           openssl version
-          python3 -m unittest discover -s tdd-workflow/scripts/tests
+          # -v names each test as it starts, so a test cut off by the bound shows; the
+          # ten slowest are listed at the end, for the next time a bound is set.
+          python3 -m unittest discover -s tdd-workflow/scripts/tests -v --durations 10

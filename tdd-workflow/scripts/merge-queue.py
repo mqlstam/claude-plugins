@@ -11,11 +11,14 @@
         repo waits for a queue that never merges.
         <B> defaults to the repository's default branch.
 
-    python3 merge-queue.py await <PR> --head <SHA> --slice-min <m> --repo owner/name [--until <epoch>]
-        Waits until the queue has merged the PR, in foreground slices, the way
-        release-run.py `await` waits for a run. Exit status and the last line:
-          0  `merged=<merge commit> pr=<PR>`: the queue landed it; <merge commit> is
-             the commit on main.
+    python3 merge-queue.py await <PR> --head <SHA> --slice-min <m> --repo owner/name [--base <branch>] [--until <epoch>]
+        Waits until the queue has merged the PR, in background slices (up to
+        BACKGROUND_SLICE_MIN = 28 min). Exit status and the first line:
+          0  `merged=<merge commit> pr=<PR>`: the queue landed it into `--base`
+             (when given); <merge commit> is the commit on main.
+          7  `landed_elsewhere base=<X> commit=<sha>`: the PR merged, but into
+             another branch than `--base`; report it first, undo nothing yourself.
+          8  `base_moved`: open PR no longer targets the expected branch. Stop.
           3  `removed pr=<PR> state=<…>`: the PR left the queue without merging (its
              merge group failed or timed out, a conflict with main, a manual dequeue,
              or the PR was closed). Followed by what the merge group's workflow runs
@@ -76,10 +79,9 @@ import sys
 import time
 from datetime import datetime
 
-# One slice of a foreground wait: the same 9 min as release-run.py's
-# FOREGROUND_SLICE_MIN (Claude Code stops a foreground Bash call at 10 min; a slice
-# returns by 9 min plus one `gh` call).
-FOREGROUND_SLICE_MIN = 9
+# One slice of a background queue wait: 28 min fits under the harness's 30-min default
+# background command timeout and above the 23.7-min measured queue median (landing-v2 §12).
+BACKGROUND_SLICE_MIN = 28
 
 # One GraphQL read per poll. Mergeability polls every 5 s (wait-mergeable.py); a queued
 # PR waits for its merge group's proof, minutes long, so 30 s makes 6x fewer reads per
@@ -313,7 +315,8 @@ def failing_group_runs(slug: str, pr: str, base: str, enqueued_at: str | None, s
 
 def await_merge(pr: str, head: str, repo: str, slice_s: float, until: float | None,
                 poll_s: float = POLL_S, deadline_s: float | None = None,
-                clock=time.monotonic, sleep=time.sleep, wall=time.time) -> tuple[int, str]:
+                clock=time.monotonic, sleep=time.sleep, wall=time.time,
+                base: str | None = None) -> tuple[int, str]:
     start = clock()
     slice_end = start + slice_s
     info = repo_info(repo, _call_timeout(slice_end, clock()))
@@ -337,11 +340,22 @@ def await_merge(pr: str, head: str, repo: str, slice_s: float, until: float | No
             position = str(entry.get("position") if entry.get("position") is not None else "-")
             enqueued_at = str(entry.get("enqueuedAt") or "") or enqueued_at
             current = str(view.get("headRefOid") or "")
+            if state == "MERGED":
+                merge_oid = (view.get("mergeCommit") or {}).get("oid") or "-"
+                actual_base = str(view.get("baseRefName") or "")
+                if base is not None and actual_base != base:
+                    drift = f" head_moved head={current or '-'} expected_head={head}" if not _same(head, current) else ""
+                    return 7, (f"landed_elsewhere base={actual_base or '-'} commit={merge_oid} pr={pr}{drift} "
+                               f"(expected {base}): PR merged into {actual_base or '-'}, not {base}; "
+                               "report it first and undo nothing yourself")
             if not _same(head, current):
                 return 4, (f"head_moved pr={pr} head={current or '-'} (expected {head}) state={state}: "
                            "someone pushed; STOP and report the unreviewed head")
             if state == "MERGED":
-                return 0, f"merged={(view.get('mergeCommit') or {}).get('oid') or '-'} pr={pr}"
+                return 0, f"merged={merge_oid} pr={pr}"
+            if state == "OPEN" and base is not None and view.get("baseRefName") != base:
+                return 8, (f"base_moved pr={pr} base={view.get('baseRefName') or '-'} "
+                           f"expected={base}. Stop and report the changed target.")
             pending = bool(view.get("isInMergeQueue")) or view.get("autoMergeRequest") is not None
             if state != "OPEN" or not pending:
                 lines = [f"removed pr={pr} state={state} queued=no auto_merge=off"]
@@ -440,6 +454,12 @@ def _pr(text: str) -> str:
     return text
 
 
+def _branch(text: str) -> str:
+    if not text or any(ch.isspace() for ch in text):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a branch name")
+    return text
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -449,9 +469,10 @@ def main(argv: list[str]) -> int:
     a = sub.add_parser("await")
     a.add_argument("pr", type=_pr)
     a.add_argument("--head", required=True)
-    a.add_argument("--repo", required=True, type=_repo, help="owner/name of the PR's repository (as `mode` printed it)")
+    a.add_argument("--repo", required=True, type=_repo, help="owner/name of the PR's repository (as `publish` printed it)")
+    a.add_argument("--base", type=_branch, help="expected base branch (`publish` prints `base=`); exits 7 if merged elsewhere")
     a.add_argument("--slice-min", type=float,
-                   help=f"required: end this call after this long with exit 6 (at most {FOREGROUND_SLICE_MIN})")
+                   help=f"required: end this call after this long with exit 6 (at most {BACKGROUND_SLICE_MIN})")
     a.add_argument("--until", type=_bound, help="the absolute bound (epoch s) the first call printed")
     a.add_argument("--deadline-s", type=_bound, help="override the derived bound (tests)")
     a.add_argument("--poll-s", type=_bound, default=POLL_S)
@@ -460,19 +481,17 @@ def main(argv: list[str]) -> int:
     q.add_argument("--repo", required=True, type=_repo, help="owner/name of the PR's repository")
     d = sub.add_parser("dequeue")
     d.add_argument("pr", type=_pr)
-    d.add_argument("--repo", required=True, type=_repo, help="owner/name of the PR's repository (as `mode` printed it)")
+    d.add_argument("--repo", required=True, type=_repo, help="owner/name of the PR's repository (as `publish` printed it)")
     args = ap.parse_args(argv)
-    if args.cmd == "await" and not (args.slice_min and 0 < args.slice_min <= FOREGROUND_SLICE_MIN):
-        # As in release-run.py: a wait without a slice outlives the foreground Bash call
-        # that holds it, and a background one dies with its session.
-        a.error(f"--slice-min is required, above 0 and at most {FOREGROUND_SLICE_MIN}: the queue's verdict "
-                f"is read in the foreground, in slices that each fit one Bash call (--slice-min "
-                f"{FOREGROUND_SLICE_MIN}); on exit 6 run the same command again with the --until it prints")
+    if args.cmd == "await" and not (args.slice_min and 0 < args.slice_min <= BACKGROUND_SLICE_MIN):
+        a.error(f"--slice-min is required, above 0 and at most {BACKGROUND_SLICE_MIN}: run `await` in the "
+                f"background with `--slice-min {BACKGROUND_SLICE_MIN}`; on exit 6 run the same command again "
+                "with the --until it prints")
     if args.cmd == "mode":
         code, line = mode(args.repo, args.branch)
     elif args.cmd == "await":
         code, line = await_merge(args.pr, args.head, args.repo, args.slice_min * 60, args.until,
-                                 args.poll_s, args.deadline_s)
+                                 args.poll_s, args.deadline_s, base=args.base)
     elif args.cmd == "queued":
         code, line = queued(args.pr, args.repo)
     else:
