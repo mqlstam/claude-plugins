@@ -12,8 +12,8 @@ exercised + self-verified independently of other worktrees.
 **Run this only when you actually need to RUN the app** — the start of a VERIFY
 phase whose diff touches user-facing surface, or when the user asks. A stack's
 lifetime is a NEED, not a session: plan-only, review-only and backend-only work
-needs no containers, and the project's session-end and idle hooks soft-stop the
-stack once no live session needs it.
+needs no containers, and the project's sweep soft-stops the stack once no live
+session needs it.
 
 Requires the repo's `scripts/worktree-env.sh` + parametrized compose ports (see
 `.claude/rules/worktree-runtime.md`). If they're absent, this repo isn't set up
@@ -131,6 +131,6 @@ Use the numbered steps only in a repository without that script.
 Canonical `pnpm dev:up` is unaffected — it never sources `worktree-env.sh`, so
 its ports, DB, project name and memory ceilings stay the defaults. Leave the
 stack running when you finish: another session may share this worktree, and the
-project's session-end and idle hooks soft-stop it once no live session needs it.
+project's sweep soft-stops it once no live session needs it.
 A person who wants it down now runs `bash scripts/worktree-stack.sh down` (data
 kept) or `/teardown` (data removed).

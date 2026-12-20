@@ -53,17 +53,6 @@
           }
         ]
       }
-    ],
-    "SessionEnd": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/worktree-session-end.sh\"",
-            "timeout": 15
-          }
-        ]
-      }
     ]
   }
 }
