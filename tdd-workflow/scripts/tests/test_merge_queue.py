@@ -41,11 +41,32 @@ class Clock:
 
 
 def pr(state="OPEN", head=HEAD, queued=True, auto=False, position=2, entry="QUEUED", merge=None,
-       enqueued="2026-11-02T09:00:00Z", base="main"):
+       enqueued="2026-11-02T09:00:00Z", base="main", timeline=None):
+    """One read of the PR. `timeline` is its queue events, oldest first; a PR read out of
+    the queue gets, unless given, the record of a failed merge group (a genuine removal)."""
+    if timeline is None:
+        timeline = [added()] if queued or auto or state == "MERGED" else [added(), removed("failed_checks")]
     return {"id": "PR_1", "state": state, "headRefOid": head, "baseRefName": base,
             "isInMergeQueue": queued, "mergeCommit": {"oid": merge} if merge else None,
             "autoMergeRequest": {"enabledAt": "2026-11-02T10:00:00Z"} if auto else None,
-            "mergeQueueEntry": {"state": entry, "position": position, "enqueuedAt": enqueued} if queued else None}
+            "mergeQueueEntry": {"state": entry, "position": position, "enqueuedAt": enqueued} if queued else None,
+            "timelineItems": {"nodes": timeline}}
+
+
+def added(at="2026-11-02T09:00:00Z"):
+    return {"__typename": "AddedToMergeQueueEvent", "createdAt": at}
+
+
+def removed(reason, at="2026-11-02T10:00:00Z"):
+    return {"__typename": "RemovedFromMergeQueueEvent", "createdAt": at, "reason": reason}
+
+
+def merged_event(commit=M, ref="main", at="2026-11-02T10:00:00Z"):
+    return {"__typename": "MergedEvent", "createdAt": at, "mergeRefName": ref, "commit": {"oid": commit}}
+
+
+def closed(at="2026-11-02T10:00:00Z"):
+    return {"__typename": "ClosedEvent", "createdAt": at}
 
 
 def queue(timeout_s=3600, total=3):
@@ -155,7 +176,7 @@ class AwaitTest(unittest.TestCase):
         (code, line), _ = run_await(FakeGh([pr(), pr(queued=False)], runs=runs))
         self.assertEqual(code, 3)
         lines = line.splitlines()
-        self.assertEqual(lines[0], "removed pr=12 state=OPEN queued=no auto_merge=off")
+        self.assertEqual(lines[0], "removed pr=12 state=OPEN queued=no auto_merge=off reason=failed_checks")
         self.assertEqual(lines[1:], ["merge_group_run=https://x/runs/2 name=Merge result proof conclusion=failure"],
                          "the newest group of THIS PR only (pr-120 is another PR)")
 
@@ -247,6 +268,71 @@ class AwaitTest(unittest.TestCase):
         (code, line), _ = run_await(
             FakeGh([pr(state="MERGED", queued=False, merge=M, base="main")]), base="main"
         )
+        self.assertEqual((code, line), (0, f"merged={M} pr=12"))
+
+
+class MergedWhileReadOutOfTheQueueTest(unittest.TestCase):
+    """EndoxiaBV/Endoxia #4764, 2026-12-20 06:48:49Z: one read saw the entry gone and the
+    PR still OPEN, and 1.24.0 reported `removed` for a PR the queue had merged. GitHub's
+    record of why the entry left decides; a read of the PR's state alone does not."""
+
+    def test_a_merge_recorded_before_the_state_turns_merged_is_exit_0(self):
+        # #4764's own timeline: added, merged into main, closed, removed (reason merged).
+        out = pr(queued=False, timeline=[added(), merged_event(), closed(), removed("merged")])
+        (code, line), waited = run_await(FakeGh([pr(), out]))
+        self.assertEqual((code, line, waited), (0, f"merged={M} pr=12", 30))
+
+    def test_a_removal_for_a_merge_waits_for_the_merge_commit(self):
+        # In 22 of 100 Endoxia PRs the `merged` removal is recorded before the MergedEvent.
+        out = pr(queued=False, timeline=[added(), removed("merged")])
+        gh = FakeGh([pr(), out, pr(state="MERGED", queued=False, merge=M)])
+        (code, line), waited = run_await(gh)
+        self.assertEqual((code, line, waited), (0, f"merged={M} pr=12", 60))
+
+    def test_the_recorded_merge_keeps_the_base_check(self):
+        out = pr(queued=False, timeline=[added(), merged_event(ref="hotfix"), removed("merged")])
+        (code, line), _ = run_await(FakeGh([out]), base="main")
+        self.assertEqual(code, 7)
+        self.assertTrue(line.startswith(f"landed_elsewhere base=hotfix commit={M} pr=12"), line)
+        into_hotfix = pr(queued=False, base="hotfix",
+                         timeline=[added(), merged_event(ref="hotfix"), removed("merged")])
+        (code, line), _ = run_await(FakeGh([into_hotfix]), base="hotfix")
+        self.assertEqual((code, line), (0, f"merged={M} pr=12"))
+
+    def test_a_genuine_removal_is_still_exit_3_with_github_s_reason(self):
+        for reason in ("failed_checks", "merge_conflict", "manual"):
+            out = pr(queued=False, timeline=[added(), removed(reason)])
+            (code, line), waited = run_await(FakeGh([pr(), out], runs=[]))
+            self.assertEqual((code, waited), (3, 30), reason)
+            self.assertEqual(line.splitlines()[0],
+                             f"removed pr=12 state=OPEN queued=no auto_merge=off reason={reason}")
+
+    def test_an_earlier_enqueue_s_merged_removal_does_not_hide_this_one(self):
+        # Removed (merged) is read only after the newest enqueue; before it, it is history.
+        out = pr(queued=False, timeline=[added("2026-11-02T08:00:00Z"), removed("merged", "2026-11-02T08:30:00Z"),
+                                          added(), removed("failed_checks")])
+        (code, line), _ = run_await(FakeGh([out], runs=[]))
+        self.assertEqual(code, 3)
+        self.assertIn("reason=failed_checks", line.splitlines()[0])
+
+    def test_a_closed_pr_without_a_merge_is_removed(self):
+        out = pr(state="CLOSED", queued=False, timeline=[added(), removed("manual"), closed()])
+        (code, line), _ = run_await(FakeGh([out], runs=[]))
+        self.assertEqual(code, 3)
+        self.assertIn("state=CLOSED", line)
+        self.assertIn("reason=manual", line)
+
+    def test_a_pr_out_of_the_queue_with_no_record_is_removed_only_after_the_record_bound(self):
+        # Never queued, or GitHub wrote nothing: a merge being written shows within 1 s,
+        # so only a record still absent after UNRECORDED_S is called a removal.
+        (code, line), waited = run_await(FakeGh([pr(queued=False, timeline=[])], runs=[]))
+        self.assertEqual(code, 3)
+        self.assertGreaterEqual(waited, mq.UNRECORDED_S)
+        self.assertLess(waited, mq.UNRECORDED_S + mq.POLL_S + 1)
+        self.assertIn("reason=unrecorded", line.splitlines()[0])
+        # A merge that shows up inside that bound is the merge.
+        gh = FakeGh([pr(queued=False, timeline=[added()]), pr(state="MERGED", queued=False, merge=M)])
+        (code, line), _ = run_await(gh)
         self.assertEqual((code, line), (0, f"merged={M} pr=12"))
 
 

@@ -15,17 +15,23 @@
         Waits until the queue has merged the PR, in background slices (up to
         BACKGROUND_SLICE_MIN = 28 min). Exit status and the first line:
           0  `merged=<merge commit> pr=<PR>`: the queue landed it into `--base`
-             (when given); <merge commit> is the commit on main.
+             (when given); <merge commit> is the commit on main, read from the PR or,
+             before its state turns MERGED, from its `MergedEvent`.
           7  `landed_elsewhere base=<X> commit=<sha>`: the PR merged, but into
              another branch than `--base`; report it first, undo nothing yourself.
           8  `base_moved`: open PR no longer targets the expected branch. Stop.
-          3  `removed pr=<PR> state=<…>`: the PR left the queue without merging (its
-             merge group failed or timed out, a conflict with main, a manual dequeue,
-             or the PR was closed). Followed by what the merge group's workflow runs
-             of this PR show: the runs that did not succeed (`merge_group_run=…`), or
-             `merge_group_runs=running` (the group's runs had not finished when the PR
-             left), `none`, `no-failure`, or `unread` (not readable, or not among the
-             newest runs read).
+          3  `removed pr=<PR> state=<…> queued=no auto_merge=off reason=<r>`: GitHub
+             records that the PR left the queue without merging. <r> is the reason of
+             the newest `RemovedFromMergeQueueEvent` since its newest enqueue
+             (`failed_checks`, `merge_conflict`, `manual`, …), else `auto_merge_disabled`
+             or `closed`, else `unrecorded`: out of the queue, open or closed, with no
+             record at all for UNRECORDED_S. A read in which the entry is gone but the
+             PR is not MERGED yet is no removal: a `MergedEvent` resolves it to 0 (or
+             7), a removal for reason `merged` waits for the merge. Followed by what
+             the merge group's workflow runs of this PR show: the runs that did not
+             succeed (`merge_group_run=…`), or `merge_group_runs=running` (the
+             group's runs had not finished when the PR left), `none`, `no-failure`,
+             or `unread` (not readable, or not among the newest runs read).
              A group that failed for ANOTHER queued PR is rebuilt by GitHub with
              this PR still queued: that is not a removal and the wait goes on.
           4  `head_moved pr=<PR> head=<…>`: the PR's head is not <SHA>; someone pushed.
@@ -107,13 +113,27 @@ RUNS_PER_PAGE = 100
 # holds a handful of rule types, and a branch rarely matches more than a few rulesets.
 RULES_PER_PAGE = 100
 
+# A PR read out of the queue with nothing in its timeline saying why is called removed
+# only after this long. GitHub writes a merge's removal (reason `merged`) and its
+# MergedEvent within 1 s of each other (84 merges in EndoxiaBV/Endoxia, read
+# 2026-12-20), so a record still absent two polls later is not a merge being written.
+UNRECORDED_S = 2 * POLL_S
+
+# The newest timeline events of the kinds below, in one page: the newest enqueue and
+# everything since it are in it (a PR is enqueued a handful of times at most).
+TIMELINE_LAST = 30
+
 NOT_SUCCEEDED = ("failure", "timed_out", "cancelled", "startup_failure", "action_required")
 
 PR_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
     "pullRequest(number:$number){id state headRefOid baseRefName isInMergeQueue "
     "mergeCommit{oid} autoMergeRequest{enabledAt} "
-    "mergeQueueEntry{state position enqueuedAt estimatedTimeToMerge}}}}"
+    "mergeQueueEntry{state position enqueuedAt estimatedTimeToMerge} "
+    f"timelineItems(last:{TIMELINE_LAST},itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT,"
+    "AUTO_MERGE_ENABLED_EVENT,AUTO_MERGE_DISABLED_EVENT,MERGED_EVENT,CLOSED_EVENT]){nodes{__typename "
+    "... on RemovedFromMergeQueueEvent{reason} "
+    "... on MergedEvent{mergeRefName commit{oid}}}}}}}"
 )
 QUEUE_QUERY = (
     "query($owner:String!,$name:String!,$branch:String!){repository(owner:$owner,name:$name){"
@@ -242,6 +262,33 @@ def derive_until(view: dict, queue: dict, wall_now: float) -> float | None:
     return wall_now + (ahead + 1 + own_check) * timeout_s + DISPATCH_GRACE_S
 
 
+def why_it_left(view: dict) -> tuple[str, dict]:
+    """What GitHub's timeline records about a PR read out of the queue, from the same
+    read: ("merged", MergedEvent), ("merging", the removal for reason `merged`),
+    ("removed", {"reason": …}) or ("unrecorded", {}).
+
+    A PR merges once, so a MergedEvent anywhere is its merge. Everything else counts
+    only since its newest enqueue (an earlier enqueue's removal is history), newest
+    first. The nodes come oldest first; the order of a merge's own events varies (in
+    EndoxiaBV/Endoxia the removal comes before, between or after Merged and Closed)."""
+    nodes = [n for n in ((view.get("timelineItems") or {}).get("nodes") or []) if isinstance(n, dict)]
+    kind = lambda n: n.get("__typename")  # noqa: E731
+    for node in nodes:
+        if kind(node) == "MergedEvent":
+            return "merged", node
+    starts = [i for i, n in enumerate(nodes) if kind(n) in ("AddedToMergeQueueEvent", "AutoMergeEnabledEvent")]
+    since = nodes[starts[-1] + 1:] if starts else nodes
+    removals = [n for n in since if kind(n) == "RemovedFromMergeQueueEvent"]
+    if removals:
+        reason = str(removals[-1].get("reason") or "unread")
+        return ("merging", removals[-1]) if reason.lower() == "merged" else ("removed", {"reason": reason})
+    if any(kind(n) == "AutoMergeDisabledEvent" for n in since):
+        return "removed", {"reason": "auto_merge_disabled"}
+    if any(kind(n) == "ClosedEvent" for n in since):
+        return "removed", {"reason": "closed"}
+    return "unrecorded", {}
+
+
 def _same(head: str, other: str) -> bool:
     return bool(other) and (other.startswith(head) or head.startswith(other))
 
@@ -330,6 +377,8 @@ def await_merge(pr: str, head: str, repo: str, slice_s: float, until: float | No
     # Whether any read of the PR answered in this slice: a slice that read nothing
     # claims nothing about the PR (landing-v2-read #13).
     answered = False
+    # When a read first saw the PR out of the queue with no record of why (UNRECORDED_S).
+    out_since: float | None = None
     while True:
         view = read_pr(slug, pr, _call_timeout(slice_end, clock()))
         if view is not None:
@@ -357,8 +406,28 @@ def await_merge(pr: str, head: str, repo: str, slice_s: float, until: float | No
                 return 8, (f"base_moved pr={pr} base={view.get('baseRefName') or '-'} "
                            f"expected={base}. Stop and report the changed target.")
             pending = bool(view.get("isInMergeQueue")) or view.get("autoMergeRequest") is not None
-            if state != "OPEN" or not pending:
-                lines = [f"removed pr={pr} state={state} queued=no auto_merge=off"]
+            out = state != "OPEN" or not pending
+            why, record = why_it_left(view) if out else ("queued", {})
+            if why == "merged":
+                # The entry left because it merged; the state turns MERGED a moment later.
+                merge_oid = (record.get("commit") or {}).get("oid") or "-"
+                into = str(record.get("mergeRefName") or "")
+                if base is not None and into != base:
+                    return 7, (f"landed_elsewhere base={into or '-'} commit={merge_oid} pr={pr} "
+                               f"(expected {base}): PR merged into {into or '-'}, not {base}; "
+                               "report it first and undo nothing yourself")
+                return 0, f"merged={merge_oid} pr={pr}"
+            if why == "unrecorded":
+                out_since = clock() if out_since is None else out_since
+                if clock() - out_since >= UNRECORDED_S:
+                    why, record = "removed", {"reason": "unrecorded"}
+            else:
+                out_since = None
+            if why in ("merging", "unrecorded"):
+                # Not a verdict: the merge being written, or a record not there yet.
+                entry_state = "left:merged" if why == "merging" else "left:unrecorded"
+            if why == "removed":
+                lines = [f"removed pr={pr} state={state} queued=no auto_merge=off reason={record['reason']}"]
                 lines += failing_group_runs(slug, pr, str(view.get("baseRefName") or ""), enqueued_at,
                                             slice_end + GH_CALL_TIMEOUT_S, clock)
                 return 3, "\n".join(lines)
