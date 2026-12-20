@@ -243,7 +243,7 @@ pass: it always appears in the summary to the user.
 ## After the verdict
 
 Do not stop the stack yourself. Another session may share this worktree and be using
-it; the project's session-end and idle hooks soft-stop it once no live session needs
+it; the project's sweep soft-stops it once no live session needs
 it, which a stop from inside one session cannot know.
 
 - **READY** -> commit the reviewed work, push, open (or update) the PR, run
