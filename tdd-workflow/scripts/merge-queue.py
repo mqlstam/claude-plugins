@@ -262,20 +262,27 @@ def derive_until(view: dict, queue: dict, wall_now: float) -> float | None:
     return wall_now + (ahead + 1 + own_check) * timeout_s + DISPATCH_GRACE_S
 
 
+def _timeline(view: dict) -> list[dict]:
+    return [n for n in ((view.get("timelineItems") or {}).get("nodes") or []) if isinstance(n, dict)]
+
+
+def merge_record(view: dict) -> dict | None:
+    """The PR's MergedEvent from the same read, or None. A PR merges once, so one
+    anywhere in the timeline is its merge."""
+    return next((n for n in _timeline(view) if n.get("__typename") == "MergedEvent"), None)
+
+
 def why_it_left(view: dict) -> tuple[str, dict]:
-    """What GitHub's timeline records about a PR read out of the queue, from the same
-    read: ("merged", MergedEvent), ("merging", the removal for reason `merged`),
+    """What GitHub's timeline records about a PR read out of the queue and not merged
+    (merge_record is judged first): ("merging", the removal for reason `merged`),
     ("removed", {"reason": …}) or ("unrecorded", {}).
 
-    A PR merges once, so a MergedEvent anywhere is its merge. Everything else counts
-    only since its newest enqueue (an earlier enqueue's removal is history), newest
-    first. The nodes come oldest first; the order of a merge's own events varies (in
-    EndoxiaBV/Endoxia the removal comes before, between or after Merged and Closed)."""
-    nodes = [n for n in ((view.get("timelineItems") or {}).get("nodes") or []) if isinstance(n, dict)]
+    Everything counts only since the PR's newest enqueue (an earlier enqueue's removal
+    is history), newest first. The nodes come oldest first; the order of a merge's own
+    events varies (in EndoxiaBV/Endoxia the removal comes before, between or after
+    Merged and Closed), so a `merged` removal may be read before its MergedEvent."""
+    nodes = _timeline(view)
     kind = lambda n: n.get("__typename")  # noqa: E731
-    for node in nodes:
-        if kind(node) == "MergedEvent":
-            return "merged", node
     starts = [i for i, n in enumerate(nodes) if kind(n) in ("AddedToMergeQueueEvent", "AutoMergeEnabledEvent")]
     since = nodes[starts[-1] + 1:] if starts else nodes
     removals = [n for n in since if kind(n) == "RemovedFromMergeQueueEvent"]
@@ -389,9 +396,18 @@ def await_merge(pr: str, head: str, repo: str, slice_s: float, until: float | No
             position = str(entry.get("position") if entry.get("position") is not None else "-")
             enqueued_at = str(entry.get("enqueuedAt") or "") or enqueued_at
             current = str(view.get("headRefOid") or "")
-            if state == "MERGED":
-                merge_oid = (view.get("mergeCommit") or {}).get("oid") or "-"
-                actual_base = str(view.get("baseRefName") or "")
+            # A merge is a merge whether the state says it yet or only its MergedEvent
+            # does (the entry leaves and the state turns MERGED in the same second, not
+            # atomically): both are judged here, before the head and the open base.
+            recorded = merge_record(view) if state != "MERGED" else None
+            merged = state == "MERGED" or recorded is not None
+            if merged:
+                if recorded is None:
+                    merge_oid = (view.get("mergeCommit") or {}).get("oid") or "-"
+                    actual_base = str(view.get("baseRefName") or "")
+                else:
+                    merge_oid = (recorded.get("commit") or {}).get("oid") or "-"
+                    actual_base = str(recorded.get("mergeRefName") or "")
                 if base is not None and actual_base != base:
                     drift = f" head_moved head={current or '-'} expected_head={head}" if not _same(head, current) else ""
                     return 7, (f"landed_elsewhere base={actual_base or '-'} commit={merge_oid} pr={pr}{drift} "
@@ -400,7 +416,7 @@ def await_merge(pr: str, head: str, repo: str, slice_s: float, until: float | No
             if not _same(head, current):
                 return 4, (f"head_moved pr={pr} head={current or '-'} (expected {head}) state={state}: "
                            "someone pushed; STOP and report the unreviewed head")
-            if state == "MERGED":
+            if merged:
                 return 0, f"merged={merge_oid} pr={pr}"
             if state == "OPEN" and base is not None and view.get("baseRefName") != base:
                 return 8, (f"base_moved pr={pr} base={view.get('baseRefName') or '-'} "
@@ -408,15 +424,6 @@ def await_merge(pr: str, head: str, repo: str, slice_s: float, until: float | No
             pending = bool(view.get("isInMergeQueue")) or view.get("autoMergeRequest") is not None
             out = state != "OPEN" or not pending
             why, record = why_it_left(view) if out else ("queued", {})
-            if why == "merged":
-                # The entry left because it merged; the state turns MERGED a moment later.
-                merge_oid = (record.get("commit") or {}).get("oid") or "-"
-                into = str(record.get("mergeRefName") or "")
-                if base is not None and into != base:
-                    return 7, (f"landed_elsewhere base={into or '-'} commit={merge_oid} pr={pr} "
-                               f"(expected {base}): PR merged into {into or '-'}, not {base}; "
-                               "report it first and undo nothing yourself")
-                return 0, f"merged={merge_oid} pr={pr}"
             if why == "unrecorded":
                 out_since = clock() if out_since is None else out_since
                 if clock() - out_since >= UNRECORDED_S:

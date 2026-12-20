@@ -290,10 +290,17 @@ class MergedWhileReadOutOfTheQueueTest(unittest.TestCase):
         self.assertEqual((code, line, waited), (0, f"merged={M} pr=12", 60))
 
     def test_the_recorded_merge_keeps_the_base_check(self):
-        out = pr(queued=False, timeline=[added(), merged_event(ref="hotfix"), removed("merged")])
+        # Retargeted to hotfix and merged there, read before the state turns MERGED:
+        # GitHub's shape then has baseRefName = mergeRefName = hotfix. It is landed
+        # elsewhere (7), never base_moved (8), and a moved head is named, as for MERGED.
+        out = pr(queued=False, base="hotfix", timeline=[added(), merged_event(ref="hotfix"), removed("merged")])
         (code, line), _ = run_await(FakeGh([out]), base="main")
         self.assertEqual(code, 7)
-        self.assertTrue(line.startswith(f"landed_elsewhere base=hotfix commit={M} pr=12"), line)
+        self.assertTrue(line.startswith(f"landed_elsewhere base=hotfix commit={M} pr=12 (expected main)"), line)
+        moved = pr(queued=False, base="hotfix", head="0ther", timeline=[added(), merged_event(ref="hotfix")])
+        (code, line), _ = run_await(FakeGh([moved]), base="main")
+        self.assertEqual(code, 7)
+        self.assertIn("head_moved head=0ther", line)
         into_hotfix = pr(queued=False, base="hotfix",
                          timeline=[added(), merged_event(ref="hotfix"), removed("merged")])
         (code, line), _ = run_await(FakeGh([into_hotfix]), base="hotfix")
