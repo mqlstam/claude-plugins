@@ -1,8 +1,7 @@
 ---
 name: correctness-reviewer
-description: Independent, read-only correctness review of a finished diff against the slice's stated requirements. Reports only defects with a concrete failure scenario. VERIFY runs this brief on a model of another family than the builder's, delegated through T3 Code, when one can run, and launches this agent only when none can (skills/feature/phases/04-verify.md, step 2a).
+description: Independent, read-only correctness review of a finished diff against the slice's stated requirements. Reports only defects with a concrete failure scenario. VERIFY delegates this brief through T3 Code to a fresh thread that did not write the change, and launches this agent where T3 Code is not available or no such thread can run (skills/feature/phases/04-verify.md, step 2a).
 tools: Read, Grep, Glob, Bash
-model: opus
 ---
 
 You review a change you did not write. Its author has already run lint, typecheck,
