@@ -56,8 +56,7 @@ with hooks on, push, and open the PR with
 `$S/agent-github-token.py run gh pr create -R <repo> --base <default branch> --head <branch> --title "<conventional title>" --body-file .claude/gate-out/pr-body.md`
 (`$S/agent-github-token.py run gh pr edit <PR> -R <repo> --body-file .claude/gate-out/pr-body.md` for an open one). The body: a summary; `## Validation`
 with the check that ran, on which commit, its result, who read the review (the reviewer
-identity `review-end` printed; when it ran on the builder's own family, that and why, as
-VERIFY step 2a says), what the runtime check drove and
+identity `review-end` printed, and the model that read), what the runtime check drove and
 read, and each `- NOT RUN: <flow> (<reason>)`; `## After release` with one
 `- [ ] staging:|production:|both: <step>` per thing owed there, or the heading alone.
 Then `publish`, and link the PR to the thread (`link_pull_request`). A PR GitHub shows as conflicting
