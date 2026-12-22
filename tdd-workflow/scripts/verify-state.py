@@ -44,7 +44,8 @@ Landing v2 (plugin 1.23.0):
   cure names that place) and lists the held heads one `publish` makes green again; every
   command names the hold and its cure until then.
 - `publish`, `withdraw`, `review-start` and `review-end` hold the clone's lock for their
-  whole run; one that finds it taken answers `busy` (exit 9) at once, naming the holder:
+  whole run (`review-start` from after it asked origin for main, so a slow origin keeps no
+  other command waiting); one that finds it taken answers `busy` (exit 9), naming the holder:
   run the same command again when that one has ended. Every answer lists what it could
   not answer, with the cure, beside its outcome.
 - `check-direct` verifies the validated commit and fetched main before a direct push.
@@ -645,16 +646,12 @@ def review_start(
     after: str | None = None,
     from_commit: str | None = None,
     target_commit: str | None = None,
-    main: str | None = None,
+    main_oid: str | None = None,
 ) -> int:
+    """`main_oid` is the main `main_now` read before the clone's lock was taken."""
     common = common_git_dir(root)
     machine_id = read_machine_id()
     review_id = os.urandom(8).hex()
-
-    main_oid, refused = main_now(root, main)
-    if refused is not None:
-        print(f"refused: {refused}")
-        return 1
 
     if target_commit is not None:
         head = GitPort.resolve_commit(str(root), target_commit)
@@ -1108,7 +1105,15 @@ def main(argv: list[str]) -> int:
             if parsed is None:
                 return _usage()
             root = toplevel()
-            return _one_at_a_time(root, " ".join(args), lambda: review_start(root, **parsed))
+            # Before the lock: asking origin can take its whole bound, and needs no lock.
+            main_oid, refused = main_now(root, parsed.pop("main"))
+            if refused is not None:
+                print_holds(root)
+                print(f"refused: {refused}")
+                return 1
+            return _one_at_a_time(
+                root, " ".join(args), lambda: review_start(root, **parsed, main_oid=main_oid)
+            )
         if len(args) == 5 and args[0] == "review-end" and args[3] == "--reviewer":
             root = toplevel()
             return _one_at_a_time(root, " ".join(args), lambda: review_end(root, args[1], args[2], args[4]))
