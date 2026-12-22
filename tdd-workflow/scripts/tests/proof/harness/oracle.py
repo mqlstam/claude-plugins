@@ -103,7 +103,8 @@ KINDS = {
 
 def hold_cure(commit):
     """Section 4: a hold's `cure`, exactly, with the hold's full commit id."""
-    return (f"fetch the history (git fetch --unshallow origin, or git fetch origin {commit}), "
+    return (f"fetch the history (`origin-commit.py --commit {commit}`, which moves no ref, or "
+            f"git fetch --unshallow origin in a shallow clone), "
             f"then run withdraw {commit} again and publish again each head it lists")
 
 

@@ -314,8 +314,10 @@ Terms the sentence rests on (the product's, not the rule's):
   nothing at all, not even a `success` it would take back. One exception, which the answer must state as `unconfirmed`: the read after
   that one post of `failure` still shows a `success` newest, or that post or read failed.
 - *The cure holds*: a refusal of `publish` that names a review (`review-start ...`, with
-  the steps it names before it) names one that, made in that clone on that machine as
-  named and ended READY, with nothing else changed, makes the same `publish` publish.
+  no step before it: a full or an integration review names the base the server gave as
+  `--main <B>`, so no fetch that moves a ref every worktree of the clone shares is part of
+  it) names one that, made in that clone on that machine as named and ended READY, with
+  nothing else changed, makes the same `publish` publish.
   (`review-start` names its cure with the same routine, the design's §4; the harness
   does not call `review-start`, and the plugin's unit tests hold that its refusal names
   the review `publish` would.) It always names the commit to review (`--commit <H>`), and
@@ -639,8 +641,9 @@ that one has ended.
 `held` (section 1, *Held*) means the commit's cover needs a
 review a standing hold lists and is not covered without it; where a `success` was the
 newest, a `pending` was put over it. `withdrawn` comes before it where both hold. A hold's
-`cure` is exactly `fetch the history (git fetch --unshallow origin, or git fetch origin
-<commit>), then run withdraw <commit> again and publish again each head it lists`, with
+`cure` is exactly ``fetch the history (`origin-commit.py --commit <commit>`, which moves no
+ref, or git fetch --unshallow origin in a shallow clone), then run withdraw <commit> again and
+publish again each head it lists``, with
 the hold's full commit id. The `pending` a hold posts has the description
 `withdrawal of <c12> incomplete: fetch the history, run withdraw <c12> again, then
 publish`, `<c12>` the first 12 hex digits of the hold's commit (103 characters), and the

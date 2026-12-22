@@ -3,7 +3,7 @@ name: deploy
 description: Release current main to staging sooner than staging's own rhythm, or by hand - by joining a deploy run that already builds it, or by dispatching the deploy workflow with target=staging. It pushes no tag. Merging never deploys; production is reached only by promoting what staging serves (/promote). Runs when the user types /deploy, after /approve deploy (one run), or under the owner's standing approval (`release-approval-gate.py --status` names it; docs/STANDING-APPROVAL.md).
 release-actions: dispatch-staging
 argument-hint: ""
-allowed-tools: Bash(git *), Bash(gh *), Bash(date *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release-run.py *)
+allowed-tools: Bash(git *), Bash(gh *), Bash(date *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release-run.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/origin-commit.py *)
 ---
 
 # Deploy
@@ -63,7 +63,8 @@ read as success and used up the approval on 2026-10-07).
    `gh workflow enable deploy.yml`.
 
 2. **The commit.** `<SHA>` is the full 40-character SHA from "main @ origin".
-   Make it local for step 3: `git fetch --quiet origin main`.
+   Make it local for step 3, by its id: `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/origin-commit.py --commit <SHA>`
+   (a plain git fetch origin main would move the `origin/main` every worktree of the clone shares).
 
 Before joining or dispatching, read the newest health status for this exact SHA:
    `gh api repos/:owner/:repo/commits/<SHA>/statuses --jq '[.[] | select(.context == "endoxia/main-health")][0] // null'`.
@@ -89,7 +90,7 @@ Before joining or dispatching, read the newest health status for this exact SHA:
    - exit `0` → that run contains `<SHA>`: `<id>` is its `databaseId`. Dispatch
      nothing; go to step 6.
    - exit `1` → it does not; next candidate.
-   - exit `128` → `<RUN_SHA>` is not local: `git fetch --quiet origin <RUN_SHA>`,
+   - exit `128` → `<RUN_SHA>` is not local: `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/origin-commit.py --commit <RUN_SHA>`,
      then ask once more.
 
    No candidate contains it → step 4.

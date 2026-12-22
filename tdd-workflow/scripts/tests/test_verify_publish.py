@@ -1507,7 +1507,7 @@ class GitHubHttpPortAndCliTest(unittest.TestCase):
             code, lines = publish()
             self.assertEqual((code, w.server.verdict(head)), (8, "pending"))
             self.assertEqual(w.server.newest(head)["description"], vv.RECOVERY_DESCRIPTION)
-            self.assertTrue(any(line.startswith("unanswered: ") and "git fetch" in line for line in lines), lines)
+            self.assertTrue(any(line.startswith("unanswered: ") and "origin-commit.py" in line for line in lines), lines)
             self.assertFalse(w.holds(w.dev))
             w.put_back(w.dev, removed)
             code, _ = publish()

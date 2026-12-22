@@ -628,8 +628,8 @@ MUTATIONS.update({
          "            and r.id not in answered\n"),
     ],
     "cure-commit-off-head-only": [
-        ("                    named_commit=head,\n",
-         "                    named_commit=head if head != GitPort.resolve_head(clone) else None,\n"),
+        ("base_res.base, named_commit=head)\n",
+         "base_res.base, named_commit=head if head != GitPort.resolve_head(clone) else None)\n"),
     ],
     "cure-off-branch-head": [
         ("            if is_branch_head:\n", "            if True:\n"),

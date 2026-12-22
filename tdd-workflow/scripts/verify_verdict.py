@@ -17,9 +17,10 @@ Ports boundary (§11):
   3. `remote.origin.url` (`config --get remote.origin.url`),
   4. object format (read from `<common_dir>/config`),
   5. push URL for a 404 refusal (`remote get-url --push origin`),
-  6. the commit it tracks as main (`origin/HEAD`, else `origin/main`) and the branch that ref
-     names: the base `review-start --full` takes, and for a refusal's cure whether `git fetch
-     origin` and `git remote set-head origin --auto` are part of it.
+  6. the commit it tracks as main (`origin/HEAD`, else `origin/main`): the main `review-start`
+     takes only when its caller names none with `--main` and origin cannot be asked (else it
+     takes origin's default branch now, fetched by id: `origin_tip`). A refusal's cure never
+     reads it: it names the server's base as `--main`.
 """
 from __future__ import annotations
 
@@ -1390,7 +1391,8 @@ def _receipt_of(rid: str, request: dict, receipt: dict) -> _Receipt | None:
 def hold_cure(commit: str) -> str:
     """What completes the withdrawal of `commit` (INTERFACE.md section 4, a hold's `cure`)."""
     return (
-        f"fetch the history (git fetch --unshallow origin, or git fetch origin {commit}), "
+        f"fetch the history (`origin-commit.py --commit {commit}`, which moves no ref, or "
+        f"git fetch --unshallow origin in a shallow clone), "
         f"then run withdraw {commit} again and publish again each head it lists"
     )
 
@@ -2007,7 +2009,7 @@ def _cure_candidates(
         if not (clean and merged == tree):
             yield (
                 {"kind": "integration", "tree": tree, "base": merged, "merge": head, "parents": list(parents)},
-                f"review-start --integration{flag}",
+                f"review-start --integration --main {base}{flag}",
                 "git's own merge of its parents differs from it",
             )
 
@@ -2030,7 +2032,7 @@ def _cure_candidates(
             )
             break
 
-    yield ({"kind": "full", "tree": tree, "base": base_tree}, f"review-start --full{flag}", None)
+    yield ({"kind": "full", "tree": tree, "base": base_tree}, f"review-start --full --main {base}{flag}", None)
 
 
 def lacking_refusal(unanswered) -> str:
@@ -2039,8 +2041,7 @@ def lacking_refusal(unanswered) -> str:
     unanswered and the fetch that answers it. Only an answered "no" names a review."""
     return (
         f"no review would be accepted here: this clone lacks what the judgement needs "
-        f"({'; '.join(unanswered)}); fetch it (git fetch origin, or git fetch --unshallow origin in a "
-        "shallow clone; a clone made with --filter needs one made without it), then run this again"
+        f"({'; '.join(unanswered)}); fetch it ({FETCH_BY_ID}), then run this again"
     )
 
 
@@ -2050,10 +2051,6 @@ def _cure(
     head: str,
     base: str,
     *,
-    full_base: str | None,
-    tracking_ref: str | None,
-    tracked_branch: str | None,
-    default_branch: str | None,
     named_commit: str | None,
 ) -> tuple[str, tuple[str, ...]]:
     """What a refusal of `head` at `base` says to do (§4, "A refusal names the cure"): the
@@ -2063,41 +2060,17 @@ def _cure(
     The command carries `--commit <named_commit>`: `publish` names H always, since without
     it review-start reads the working tree, which a changed or untracked file makes another
     tree than H's; review-start names its own `--commit` again, and none when it was asked
-    about the working tree, which has no commit to name. `git fetch origin` comes first when
-    the merge base review-start asks at here (`full_base`) is not `base`; `git remote set-head
-    origin --auto` joins it when the clone tracks no main, or tracks another branch than
-    GitHub's default (`default_branch`, None where the caller did not read it), which a
-    fetch does not move.
+    about the working tree, which has no commit to name. A full or integration review names
+    `--main <base>`, the base the rule judges at, so the review starts at that base whatever
+    this clone's `origin/*` refs hold: no fetch that moves them is part of a cure.
     """
     flag = f" --commit {named_commit}" if named_commit else ""
-    steps, why = "", None
-    set_head = "`git fetch origin`, `git remote set-head origin --auto`, then "
-    if tracking_ref is None:
-        steps = set_head
-        why = f"this clone tracks no main (`origin/HEAD` or `origin/main`), the server's base is {base[:12]}"
-    elif default_branch is not None and tracked_branch != default_branch:
-        steps = set_head
-        names = f"names branch {tracked_branch}" if tracked_branch else "names no branch"
-        why = f"this clone's {tracking_ref.removeprefix('refs/remotes/')} {names}, GitHub's default branch is {default_branch}"
-    elif full_base != base:
-        steps = "`git fetch origin`, then "
-        if full_base is None:
-            why = (
-                f"this clone's {tracking_ref.removeprefix('refs/remotes/')} shares more than one merge "
-                f"base with it, the server's is {base[:12]}"
-            )
-        else:
-            why = (
-                f"this clone's {tracking_ref.removeprefix('refs/remotes/')} gives base {full_base[:12]}, "
-                f"the server's is {base[:12]}"
-            )
     cov = _not_covered("no review was asked about")
     try:
         for request, command, note in _cure_candidates(sandbox, receipts, head, base, flag):
             cov = _covered_if_ready(sandbox, receipts, request, head, base)
             if cov.covered:
-                notes = "; ".join(n for n in (note, why) if n)
-                return f"the review that would be accepted: {steps}`{command}`" + (f" ({notes})" if notes else ""), ()
+                return f"the review that would be accepted: `{command}`" + (f" ({note})" if note else ""), ()
             if cov.unanswered:
                 return lacking_refusal(cov.unanswered), tuple(cov.unanswered)
     except Unanswered as exc:
@@ -2106,33 +2079,49 @@ def _cure(
     return f"no review would be accepted here ({cov.reason})", ()
 
 
+NO_MAIN_CURE = (
+    "name it: `origin-commit.py` prints origin's default branch, fetched by its id, and "
+    "`review-start ... --main <that id>` takes it"
+)
+
+
+def main_of(clone: str, main: str | None) -> tuple[str | None, str | None]:
+    """(the commit review-start takes as main, its name): `main` when given (`--main`, or
+    origin's default branch as `review-start` read it now), else what this clone tracks as main (`origin/HEAD`, else `origin/main`), else
+    (None, None)."""
+    if main is not None:
+        return main, f"main {main[:12]}"
+    ref, tip, _ = GitPort.tracking_tip(clone)
+    return tip, ref
+
+
 def refusal_before_review(
-    clone: str, sandbox: _Sandbox, machine: str | None, request: dict, head: str
+    clone: str, sandbox: _Sandbox, machine: str | None, request: dict, head: str, main: str | None = None
 ) -> str | None:
     """review-start's question (§4): would a commit of the request's tree on `head` be covered
     if this review ended READY? None when it would; else the refusal, naming the cure.
 
-    The receipts are this clone's plus this one; the base is taken as `--full` takes it. A
-    question git does not answer raises `Unanswered`, which review-start refuses on.
+    The receipts are this clone's plus this one; the base is taken as `--full` takes it, at
+    `main` (`--main`) or the main this clone tracks. A question git does not answer raises
+    `Unanswered`, which review-start refuses on.
     """
     if machine is None:
         return "missing machine identifier (/etc/machine-id or IOPlatformUUID); `publish` reads no receipts"
-    tracking_ref, tip, _ = GitPort.tracking_tip(clone)
+    tip, main_name = main_of(clone, main)
     if tip is None:
         return (
-            "this clone tracks no main (`origin/HEAD` or `origin/main`), so the rule cannot be asked "
-            "about this review at the base `publish` takes: `git fetch origin`, "
-            "`git remote set-head origin --auto`, then the same `review-start` again"
+            "origin's default branch could not be read and this clone tracks no main (`origin/HEAD` "
+            f"or `origin/main`), so the rule cannot be asked about this review at the base `publish` takes: {NO_MAIN_CURE}"
         )
     tree = request.get("tree")
     commit = head if sandbox.tree_of(head) == tree else sandbox.make_commit(str(tree), [head])
     bases = sandbox.merge_bases(commit, tip)
     if not bases:
-        return f"{head[:12]} and {tracking_ref} have no merge base"
+        return f"{head[:12]} and {main_name} have no merge base"
     if len(bases) > 1:
         return (
-            f"{head[:12]} and {tracking_ref} have {len(bases)} merge bases, and `publish` refuses a "
-            "commit with more than one; merge the tracked main in first"
+            f"{head[:12]} and {main_name} have {len(bases)} merge bases, and `publish` refuses a "
+            "commit with more than one; merge in the commit `origin-commit.py` prints first"
         )
     receipts = _load_receipts(sandbox.common_dir, machine=machine)
     cov = _covered_if_ready(sandbox, receipts, request, commit, bases[0])
@@ -2146,10 +2135,6 @@ def refusal_before_review(
         receipts,
         commit,
         bases[0],
-        full_base=bases[0],
-        tracking_ref=tracking_ref,
-        tracked_branch=None,
-        default_branch=None,
         named_commit=request.get("commitSnapshot"),
     )
     if held:
@@ -2495,12 +2480,19 @@ def _mark_description(common_dir: Path, receipt_ids) -> str | None:
 RECOVERY_DESCRIPTION = "Review evidence missing after withdrawal. Fetch the history and publish again."
 
 
+# How a clone that lacks history gets it without moving a ref every worktree of the clone
+# shares (`origin-commit.py`): a `git fetch origin` would move every `origin/*`, and fails
+# when another lane's fetch moves one of them at the same moment.
+FETCH_BY_ID = (
+    "`origin-commit.py` for origin's default branch and `origin-commit.py --commit <id>` for a "
+    "commit named here, each fetched by its id; git fetch --unshallow origin in a shallow clone; "
+    "a clone made with --filter needs one made without it"
+)
+
+
 def _fetch_cure(command: str) -> str:
     """The cure of a question this clone did not answer: the fetch, then the same command."""
-    return (
-        "fetch the history (git fetch origin, or git fetch --unshallow origin in a shallow clone; "
-        f"a clone made with --filter needs one made without it), then run {command} again"
-    )
+    return f"fetch the history ({FETCH_BY_ID}), then run {command} again"
 
 
 class _Asked:
@@ -2889,28 +2881,7 @@ def _publish_locked(
                 else:
                     raise
             if is_branch_head:
-                tracking_ref, tip, tracked_branch = GitPort.tracking_tip(clone)
-                try:
-                    full_base = sandbox.unique_merge_base(head, tip) if tip else None
-                except Unanswered as exc:
-                    return _refused(
-                        server,
-                        head=head,
-                        branch=branch,
-                        reason=lacking_refusal([str(exc)]),
-                        unanswered=({"question": str(exc), "cure": _fetch_cure(f"publish {head}")},),
-                    )
-                cure, questions = _cure(
-                    sandbox,
-                    receipts,
-                    head,
-                    base_res.base,
-                    full_base=full_base,
-                    tracking_ref=tracking_ref,
-                    tracked_branch=tracked_branch,
-                    default_branch=branch,
-                    named_commit=head,
-                )
+                cure, questions = _cure(sandbox, receipts, head, base_res.base, named_commit=head)
             else:
                 cure, questions = (
                     "no review would be accepted here (not the head of a branch of R: push the "
@@ -4006,7 +3977,7 @@ def withdraw_cli(
     if not oid:
         return 3, hold_lines(_holds_of(clone)) + [
             f"withdraw=refused commit={commit_rev} reason=invalid or unknown commit id: "
-            f"fetch it first (`git fetch origin {commit_rev}`)"
+            f"fetch it first (`origin-commit.py --commit <its full id>`)"
         ]
 
     if server is None:
