@@ -53,25 +53,26 @@ USER_MESSAGES_READ = 200
 
 # His own words asking to be asked, in English and Dutch: what he types when he wants
 # the card ("ask user", "ask me", "vraag het mij", "stel me een paar vragen", "met een
-# vragenkaart"). "Ik vraag me af" is no request.
+# vragenkaart").
 ASKS_TO_BE_ASKED = re.compile(
     r"\bask\s*(?:the\s+)?(?:user|me)\b|askuserquestion|question\s*card"
-    r"|\bvraag\s+(?:het\s+)?(?:aan\s+)?(?:mij|me)\b(?!\s+af\b)"
+    r"|\bvraag\s+(?:het\s+)?(?:aan\s+)?(?:mij|me)\b"
     r"|\bstel\s+(?:me|mij)\s+(?:\w+\s+){0,3}vra(?:ag|gen)\b|vragenkaart",
     re.IGNORECASE,
 )
-# A refusal to be asked: the negation stands before those words in the same clause
-# ("don't ask me", "geen vragenkaart meer"), or right after them ("vraag mij niets").
-NOT_BEFORE = re.compile(r"\b(?:don['’]?t|do\s+not|not|never|no|stop|without|niet|geen|nooit|zonder)\b", re.IGNORECASE)
-NOT_AFTER = re.compile(r"\s+(?:nothing|anything|no\s+more|niets|niks|niet|nooit)\b", re.IGNORECASE)
+# A clause that forbids it instead ("don't ask me", "stel me geen vragen", "vraag me dit niet
+# meer"), or only wonders ("ik vraag me ook af"). A condition after the request is a clause of
+# its own: "vraag me als je het niet weet" asks. What stays unclear is refused.
+FORBIDS = re.compile(
+    r"\b(?:don['’]?t|do\s+not|not|never|no|nothing|stop|without|niet|niets|niks|geen|nooit|zonder)\b"
+    r"|\bvraag\s+(?:me|mij)\b.*\baf\b",
+    re.IGNORECASE,
+)
+CLAUSES = re.compile(r"[.,;:!?\n]|\b(?=(?:if|when|before|unless|als|wanneer|voordat|tenzij)\b)", re.IGNORECASE)
 
 
 def asks_to_be_asked(text):
-    for clause in re.split(r"[.,;:!?\n]", text):
-        for m in ASKS_TO_BE_ASKED.finditer(clause):
-            if not NOT_BEFORE.search(clause[: m.start()]) and not NOT_AFTER.match(clause[m.end() :]):
-                return True
-    return False
+    return any(ASKS_TO_BE_ASKED.search(c) and not FORBIDS.search(c) for c in CLAUSES.split(text))
 
 
 REFUSAL = (
