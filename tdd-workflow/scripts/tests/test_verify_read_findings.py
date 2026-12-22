@@ -1862,12 +1862,12 @@ class CureTest(unittest.TestCase):
             with self.subTest(flow.__name__):
                 _run_world(flow)
 
-    def test_a_tracking_ref_on_another_branch_is_told_set_head(self):
+    def test_a_tracking_ref_on_another_branch_does_not_move_the_cure(self):
         """A clone whose `origin/HEAD` names another branch than GitHub's default (a renamed
-        default branch, which a fetch does not move) is told `git remote set-head origin
-        --auto` before the review, as one that tracks no main is; made as named, the same
-        `publish` publishes (the read of f98686f, doubt 3; landing-v2.md section 4, the cure
-        bullet)."""
+        default branch, which a fetch does not move) is told the full review at the server's
+        base, named as `--main`: no fetch and no `set-head`, which would move refs every
+        worktree of the clone shares; made as named, the same `publish` publishes (the read of
+        f98686f, doubt 3; landing-v2.md section 4, the cure bullet)."""
 
         def flow(w: World):
             self._here(w)
@@ -1878,11 +1878,7 @@ class CureTest(unittest.TestCase):
             head = w.change(m, "H", {"f": "feature"})
             w.send(head, branch="feat")
             cure = self._refused(w, head)
-            self.assertEqual(
-                cure,
-                "`git fetch origin`, `git remote set-head origin --auto`, then "
-                f"`review-start --full --commit {head}` "
-                "(this clone's origin/HEAD names branch old, GitHub's default branch is main)")
+            self.assertEqual(cure, f"`review-start --full --main {m} --commit {head}`")
             self._follow(w, head, cure)
 
         _run_world(flow)
@@ -1973,8 +1969,8 @@ class CureTest(unittest.TestCase):
     def test_refusal_names_the_cure(self):
         """F7: publish's refusal names the review that would be accepted, from what the rule
         found: a delta from the nearest covered commit under the head; else a full review,
-        after `git fetch origin` only when the base a full review takes in this clone is not
-        the server's (§4, "A refusal names the cure")."""
+        at the server's base, named as `--main`, so a clone whose `origin/*` refs are behind
+        is told no fetch that moves them (§4, "A refusal names the cure")."""
 
         def refused(w, head):
             w.send(head, branch="topic")
@@ -1998,7 +1994,7 @@ class CureTest(unittest.TestCase):
             head = w.change(w.base, "H", {"f": "unread"})
             reason = refused(w, head)
             self.assertTrue(reason.endswith(
-                f"the review that would be accepted: `review-start --full --commit {head}`"), reason)
+                f"the review that would be accepted: `review-start --full --main {w.base} --commit {head}`"), reason)
 
         def a_behind_clone(w: World):
             # History A of the first read: main moves L -> M; the feature is built on M in a
@@ -2009,8 +2005,7 @@ class CureTest(unittest.TestCase):
             w.review(head)
             reason = refused(w, head)
             self.assertTrue(reason.endswith(
-                f"the review that would be accepted: `git fetch origin`, then `review-start --full --commit {head}` "
-                f"(this clone's origin/HEAD gives base {w.base[:12]}, the server's is {m[:12]})"), reason)
+                f"the review that would be accepted: `review-start --full --main {m} --commit {head}`"), reason)
 
         for flow in (a_chain_below_a_covered_merge, an_uncovered_head, a_behind_clone):
             with self.subTest(flow.__name__):

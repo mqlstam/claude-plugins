@@ -466,18 +466,46 @@ class Binding(unittest.TestCase):
         self.assertTrue(cov["covered"], cov["reason"])
         self.assertIn(delta_id, cov["receipts"])
 
-        # The base-null doubt: with no tracked main the rule cannot be asked about any review
-        # (it takes the base from that main), so each kind is refused, naming how to track
-        # one and to run the same review again (the delta read's D6).
+        # The base-null doubt: with no main named and none tracked the rule cannot be asked about
+        # any review (it takes the base from that main), so each kind is refused, naming how to
+        # name one by id, which moves no ref (the delta read's D6).
         git(self.root, "update-ref", "-d", "refs/remotes/origin/HEAD")
         git(self.root, "update-ref", "-d", "refs/remotes/origin/main")
         (self.root / "app.py").write_text("a = 4\n")
         before = state()
         for kind in (("--full",), ("--delta", "--from", fix_head)):
             out = self.refused("review-start", *kind, says=(
-                "tracks no main", "`git remote set-head origin --auto`", "then the same `review-start` again"))
+                "tracks none", "`origin-commit.py`", "`review-start ... --main <that id>`"))
             self.assertNotIn("review-start --full", out)
+            self.assertNotIn("git fetch", out)
         self.assertEqual(state(), before)
+        # Named by id, the same review starts, with no ref under refs/remotes/.
+        reviewed(self.run_, "--full", "--main", main_tip)
+
+    def test_a_review_at_main_named_by_id_starts_where_a_fresh_origin_main_would(self):
+        """`review-start --full --main <id>` with the id origin-commit.py prints starts at the
+        base a just-fetched `origin/main` gives, while this clone's `origin/main` is behind and
+        stays where it was; and a READY of a review started the old way, from the tracked main,
+        still covers its commit: receipts carry trees, never the ref a review read."""
+        self.commit("feature")
+        tip = self.main_moves("s = 'main'\n")
+        git(self.root, "merge", "-q", "--no-edit", "-m", "chore: integrate origin/main before shipping", tip)
+        head = git(self.root, "rev-parse", "HEAD")
+        old_style = reviewed(self.run_)  # origin/main is fresh here: the review before this version
+        self.assertTrue(vs.covers(str(self.root), head, tip)["covered"])
+        # Another lane's view: this clone's origin/main is behind origin.
+        git(self.root, "update-ref", "refs/remotes/origin/main", self.base)
+        before = git(self.root, "for-each-ref", "refs/remotes/")
+        printed = subprocess.run([sys.executable, str(SCRIPT.parent / "origin-commit.py"), "main"],
+                                 cwd=self.root, capture_output=True, text=True)
+        self.assertEqual((printed.returncode, printed.stdout.strip()), (0, tip), printed.stderr)
+        (self.root / "app.py").write_text("a = 5\n")
+        by_id = start(self.run_, "--full", "--main", tip)[1]
+        self.assertIn(f"base {git(self.root, 'rev-parse', tip + '^{tree}')}", by_id.splitlines()[0])
+        stale = start(self.run_, "--full")[1]
+        self.assertIn(f"base {git(self.root, 'rev-parse', self.base + '^{tree}')}", stale.splitlines()[0])
+        self.assertEqual(git(self.root, "for-each-ref", "refs/remotes/"), before)
+        self.assertIn(old_style, vs.covers(str(self.root), head, tip)["receipts"])
 
     def test_review_start_names_the_commit_it_was_given(self):
         """D2 of the delta read: `review-start --commit <C>` refused names a review of C, not of

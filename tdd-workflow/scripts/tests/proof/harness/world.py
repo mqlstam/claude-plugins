@@ -120,8 +120,10 @@ def newest_verdict(statuses):
 # Section 1, The cure holds: how a refusal names the review that would be accepted, the
 # steps it may name before it, and what the harness runs for each step.
 CURE = re.compile(r"the review that would be accepted: (.*?)`(review-start[^`]*)`")
-STEPS = {"git fetch origin": ("fetch", "-q", "origin"),
-         "git remote set-head origin --auto": ("remote", "set-head", "origin", "--auto")}
+# A cure names no step before its review: since 1.25.0 a full or integration review names the
+# base as `--main <id>`, where 1.24 named `git fetch origin` (and `git remote set-head`), which
+# move refs every worktree of the clone shares.
+STEPS = {}
 
 
 
@@ -824,13 +826,14 @@ class World:
 
     def review(self, head, verdict="READY", *, after=None, start=None,
                integration=None, repo=None, reread=False, old_format=False, label=None,
-               own_merge=False):
+               own_merge=False, main=None):
         """Write a review's request and receipt. `label` writes the request's `reread`
         field as given; by default it says whether the review is a re-read, and a draw of
         the world's own writes it wrongly now and then (section 1, Ended). An integration
         review starts from the merge the clone's own git computes, as 1.22.1's review-start
         did (section 2); with `own_merge` from git's own merge of its parents, as this
-        plugin's review-start computes it, apart from the clone's configuration."""
+        plugin's review-start computes it, apart from the clone's configuration. A full review
+        starts at `main` when given (`--main`), else at the main the clone tracks."""
         repo = self.door(repo or self.dev)
         if self.running.get(self.place(repo)[1]):
             # Section 1, One call at a time in a clone: review-end takes the clone's lock, so
@@ -877,9 +880,9 @@ class World:
                     self.mark("reread-label-wrong")
         else:
             kind = "full"
-            base = git(repo, "merge-base", head, self.tracking)
+            base = git(repo, "merge-base", head, main or self.tracking)
             origin = tree(repo, base)
-            if git(repo, "rev-parse", self.tracking) != self.server.tip:
+            if main is None and git(repo, "rev-parse", self.tracking) != self.server.tip:
                 self.mark("behind-at-review")
         if label:
             request["reread"] = True
@@ -1368,6 +1371,14 @@ class World:
         if why:
             self.red(f"publish {head[:10]} refused naming `{found.group(2)}`: {why}", "cure")
             return None
+        if command[1] in ("--full", "--integration"):
+            main = command[command.index("--main") + 1] if "--main" in command[:-1] else None
+            bases = git(self.remote, "merge-base", "--all", self.server.tip, head).split()
+            if main not in bases:
+                self.red(f"publish {head[:10]} refused naming `{found.group(2)}`, "
+                         + (f"at main {main[:10]}, not the base the server gives" if main
+                            else "which names no `--main`"), "cure")
+                return None
         return re.findall(r"`([^`]+)`", found.group(1)), command
 
     def continues(self, repo, head, command):
@@ -1406,7 +1417,8 @@ class World:
         Nothing else changes: the server's own refusals and other callers are off."""
         clone = self.home[repo]
         options = [o for i, o in enumerate(command[1:])
-                   if o != "--commit" and command[i] != "--commit"]
+                   if o not in ("--commit", "--main") and command[i] not in ("--commit", "--main")]
+        main = command[command.index("--main") + 1] if "--main" in command[:-1] else None
         named = " ".join(command)
         unknown = [step for step in steps if step not in STEPS]
         if unknown:
@@ -1423,7 +1435,7 @@ class World:
                      + ", a review of a commit whose tree that clone does not hold", "cure")
             raise CureMade
         if options == ["--full"]:
-            self.review(head, repo=repo)
+            self.review(head, repo=repo, main=main)
         elif options[:2] == ["--delta", "--from"] and len(options) == 3:
             self.review(head, start=options[2], repo=repo)
         elif options[:1] == ["--delta"] and len(options) == 2 and options[1] in self.reviews:

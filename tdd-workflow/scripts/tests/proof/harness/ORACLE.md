@@ -759,7 +759,7 @@ there is red for that property; the words of each property in the failed asserti
 branch that does not reach it set to it, reflogs expired, `gc --prune=now`), and
 `restore_history` fetches it whole; `remove_object` takes one object out (the clone's
 packs unpacked first) and `put_back` writes it back byte for byte; a commit not fetched
-comes in by `git fetch origin <commit>`, the cure's own command.
+comes in by a fetch of `<commit>` by its id, as the cure's `origin-commit.py --commit <commit>` fetches it.
 
 **The fixed cases.** `HOLD_PASS` (what the clone's git answers decides whether a call
 stops; `SYSTEM` keeps one of each kind: macOS, one case per reason, below):

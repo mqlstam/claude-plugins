@@ -44,7 +44,7 @@ deterministic check. It does not get its own agent.
 **The review context.** Collect:
 
 - the slice doc path and its acceptance criteria;
-- the base, `git merge-base HEAD refs/remotes/origin/<default>` after resolving <default> from the repository default branch, running `git fetch -q origin` and verifying origin/HEAD names that branch (uncommitted work is part of the change);
+- the base, `git merge-base HEAD <M>`, where `<M>` is what `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/origin-commit.py` prints: the commit origin's default branch is at, fetched by its id, which moves no ref (a plain git fetch origin moves every `origin/*` ref the clone's worktrees share, and fails when another lane fetches at the same moment); `review-start --full --main <M>` takes the same main (uncommitted work is part of the change);
 - what you ran: the tests, the failure modes they prove, what you verified yourself;
 - decisions you took on purpose and why.
 
@@ -215,7 +215,7 @@ model family on a production-code change.
   reach, not its length: one line in authorization, persistence order, concurrency or
   workflow history is production code, and so is one line of a prompt.
 - **Across a merge of main the verdict carries** when the reviewed diff is unchanged:
-  `git diff $(git merge-base HEAD refs/remotes/origin/<default>) HEAD | git patch-id --stable` gives the
+  `git diff $(git merge-base HEAD <M>) HEAD | git patch-id --stable` (`<M>` from `origin-commit.py`) gives the
   same id before and after.
 - **Re-run the runtime criteria** whose implementation or prerequisites a fix
   changed, on a stack running the fixed code. A criterion's result is the newest

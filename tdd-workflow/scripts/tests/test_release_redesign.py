@@ -12,9 +12,11 @@ from unittest.mock import patch
 from test_release_approval_gate import FakeResolver, Transcript, gate, merged, no_sleep, on_branch
 from test_release_skills import ROOT, commands, read, skill
 
-INTEGRATION_COMMAND = 'git merge --no-edit -m "chore: integrate origin/main before shipping" origin/main'
+INTEGRATION_COMMAND = 'git merge --no-edit -m "chore: integrate origin/main before shipping" ' + "a" * 40
 
-DEFAULT_INTEGRATION = 'git merge --no-edit -m "chore: integrate origin/<base> before shipping" refs/remotes/origin/<base>'
+# The skills merge the commit `origin-commit.py <base>` printed, never `origin/<base>`, a ref
+# every worktree of the clone shares and a fetch of another lane moves.
+DEFAULT_INTEGRATION = 'git merge --no-edit -m "chore: integrate origin/<base> before shipping" <M>'
 
 # A test or typecheck run: a package manager, its options (`-r`, `--filter <pkg>`, ...)
 # and `run`, then the script `test` or `typecheck`; or `turbo run test|typecheck`. Its
@@ -173,7 +175,7 @@ class DirectReleaseTest(unittest.TestCase):
 class ReleaseRedesignContractTest(unittest.TestCase):
     def test_version_and_no_retired_mechanisms(self):
         manifest = json.loads(read(os.path.join(ROOT, ".claude-plugin", "plugin.json")))
-        self.assertEqual(manifest["version"], "1.24.2")
+        self.assertEqual(manifest["version"], "1.25.0")
         for relative in ("skills/ship/SKILL.md", "skills/ship/generic.md", "skills/merge/SKILL.md", "skills/quickship/SKILL.md",
                          "skills/feature/phases/04-verify.md", "skills/refactor/phases/05-verify.md",
                          "skills/tdd-methodology/SKILL.md",
@@ -441,16 +443,19 @@ fi
             self.assertTrue(integrations, relative)
             for template in integrations:
                 for base in (("main", "trunk") if "<base>" in template else ("main",)):
-                    command = template.replace("<base>", base)
-                    self.exercise_merge(relative, command, base)
+                    self.exercise_merge(relative, template, base)
 
-    def exercise_merge(self, relative, command, base):
-        with self.subTest(skill=relative, command=command), tempfile.TemporaryDirectory() as directory:
+    def exercise_merge(self, relative, template, base):
+        with self.subTest(skill=relative, command=template, base=base), tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             git = self.repository(path)
             if base == "trunk":
                 self.assertEqual(git("update-ref", "refs/remotes/origin/trunk", "origin/main").returncode, 0)
                 self.assertEqual(git("update-ref", "refs/remotes/origin/main", "HEAD").returncode, 0)
+            # The id origin-commit.py printed for origin's <base> (`<M>` in ship and merge, `<B>`
+            # in quickship).
+            tip = git("rev-parse", f"origin/{base}").stdout.strip()
+            command = template.replace("<base>", base).replace("<M>", tip).replace("<B>", tip)
             result = git(*shlex.split(command)[1:])
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
             subject = git("log", "-1", "--format=%s").stdout.strip()

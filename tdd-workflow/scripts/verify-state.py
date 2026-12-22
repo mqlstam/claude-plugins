@@ -473,10 +473,12 @@ def _question_review(
     after: str | None,
     from_commit: str | None,
     target_commit: str | None,
+    main: str | None = None,
 ) -> str | None:
     """Fill `request` with the trees the reviewer reads and ask the rule whether a READY end
-    of it would cover the commit (§4): the refusal, or None. A question git does not answer
-    raises `verify_verdict.Unanswered`."""
+    of it would cover the commit (§4): the refusal, or None. `main` is the commit `--main`
+    named (resolved), else None: then the main this clone tracks. A question git does not
+    answer raises `verify_verdict.Unanswered`."""
     with _Sandbox(common) as sandbox:
         if kind == "integration":
             if target_commit is None and not head_is_clean(root):
@@ -488,7 +490,7 @@ def _question_review(
             if len(parents) != 2:
                 return "commit is not a merge of two parents; integration review reads a merge of main"
             ours, theirs = parents
-            ref_name, main_tip, _ = GitPort.tracking_tip(str(root))
+            main_tip, ref_name = verify_verdict.main_of(str(root), main)
             if main_tip is not None and not sandbox.is_ancestor(theirs, main_tip):
                 return (
                     f"the merged-in parent {theirs[:12]} is not part of {ref_name}; "
@@ -529,7 +531,7 @@ def _question_review(
                 tree = snapshot_tree(root, contents)
 
             if kind == "full":
-                ref_name, main_tip, _ = GitPort.tracking_tip(str(root))
+                main_tip, ref_name = verify_verdict.main_of(str(root), main)
                 if main_tip is None:
                     base_tree = None
                 else:
@@ -603,7 +605,7 @@ def _question_review(
                 paths = tree_paths_in_sandbox(sandbox, base_tree, tree)
                 request.update(tree=tree, base=base_tree, paths=paths, digest=digest(contents))
 
-        return verify_verdict.refusal_before_review(str(root), sandbox, machine_id, request, head)
+        return verify_verdict.refusal_before_review(str(root), sandbox, machine_id, request, head, main)
 
 
 def review_start(
@@ -613,10 +615,29 @@ def review_start(
     after: str | None = None,
     from_commit: str | None = None,
     target_commit: str | None = None,
+    main: str | None = None,
 ) -> int:
     common = common_git_dir(root)
     machine_id = read_machine_id()
     review_id = os.urandom(8).hex()
+
+    main_oid: str | None = None
+    if main is not None:
+        main_oid = GitPort.resolve_commit(str(root), main)
+        if not main_oid:
+            print(
+                f"refused: --main {main!r} is not a commit in this clone; `origin-commit.py` prints "
+                "origin's default branch fetched by its id, `origin-commit.py --commit <id>` fetches one by id"
+            )
+            return 1
+    else:
+        tracked, _tip, _branch = GitPort.tracking_tip(str(root))
+        if tracked is not None:
+            print(
+                f"note: no --main named, so main is {tracked}, as the last fetch of any worktree of this "
+                "clone left it; `origin-commit.py` prints origin's default branch now, for `--main`",
+                file=sys.stderr,
+            )
 
     if target_commit is not None:
         head = GitPort.resolve_commit(str(root), target_commit)
@@ -642,7 +663,9 @@ def review_start(
         request["commitSnapshot"] = head
 
     try:
-        refused = _question_review(root, common, kind, request, head, machine_id, after, from_commit, target_commit)
+        refused = _question_review(
+            root, common, kind, request, head, machine_id, after, from_commit, target_commit, main_oid
+        )
     except verify_verdict.Unanswered as exc:
         refused = verify_verdict.lacking_refusal([str(exc)])
     if refused is not None:
@@ -870,12 +893,15 @@ def merged_prs(root: Path, branch: str, repo: str):
 
 
 def check_direct(root: Path, commit: str, base: str) -> int:
-    """Bind the unqueued push to the clean validated commit and fetched main."""
+    """Bind the unqueued push to the clean validated commit and the main it integrated: `base`
+    is the id `origin-commit.py` printed, never a ref another worktree's fetch moves. A main
+    that moved at origin since is the push's to refuse (not a fast-forward)."""
     if not all(verify_verdict._is_full_oid(oid) for oid in (commit, base)):
         raise Refusal("supply the full validated commit and fetched main IDs")
-    for ref, expected in (("HEAD", commit), ("refs/remotes/origin/main", base)):
-        if git(root, "rev-parse", "--verify", ref).decode().strip() != expected:
-            raise Refusal(f"{ref} moved, integrate and validate again")
+    if git(root, "rev-parse", "--verify", "HEAD").decode().strip() != commit:
+        raise Refusal("HEAD moved, integrate and validate again")
+    if not is_commit(root, base):
+        raise Refusal(f"main {base[:12]} is not in this clone; `origin-commit.py --commit {base}` fetches it")
     if not head_is_clean(root) or not is_ancestor(root, base, commit):
         raise Refusal("the validated checkout must equal the commit and include fetched main")
     result = covers(str(root), commit, base)
@@ -885,17 +911,26 @@ def check_direct(root: Path, commit: str, base: str) -> int:
     return 0
 
 
-def adopt_squash(root: Path, repo: str) -> int:
-    """Print the `git merge -s ours` command for this branch's qualifying squash-merged PRs."""
+def adopt_squash(root: Path, repo: str, main: str | None = None) -> int:
+    """Print the `git merge -s ours` command for this branch's qualifying squash-merged PRs,
+    judged against `main` (`--main`, the id `origin-commit.py` printed), else the main this
+    clone tracks."""
     branch = git(root, "branch", "--show-current").decode().strip()
     if not branch:
         print("refused: HEAD is detached; adopt-squash runs on the branch being shipped")
         return 1
-    main_ref, main_tip, _ = GitPort.tracking_tip(str(root))
+    if main is not None:
+        main_tip = GitPort.resolve_commit(str(root), main)
+        if not main_tip:
+            print(f"refused: --main {main!r} is not a commit in this clone; `origin-commit.py --commit <id>` fetches it")
+            return 1
+        main_ref = main_tip
+    else:
+        main_ref, main_tip, _ = GitPort.tracking_tip(str(root))
     if not main_ref or not main_tip:
-        print("refused: refs/remotes/origin/main is missing; `git fetch origin` first")
+        print("refused: no --main named and this clone tracks no main; `origin-commit.py` prints origin's default branch, for `--main`")
         return 1
-    if is_ancestor(root, "HEAD", main_ref):
+    if is_ancestor(root, "HEAD", main_tip):
         print(f"adopt nothing: {branch} is already part of the fetched default branch")
         return 0
     if bounded.run(["git", "diff", "--cached", "--quiet"], LOCAL_GIT_TIMEOUT_S, cwd=root).returncode != 0:
@@ -916,13 +951,13 @@ def adopt_squash(root: Path, repo: str) -> int:
         if not is_commit(root, squash):
             print(
                 f"#{number} not adoptable: its squash commit {squash[:12]} is not in this clone; "
-                "`git fetch origin` first"
+                f"`origin-commit.py --commit {squash}` fetches it"
             )
             reported += 1
             continue
         if is_ancestor(root, squash, "HEAD") or any(is_ancestor(root, squash, s) for s in planned_squashes):
             continue
-        if not is_ancestor(root, squash, main_ref):
+        if not is_ancestor(root, squash, main_tip):
             print(f"#{number} not adoptable: its merge commit {squash[:12]} is not part of {main_ref}")
             reported += 1
             continue
@@ -980,15 +1015,16 @@ def _one_at_a_time(root: Path, command: str, run) -> int:
 def _usage() -> int:
     print(
         "usage: verify-state.py "
-        "review-start --full [--commit <rev>] | "
-        "review-start --delta [<review id> | --from <rev>] [--commit <rev>] | "
-        "review-start --integration [--commit <rev>] | "
+        "review-start --full [--main <commit>] [--commit <rev>] | "
+        "review-start --delta [<review id> | --from <rev>] [--main <commit>] [--commit <rev>] | "
+        "review-start --integration [--main <commit>] [--commit <rev>] | "
         "review-end <id> READY|NEEDS_FIX --reviewer <identity> | "
         "publish [<commit>] | "
         "withdraw <commit> --reason <text> | "
-        "check-direct <commit> <fetched-main> | adopt-squash --repo <owner/name> | "
+        "check-direct <commit> <fetched-main> | adopt-squash --repo <owner/name> [--main <commit>] | "
         "adopt-old-receipts\n"
-        "withdraw judges the commit in this clone: fetch it first (`git fetch origin <commit>`), "
+        "--main is the commit `origin-commit.py` prints (origin's default branch, fetched by id); "
+        "withdraw judges the commit in this clone: fetch it first (`origin-commit.py --commit <commit>`), "
         "or the withdrawal stops and holds every review here until it is run again",
         file=sys.stderr,
     )
@@ -1003,10 +1039,16 @@ def _parse_review_start(args: list[str]) -> dict | None:
     after: str | None = None
     from_commit: str | None = None
     target_commit: str | None = None
+    main: str | None = None
     i = 0
     while i < len(rest):
         tok = rest[i]
-        if tok == "--commit":
+        if tok == "--main":
+            if i + 1 >= len(rest) or main is not None:
+                return None
+            main = rest[i + 1]
+            i += 2
+        elif tok == "--commit":
             if i + 1 >= len(rest) or target_commit is not None:
                 return None
             target_commit = rest[i + 1]
@@ -1021,7 +1063,7 @@ def _parse_review_start(args: list[str]) -> dict | None:
             i += 1
         else:
             return None
-    return {"kind": kind, "after": after, "from_commit": from_commit, "target_commit": target_commit}
+    return {"kind": kind, "after": after, "from_commit": from_commit, "target_commit": target_commit, "main": main}
 
 
 def main(argv: list[str]) -> int:
@@ -1051,10 +1093,12 @@ def main(argv: list[str]) -> int:
             root = toplevel()
             print_holds(root)
             return check_direct(root, args[1], args[2])
-        if len(args) == 3 and args[:2] == ["adopt-squash", "--repo"] and is_repo(args[2]):
+        if len(args) in (3, 5) and args[:2] == ["adopt-squash", "--repo"] and is_repo(args[2]) and (
+            len(args) == 3 or args[3] == "--main"
+        ):
             root = toplevel()
             print_holds(root)
-            return adopt_squash(root, args[2])
+            return adopt_squash(root, args[2], args[4] if len(args) == 5 else None)
         if args == ["adopt-old-receipts"]:
             root = toplevel()
             return _one_at_a_time(root, "adopt-old-receipts", lambda: adopt_old_receipts(root))
