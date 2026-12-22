@@ -49,9 +49,11 @@ One hue — three intensities only.
 
 | Token | Value | Use |
 |-------|-------|-----|
-| Primary | `#F0F0EE` | Card titles, bold labels |
-| Secondary | `#888886` | Body copy, descriptions |
-| Muted | `#555558` | Captions, deemphasized |
+| Primary | `#FFFFFF` | **Default for ALL text** — titles, body, edge labels, captions |
+| Secondary | `#C8C8C6` | Optional deemphasis when hierarchy is needed AND diagram is for screen-only viewing |
+| Muted | `#888886` | Reserved for inline annotations on dense diagrams; never use in projection contexts |
+
+**Default rule:** every text element uses Primary `#FFFFFF` unless you have a deliberate reason to deemphasize. Diagrams are routinely projected, exported to PDF, or viewed on dim screens — `#888886` body text and `#555558` captions become illegible in any of those contexts. Hierarchy comes from `fontSize` and `fontStyle` (bold), not from dimming the color.
 
 **Light theme surfaces:**
 
@@ -66,9 +68,11 @@ One hue — three intensities only.
 
 | Token | Value | Use |
 |-------|-------|-----|
-| Primary | `#1A1A18` | Card titles, bold labels |
-| Secondary | `#666664` | Body copy, descriptions |
-| Muted | `#ABABAA` | Captions, deemphasized |
+| Primary | `#000000` | **Default for ALL text** — titles, body, edge labels, captions |
+| Secondary | `#333331` | Optional deemphasis when hierarchy is needed AND diagram is for screen-only viewing |
+| Muted | `#666664` | Reserved for inline annotations; never use in projection contexts |
+
+Same default rule as dark theme: every text element uses Primary unless deliberately deemphasized. Hierarchy via `fontSize` + `fontStyle`, not via color dimming.
 
 ---
 
@@ -105,10 +109,20 @@ fontFamily=Helvetica Neue;fontSize=12;
 
 **Card label HTML pattern:**
 ```xml
-<font style="font-size:14px"><b>Title</b></font><br>
-<font color="#888886" style="font-size:12px">Body description</font>
+<font color="#FFFFFF" style="font-size:14px"><b>Title</b></font><br>
+<font color="#FFFFFF" style="font-size:12px">Body description</font>
 ```
-(use `#666664` for body on light theme)
+(use `#000000` on light theme)
+
+**Always set explicit `color=` on every `<font>` tag.** Don't rely on cell-level `fontColor` inheritance for HTML-formatted labels — different shapes inherit differently (cylinder3 ignores it entirely; some custom shapes substitute strokeColor). Explicit per-tag color is the only way to guarantee consistent rendering.
+
+**Bold titles need extra protection.** The `<b>` tag inside a `<font color="X">` sometimes does NOT inherit the parent font's color — it falls back to the cell's `fontColor` or worse, the cell's `strokeColor` in some shape/border combinations (e.g., cells with `strokeWidth=2+`, dashed borders, or accent fills). The visible symptom: title text appears grey/muted while body text in the same cell renders the intended color.
+
+**Defensive fix — always wrap bold with inline style:**
+```xml
+<font color="#FFFFFF" style="font-size:14px"><b style="color:#FFFFFF">Title</b></font>
+```
+The `<b style="color:#FFFFFF">` is redundant when rendering works correctly, but harmless and guarantees the bold text never falls back to stroke or default. Apply to every bold title across the diagram.
 
 ---
 
@@ -145,16 +159,38 @@ All edges: `endArrow=open;endFill=0;curved=1;rounded=1;`
 | Important / accent | `strokeColor=#00BACB` |
 | Async / durable | add `dashed=1;dashPattern=8 4` |
 
-Edge label style: `fontColor=#555558` (dark) / `#ABABAA` (light); `fontSize=11`
+**Edge label style — REQUIRED for any edge with a `value=`:**
+```
+fontColor=#FFFFFF;fontSize=11;labelBackgroundColor=#141413   ← dark theme
+fontColor=#000000;fontSize=11;labelBackgroundColor=#F7F7F5   ← light theme
+```
+
+Two non-negotiables for edge labels:
+1. **Always set `labelBackgroundColor` to match the page background.** Without it, label text collides visually with the edge stroke that crosses through it — looks like text-on-line scribble.
+2. **Use white on dark / black on light for the label `fontColor`.** Avoid bright accent colors (`#00BACB`, `#7DE4EE`) — they pull attention from the nodes. Avoid muted greys (`#888886`, `#555558`) — they're illegible when projected. The label is reference data; pure contrast keeps it scannable without making it loud.
 
 ---
 
 ### Special Shapes
 
-**Database / data store cylinder:**
+**Database / data store — DO NOT use `shape=cylinder3` with HTML labels.** Cylinder3 has a documented rendering quirk where the cell's `fontColor` is ignored and HTML label text is rendered using the `strokeColor` instead. On dark themes this makes titles look dim teal and body text barely readable.
+
+Use one of these two patterns instead:
+
 ```
-shape=cylinder3;boundedLbl=1;backgroundOutline=1;size=12;
+A) Rounded rectangle (preferred — full HTML support, clean rendering):
+   rounded=1;whiteSpace=wrap;html=1;arcSize=12;align=left;
+   spacingLeft=12;spacingRight=12;spacingTop=10;spacingBottom=10;
+   fontFamily=Helvetica Neue;fontSize=12;
+   fillColor=#1E1E1D;strokeColor=#00909E;fontColor=#F0F0EE;strokeWidth=2;
+
+B) Cylinder3 with PLAIN TEXT label (no <font>, no <b>, no HTML):
+   shape=cylinder3;boundedLbl=1;backgroundOutline=1;size=12;html=0;
+   fillColor=#1E1E1D;strokeColor=#00909E;fontColor=#F0F0EE;
+   value="L1: raw_sources"   ← plain text only
 ```
+
+The standard data-store visual (cylinder) isn't worth the readability cost. Pattern A is the default; only use B if you genuinely need the cylinder silhouette and the label is one short line.
 
 **Status pill (fully rounded badge):**
 ```
