@@ -162,6 +162,18 @@ class QuestionCardGuardTest(unittest.TestCase):
             ("vraag me verder niets", False),
             ("vraag me als je het niet weet", True),
             ("als je twijfelt vraag het mij", True),
+            ("leg het me voor met een vragenkaart", True),
+            ("use AskUserQuestion", True),
+            ("waarom krijg ik een vragenkaart", False),
+            ("gebruik owner:dm in plaats van een vragenkaart", False),
+            ("use owner:dm instead of a question card", False),
+            ("hou op met vragenkaarten", False),
+            ("avoid question cards", False),
+            ("de vragenkaart hield alles op", False),
+            ("you shouldn't ask me", False),
+            ("you won't ask me again", False),
+            ("I can't answer a question card now", False),
+            ("vraag me nergens om", False),
         ]:
             with self.subTest(text):
                 self.w.message("orchestrator", text, "user")
