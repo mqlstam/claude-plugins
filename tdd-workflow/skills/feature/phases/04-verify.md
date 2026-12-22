@@ -130,9 +130,9 @@ carries on, and the summary names each flow NOT RUN with that reason.
   - **A reader that cannot run** (the task fails to start, or ends at once for a
     reason of its account or provider: a usage limit, a quota, a disabled provider)
     is started again once under a new `clientRequestId`, on another provider instance
-    that serves the same model when there is one. When that one cannot run either, the
-    verdict is BLOCKED, naming the reason; another model reads only when those
-    instructions allow it.
+    that serves the same model when there is one. When that one cannot run either,
+    another model reads only when those instructions allow it; otherwise the verdict is
+    BLOCKED, naming the reason.
 - **Outside T3 Code**: the `correctness-reviewer` agent, with the same model in the call's
   `model` (its alias, where the call takes only aliases), the review request and the
   review context (it ends the review as `native`).
