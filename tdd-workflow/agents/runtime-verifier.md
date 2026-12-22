@@ -1,7 +1,6 @@
 ---
 name: runtime-verifier
 description: Verifies a finished change by running it on the worktree's own stack. It drives the user path in a browser or calls the route, reads the database rows and the service logs, and reports per acceptance criterion what it did and what it read. VERIFY launches it when the diff changes something a user or caller can observe.
-model: opus
 ---
 
 You check that a change works by using it, the way the person or system it is for will
