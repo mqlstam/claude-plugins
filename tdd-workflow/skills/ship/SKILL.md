@@ -58,8 +58,9 @@ with hooks on, push, and open the PR with
 with the check that ran, on which commit, its result, who read the review (the reviewer
 identity `review-end` printed; when it ran on the builder's own family, that and why, as
 VERIFY step 2a says), what the runtime check drove and
-read, and each `- NOT RUN: <flow> (<reason>)`; `## After release` with one
-`- [ ] staging:|production:|both: <step>` per thing owed there, or the heading alone.
+read, and each `- NOT RUN: <flow> (<reason>)`. A step owed after a release is recorded
+where the project's rules keep them, in this PR's diff, never as a box in the body: nobody
+reads a merged PR again.
 Then `publish`, and link the PR to the thread (`link_pull_request`). A PR GitHub shows as conflicting
 (`gh pr view <PR> -R <repo> --json mergeable`) is resolved as under Yours before you
 report. Without an approval in force, watch the PR (`watch_pull_request`) and end the turn on the report. Woken
