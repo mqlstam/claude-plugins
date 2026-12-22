@@ -101,16 +101,15 @@ Use the numbered steps only in a repository without that script.
    `preview_*` tools), nothing is started: each agent opens its own tab on a
    private profile and reaches the app with `preview_navigate` and
    `target: { kind: "environment-port", port: <WT_BFF_PORT> }`. Only outside
-   such a harness, for Chrome DevTools MCP, start this worktree's headless
-   Chrome (own profile, own CDP port, so this session's browser tools never
-   touch another worktree's cookies or pages):
+   such a harness, launch the project's browser subagent when it has one
+   (Endoxia: `worktree-browser`, `.claude/agents/worktree-browser.md`). It
+   starts this worktree's headless Chrome (own profile, own CDP port, so its
+   browser tools never touch another worktree's cookies or pages) and the
+   Chrome DevTools MCP server for the length of its own run, and stops what
+   it started when it ends. Without one, start that Chrome yourself:
    ```bash
    ./scripts/worktree-chrome.sh
    ```
-   If this worktree had no port lease when the session started, the
-   `chrome-devtools` MCP server refused to start: `scripts/mcp-chrome-devtools.sh`
-   only reads the lease, it never claims one (Endoxia slice 750). Step 1 has
-   claimed it now, so ask the user to reconnect `chrome-devtools` with `/mcp`.
 6. **Start the host BFF on this worktree's port.** In a human terminal:
    ```bash
    PORT="$WT_BFF_PORT" pnpm dev
