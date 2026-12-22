@@ -1813,7 +1813,7 @@ class CureTest(unittest.TestCase):
             w.work_at(a)
             (w.dev / "f").write_text("edited-not-committed\n")
             cure = self._refused(w, None)
-            self.assertEqual(cure, f"`review-start --full --commit {a}`")
+            self.assertEqual(cure, f"`review-start --full --main {w.base} --commit {a}`")
             self._follow(w, None, cure)
 
         _run_world(flow)
@@ -2027,7 +2027,7 @@ class CureTest(unittest.TestCase):
             head = w.change(w.base, "H", {"f": "pr-head"})
             w.send(head, branch="their-branch")
             cure = refused(w, head)
-            self.assertEqual(cure, f"`review-start --full --commit {head}`")
+            self.assertEqual(cure, f"`review-start --full --main {w.base} --commit {head}`")
             follow(w, head, cure)
 
         def an_open_needs_fix_after_its_fix(w: World):
@@ -2051,7 +2051,7 @@ class CureTest(unittest.TestCase):
             w.send(merge, branch="feat")
             cure = refused(w, merge)
             self.assertEqual(
-                cure, f"`review-start --integration --commit {merge}` (git's own merge of its parents differs from it)")
+                cure, f"`review-start --integration --main {tip} --commit {merge}` (git's own merge of its parents differs from it)")
             follow(w, merge, cure)
 
         def a_rebase_takes_a_full_review(w: World):
@@ -2063,7 +2063,7 @@ class CureTest(unittest.TestCase):
             moved = w.change(tip, "A rebased", {"f": "v1-onto-m"})
             w.send(moved, branch="feat")
             cure = refused(w, moved)
-            self.assertEqual(cure, f"`review-start --full --commit {moved}`")
+            self.assertEqual(cure, f"`review-start --full --main {tip} --commit {moved}`")
             follow(w, moved, cure)
 
         for flow in (
