@@ -321,13 +321,19 @@ class ReleaseRedesignContractTest(unittest.TestCase):
         self.assertIn("/spinup", verify)
         self.assertNotIn("worktree-stack.sh down", verify)
 
-    def test_the_reviewer_runs_at_the_named_or_highest_reasoning_setting(self):
-        # Owner, 2026-10-20: the review is what VERIFY leans on, never at a catalog's
-        # low default; 2026-12-13: the setting is the instructions' or the highest the
-        # catalog lists, for whichever model reads.
-        verify = read(os.path.join(ROOT, "skills/feature/phases/04-verify.md"))
-        self.assertIn("at the highest reasoning or thinking setting the catalog lists for it", verify)
-        self.assertIn('"options": { "<its reasoning option id>": "<the chosen value>" }', verify)
+    def test_no_plugin_text_names_a_model(self):
+        # Owner, 2026-12-22: which model an agent runs on is one line in the repository's
+        # CLAUDE.md. A name in a skill, or a `model:` in an agent's frontmatter, would keep
+        # sending agents to the old model after that line changes.
+        name = re.compile(r"\b(?:opus|sonnet|haiku|fable|gemini|neon|gpt|codex|claude-[a-z]+-\d)\b", re.I)
+        for folder in ("skills", "agents"):
+            for directory, _, files in os.walk(os.path.join(ROOT, folder)):
+                for file in (f for f in files if f.endswith(".md")):
+                    path = os.path.join(directory, file)
+                    text = read(path)
+                    self.assertEqual(name.findall(text), [], path)
+                    if folder == "agents":
+                        self.assertNotRegex(text.split("\n---", 1)[0], r"(?m)^model:", path)
 
     def test_review_reports_its_coverage_and_the_parent_checks_it(self):
         brief = read(os.path.join(ROOT, "agents/correctness-reviewer.md"))
