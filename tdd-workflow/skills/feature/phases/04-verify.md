@@ -129,16 +129,17 @@ carries on, and the summary names each flow NOT RUN with that reason.
   returned `taskId`.
   - **A reader that cannot run** (the task fails to start, or ends at once for a
     reason of its account or provider: a usage limit, a quota, a disabled provider)
-    is started again under a new `clientRequestId`, on another provider instance that
-    serves the same model when there is one. Another model reads only when those
-    instructions allow it; otherwise the verdict is BLOCKED, naming the reason.
+    is started again once under a new `clientRequestId`, on another provider instance
+    that serves the same model when there is one. When that one cannot run either, the
+    verdict is BLOCKED, naming the reason; another model reads only when those
+    instructions allow it.
 - **Outside T3 Code**: the `correctness-reviewer` agent, with the same model in the call's
   `model` (its alias, where the call takes only aliases), the review request and the
   review context (it ends the review as `native`).
 - **The summary and the PR body name the model that read.**
 
 **b. Runtime verification**, when in scope: the `runtime-verifier` agent, on
-the model step 2a names. Give it the slice, the base, the stack URL, the profile, the
+the model and at the effort step 2a names. Give it the slice, the base, the stack URL, the profile, the
 services that profile leaves out, and how each changed service was made to run the
 current code. It drives the harness's built-in browser when there is one (in T3 Code
 the `preview_*` tools, a private profile, its own tab) and the project's browser
@@ -224,7 +225,7 @@ production-code change.
   `1` names the step). Minor findings are listed in the summary with what you did
   about each.
 - **BLOCKED**: validation refused (exit `2`) for a reason you cannot fix here, or no
-  review could run at all. A reader that cannot run is started again first (step 2a).
+  review could run at all. A reader that cannot run is started again once first (step 2a).
 
 An interrupted command or any other nonzero exit is not a pass. NOT RUN is never a
 pass: it always appears in the summary to the user.
