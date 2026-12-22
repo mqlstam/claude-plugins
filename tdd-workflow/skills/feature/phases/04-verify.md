@@ -6,7 +6,7 @@ Two independent checks of the finished change, run in parallel with the project'
 local validation:
 
 - **Correctness review**, always: a fresh context reads the diff against the slice,
-  read-only, on another model family than the one that built it (step 2a).
+  read-only, on the model step 2a chooses.
 - **Runtime verification**, when the diff changes something a user or caller can
   observe: the change is used on the worktree's own stack, and the verifier reports
   what it did and what it read. Nothing is recorded for the pull request (owner,
@@ -94,25 +94,23 @@ carries on, and the summary names each flow NOT RUN with that reason.
   ends the review itself; the VERIFY verdict is made only from its receipt (on
   endoxia-worker-1, 2026-11-12..12-12, 185 of 238 verdicts recorded after a refusal
   had no reviewer run in between).
-- **The review runs on a model family other than the one that built the change.** A
-  model reviewing its own family's output over-credits it (arxiv 2504.03846). This
-  section is the one statement of the reviewer rule; the agent's brief and the release
-  gate point here.
-  - **The family is the model's maker, not its provider.** Inside T3 Code (the `t3-code`
-    MCP tools are available), call `orchestrator_capabilities`: every enabled provider
-    and model it lists on the day is a possible reader. One provider may serve several
-    makers' models (a provider of its own models may also list Claude models), so tell
-    a model's family from the model itself, its id and label; a provider's `driverKind`
-    decides it only when every model the provider lists is one maker's. A model whose
-    maker neither tells (an automatic router, a "default") is no reader. The builder's
-    family is that of the model that wrote the change.
-  - **Which one.** The candidates are the enabled models of another family. When the
-    instructions this session has loaded (the project's and the user's CLAUDE.md, the
-    memory index) or the user's own words in this conversation name the models in use,
-    or an order among them, choose only from those, in that order, and with the
-    reasoning setting they name; the plugin holds no such list. Otherwise any
-    candidate, at the highest reasoning or thinking setting the catalog lists for it.
-    The setting goes in `target.options` under the option id the catalog gives:
+- **The review runs in a fresh thread that did not write the change.** This section is
+  the one statement of the reviewer rule; the agent's brief and the release gate point
+  here.
+  - **Which model.** When the instructions this session has loaded (the project's and the
+    user's CLAUDE.md, the memory index) or the user's own words in this conversation name
+    the model that reads, or the models in use, that decides: choose from those, in their
+    order, with the reasoning setting they name, also when it is the model that built the
+    change. The plugin holds no such list.
+  - **When nothing names one**, prefer a model of another family than the builder's: a
+    model reviewing its own family's output over-credits it (arxiv 2504.03846). Inside T3
+    Code (the `t3-code` MCP tools are available), `orchestrator_capabilities` lists every
+    enabled provider and model; take one
+    at the highest reasoning or thinking setting the catalog lists for it.
+    The family is the model's maker, not its provider: tell it from the model's id and
+    label, since one provider may serve several makers. A model whose maker neither tells
+    (an automatic router, a "default") is no reader.
+  - The setting goes in `target.options` under the option id the catalog gives:
 
   ```json
   {
@@ -140,25 +138,25 @@ carries on, and the summary names each flow NOT RUN with that reason.
   returned `taskId`.
   - **A reader that cannot run** (the task fails to start, or ends at once for a
     reason of its account or provider: a usage limit, a quota, a disabled provider)
-    is followed by the next candidate, under a new `clientRequestId`, never by the builder's own family while a
-    candidate of another family can run.
-- **Only when no candidate of another family can run**, or outside T3 Code: the
-  `correctness-reviewer` agent with `model: "opus"`, the review request and the review
-  context (it ends the review as `native`), and the summary and the PR body say that
-  the review ran on the builder's own family, and why.
+    is followed by the next candidate, under a new `clientRequestId`.
+- **Only when no candidate can run as a delegated thread**, or outside T3 Code: the
+  `correctness-reviewer` agent, the review request and the review context (it ends the
+  review as `native`). Name the model the instructions name in the Agent call.
+- The summary and the PR body name the model that read, and say so when it is of the
+  builder's own family.
 
-**b. Runtime verification**, when in scope: the `runtime-verifier` agent with
-`model: "opus"`. Give it the slice, the base, the stack URL, the profile, the
-services that profile leaves out, and how each changed service was made to run the
-current code. It drives the harness's built-in browser when there is one (in T3 Code
-the `preview_*` tools, a private profile, its own tab) and the project's browser
-tooling otherwise, and reports per criterion what it did and what it read; it keeps
-no screenshot or recording. Give it the list of flows, and the outcome moments the spec
-named (01-spec step 4): for each flow that should produce one, it reads the event
-arriving where the project's analytics are delivered on the stack (its capture sink or
-outbox), with the person and the firm it is about, and reports a moment that did not
-arrive as a failed criterion. Launch it as soon as the stack answers and runs
-that code. Do not hold the review back for the stack.
+**b. Runtime verification**, when in scope: the `runtime-verifier` agent, on the model
+the loaded instructions name for agents (its own default otherwise). Give it the slice,
+the base, the stack URL, the profile, the services that profile leaves out, and how each
+changed service was made to run the current code. It drives the harness's built-in
+browser when there is one (in T3 Code the `preview_*` tools, a private profile, its own
+tab) and the project's browser tooling otherwise, and reports per criterion what it did
+and what it read; it keeps no screenshot or recording. Give it the list of flows, and
+the outcome moments the spec named (01-spec step 4): for each flow that should produce
+one, it reads the event arriving where the project's analytics are delivered on the
+stack (its capture sink or outbox), with the person and the firm it is about, and
+reports a moment that did not arrive as a failed criterion. Launch it as soon as the
+stack answers and runs that code. Do not hold the review back for the stack.
 
 **c. Local validation**, in the background, on the current tree: the pre-queue check,
 `${CLAUDE_PLUGIN_ROOT}/skills/ship/pre-queue-check.md`. Read this checkout's
@@ -197,8 +195,8 @@ there is yours to weigh and buys no round.
 
 ## Step 4 - re-check only what changed
 
-The review is sized to the change (owner, 2026-11-25): one full round by the other
-model family on a production-code change.
+The review is sized to the change (owner, 2026-11-25): one full round by the
+reader of step 2a on a production-code change.
 
 - **After each fix:** one targeted check of the changed paths.
   `verify-state.py review-start --delta` extends the newest ended review of this
