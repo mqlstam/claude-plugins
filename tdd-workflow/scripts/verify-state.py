@@ -504,9 +504,10 @@ def _question_review(
     main: str | None = None,
 ) -> str | None:
     """Fill `request` with the trees the reviewer reads and ask the rule whether a READY end
-    of it would cover the commit (§4): the refusal, or None. `main` is the commit `--main`
-    named (resolved), else None: then the main this clone tracks. A question git does not
-    answer raises `verify_verdict.Unanswered`."""
+    of it would cover the commit (§4): the refusal, or None. `main` is the commit `main_now`
+    took (`--main`, else origin's default branch now), else None, when origin could not be
+    asked: then the main this clone tracks. A question git does not answer raises
+    `verify_verdict.Unanswered`."""
     with _Sandbox(common) as sandbox:
         if kind == "integration":
             if target_commit is None and not head_is_clean(root):

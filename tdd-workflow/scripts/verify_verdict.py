@@ -2121,7 +2121,7 @@ def refusal_before_review(
     if len(bases) > 1:
         return (
             f"{head[:12]} and {main_name} have {len(bases)} merge bases, and `publish` refuses a "
-            "commit with more than one; merge the tracked main in first"
+            "commit with more than one; merge in the commit `origin-commit.py` prints first"
         )
     receipts = _load_receipts(sandbox.common_dir, machine=machine)
     cov = _covered_if_ready(sandbox, receipts, request, commit, bases[0])
