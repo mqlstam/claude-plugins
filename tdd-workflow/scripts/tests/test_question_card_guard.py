@@ -47,10 +47,15 @@ class World:
         self.conn.close()
         shutil.rmtree(self.home, ignore_errors=True)
 
-    def thread(self, thread_id, parent=None, root=None, created_by="user"):
+    def thread(self, thread_id, parent=None, root=None, created_by="user", relation="subagent", source="web"):
         payload = {
             "createdBy": created_by,
-            "lineage": {"parentThreadId": parent, "rootThreadId": root or thread_id},
+            "creationSource": source,
+            "lineage": {
+                "parentThreadId": parent,
+                "relationshipToParent": relation if parent else None,
+                "rootThreadId": root or thread_id,
+            },
         }
         self.conn.execute(
             "INSERT INTO orchestration_v2_projection_threads VALUES (?, 'p', 't', '', '', NULL, NULL, ?)",
@@ -108,7 +113,7 @@ class QuestionCardGuardTest(unittest.TestCase):
         self.w.thread("child", parent="parent", root="parent")
         reason = self.w.ask("child")
         self.assertIn("pnpm owner:dm", reason)
-        self.assertIn("steered by another thread", reason)
+        self.assertIn("started by another thread", reason)
 
     def test_a_thread_another_thread_or_a_scheduled_task_created_is_a_child(self):
         self.w.thread("launched", created_by="agent")
@@ -119,6 +124,40 @@ class QuestionCardGuardTest(unittest.TestCase):
         self.w.thread("lane", parent="orchestrator", root="orchestrator")
         self.w.message("orchestrator", "draai het plan", "user")
         self.assertIn("steers other threads", self.w.ask("orchestrator"))
+
+    def test_a_fork_he_made_is_his_own_thread_and_so_is_its_source(self):
+        self.w.thread("mine")
+        self.w.thread("fork", parent="mine", root="mine", relation="fork")
+        self.assertIsNone(self.w.ask("fork"))
+        self.assertIsNone(self.w.ask("mine"))
+        # A lane the fork started carries the source's root: the fork steers, the source does not.
+        self.w.thread("lane", parent="fork", root="mine", created_by="agent")
+        self.assertIn("steers other threads", self.w.ask("fork"))
+        self.assertIsNone(self.w.ask("mine"))
+
+    def test_a_native_subagent_does_not_make_his_thread_one_that_steers(self):
+        self.w.thread("mine")
+        self.w.thread("explore", parent="mine", root="mine", created_by="agent", source="provider")
+        self.assertIsNone(self.w.ask("mine"))
+
+    def test_what_he_types_about_being_asked_is_read_with_its_negation(self):
+        self.w.thread("orchestrator")
+        self.w.thread("lane", parent="orchestrator", root="orchestrator")
+        for text, passes in [
+            ("vraag me wat je wilt weten", True),
+            ("stel me een paar vragen", True),
+            ("niet gokken, vraag het me", True),
+            ("ask me if you are not sure", True),
+            ("don't ask me, just decide", False),
+            ("Do not ask me again", False),
+            ("vraag mij niets meer", False),
+            ("geen vragenkaart meer", False),
+            ("stop using AskUserQuestion", False),
+            ("ik vraag me af of dit klopt", False),
+        ]:
+            with self.subTest(text):
+                self.w.message("orchestrator", text, "user")
+                self.assertEqual(self.w.ask("orchestrator") is None, passes)
 
     def test_his_own_last_message_asking_to_be_asked_lets_the_card_through_even_with_children(self):
         self.w.thread("orchestrator")

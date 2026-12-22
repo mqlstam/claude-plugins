@@ -11,7 +11,11 @@ by itself.
 
 The card is refused, with the command to use instead, in a T3 thread that:
 - is a child: it has a parent thread, or another thread or a scheduled task created it;
-- has children: another thread names it as its root.
+- has children: another thread names it as its parent.
+
+Two rows of T3's are neither. A fork the owner made himself is his own thread, and does not
+make its source one that steers. A native subagent (`creationSource` `provider`) lives inside
+its caller's turn; T3 only keeps a row for it.
 
 It is let through:
 - outside T3 (no `T3CODE_THREAD_ID`);
@@ -48,13 +52,27 @@ READ_BOUND_S = 1.0
 USER_MESSAGES_READ = 200
 
 # His own words asking to be asked, in English and Dutch: what he types when he wants
-# the card ("ask user", "ask me", "vraag het mij", "stel me vragen", "met een
-# vragenkaart").
+# the card ("ask user", "ask me", "vraag het mij", "stel me een paar vragen", "met een
+# vragenkaart"). "Ik vraag me af" is no request.
 ASKS_TO_BE_ASKED = re.compile(
     r"\bask\s*(?:the\s+)?(?:user|me)\b|askuserquestion|question\s*card"
-    r"|\bvraag\s+(?:het\s+)?(?:aan\s+)?mij\b|\bstel\s+(?:me|mij)\s+(?:een\s+)?vra(?:ag|gen)\b|vragenkaart",
+    r"|\bvraag\s+(?:het\s+)?(?:aan\s+)?(?:mij|me)\b(?!\s+af\b)"
+    r"|\bstel\s+(?:me|mij)\s+(?:\w+\s+){0,3}vra(?:ag|gen)\b|vragenkaart",
     re.IGNORECASE,
 )
+# A refusal to be asked: the negation stands before those words in the same clause
+# ("don't ask me", "geen vragenkaart meer"), or right after them ("vraag mij niets").
+NOT_BEFORE = re.compile(r"\b(?:don['’]?t|do\s+not|not|never|no|stop|without|niet|geen|nooit|zonder)\b", re.IGNORECASE)
+NOT_AFTER = re.compile(r"\s+(?:nothing|anything|no\s+more|niets|niks|niet|nooit)\b", re.IGNORECASE)
+
+
+def asks_to_be_asked(text):
+    for clause in re.split(r"[.,;:!?\n]", text):
+        for m in ASKS_TO_BE_ASKED.finditer(clause):
+            if not NOT_BEFORE.search(clause[: m.start()]) and not NOT_AFTER.match(clause[m.end() :]):
+                return True
+    return False
+
 
 REFUSAL = (
     "No question card here: this thread {why}, so a card would hold up the work until the "
@@ -85,16 +103,19 @@ def read_facts(db, thread_id, bound_s=READ_BOUND_S):
         conn.execute("PRAGMA query_only = ON")
         row = conn.execute(
             "SELECT json_extract(payload_json, '$.lineage.parentThreadId'),"
+            " json_extract(payload_json, '$.lineage.relationshipToParent'),"
+            " json_extract(payload_json, '$.lineage.rootThreadId'),"
             " json_extract(payload_json, '$.createdBy')"
             " FROM orchestration_v2_projection_threads WHERE thread_id = ?",
             (thread_id,),
         ).fetchone()
         if row is None:
             return None
-        parent, created_by = row
-        child = parent is not None or created_by == "agent"
-        # Children name this thread as their root (its own index); a child is refused
-        # whatever it has, so a root is the only thread asked.
+        parent, relationship, root, created_by = row
+        own_fork = relationship == "fork" and created_by == "user"
+        child = created_by == "agent" or (parent is not None and not own_fork)
+        # Found through T3's index on the root: a child carries its parent's root, which for
+        # a fork is the root of the thread it was forked from. A child is refused whatever it has.
         has_children = False
         if not child:
             has_children = (
@@ -102,8 +123,11 @@ def read_facts(db, thread_id, bound_s=READ_BOUND_S):
                     "SELECT 1 FROM orchestration_v2_projection_threads"
                     " WHERE (CASE WHEN json_valid(payload_json)"
                     " THEN json_extract(payload_json, '$.lineage.rootThreadId') END) = ?"
-                    " AND thread_id != ? LIMIT 1",
-                    (thread_id, thread_id),
+                    " AND json_extract(payload_json, '$.lineage.parentThreadId') = ?"
+                    " AND json_extract(payload_json, '$.creationSource') IS NOT 'provider'"
+                    " AND NOT (json_extract(payload_json, '$.lineage.relationshipToParent') IS 'fork'"
+                    " AND json_extract(payload_json, '$.createdBy') IS 'user') LIMIT 1",
+                    (root or thread_id, thread_id),
                 ).fetchone()
                 is not None
             )
@@ -116,7 +140,7 @@ def read_facts(db, thread_id, bound_s=READ_BOUND_S):
         ):
             message = json.loads(payload)
             if message.get("createdBy") == "user":
-                owner_asks = bool(ASKS_TO_BE_ASKED.search(message.get("text") or ""))
+                owner_asks = asks_to_be_asked(message.get("text") or "")
                 break
         return {"child": child, "has_children": has_children, "owner_asks": owner_asks}
     except (sqlite3.Error, ValueError):
@@ -134,7 +158,7 @@ def decide(env, db=None):
     if facts is None or facts["owner_asks"]:
         return None
     if facts["child"]:
-        return REFUSAL.format(why="is steered by another thread or a scheduled task")
+        return REFUSAL.format(why="was started by another thread or a scheduled task")
     if facts["has_children"]:
         return REFUSAL.format(why="steers other threads")
     return None
