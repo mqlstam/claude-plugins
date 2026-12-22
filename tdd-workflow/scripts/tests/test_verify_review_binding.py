@@ -513,7 +513,9 @@ class Binding(unittest.TestCase):
         self.assertEqual(offline.returncode, 0, offline.stdout + offline.stderr)
         self.assertIn(f"base {git(self.root, 'rev-parse', self.base + '^{tree}')}", offline.stdout.splitlines()[0])
         self.assertIn("could not be read", offline.stderr)
-        self.assertIn("refs/remotes/origin/main, as the last fetch of any worktree", offline.stderr)
+        # The tracked ref is `origin/HEAD` where git's fetch keeps it (followRemoteHEAD), else
+        # `origin/main`; either way it reads `self.base`, as the line above shows.
+        self.assertRegex(offline.stderr, r"refs/remotes/origin/(HEAD|main), as the last fetch of any worktree")
         self.assertEqual(git(self.root, "for-each-ref", "refs/remotes/"), before)
         self.assertIn(old_style, vs.covers(str(self.root), head, tip)["receipts"])
 

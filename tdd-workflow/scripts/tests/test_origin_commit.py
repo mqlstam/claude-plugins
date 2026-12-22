@@ -195,7 +195,10 @@ class OriginCommitTest(unittest.TestCase):
                 if failures:
                     break
             self.assertTrue(failures, f"no lane failed in {CONTROL_ROUNDS} rounds of today's text")
-            self.assertRegex(failures[0], r"incorrect old value provided|cannot lock ref")
+            # git words the lost compare-and-swap by version: `incorrect old value provided` or
+            # `cannot lock ref` (2.4x on the worker), `unable to update local ref` (the runners').
+            self.assertRegex(failures[0],
+                             r"incorrect old value provided|cannot lock ref|unable to update local ref")
             # This version's: no lane fails, and each merged the commit origin's trunk was at.
             for n in range(ROUNDS):
                 tip = w.trunk_moves(n + 2)
