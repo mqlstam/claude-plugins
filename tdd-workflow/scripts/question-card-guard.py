@@ -23,6 +23,12 @@ It is let through:
 - when T3's database cannot be read within READ_BOUND_S. A guard that cannot see does
   not block the owner.
 
+Source: the owner, 2026-12-22 (Endoxia slice 2003, design part 4).
+Case: one thread asked on 19 December whether to repair a production fault and stood still for almost
+  three days, until another agent found it.
+Lifted by: the owner's own last message in the thread asking to be asked.
+Lapses: when a question card in T3 no longer stops the turn that asks it.
+
 T3's database is read read-only, only through its indexes: it is tens of GB on the Mac.
 """
 import json

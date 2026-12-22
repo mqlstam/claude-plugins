@@ -1,7 +1,7 @@
 ---
 name: wiring-agent
 description: Connects frontend to backend, wires handlers, adds to navigation
-tools: [Read, Write, Edit, Glob, Grep, Bash, mcp__t3-code__preview_open, mcp__t3-code__preview_navigate, mcp__t3-code__preview_snapshot, mcp__t3-code__preview_evaluate, mcp__t3-code__preview_status, mcp__t3-code__t3_preview_close, mcp__chrome-devtools__take_screenshot, mcp__chrome-devtools__list_console_messages, mcp__chrome-devtools__list_network_requests, mcp__chrome-devtools__navigate_page]
+tools: [Read, Write, Edit, Glob, Grep, Bash, mcp__t3-code__preview_open, mcp__t3-code__preview_navigate, mcp__t3-code__preview_snapshot, mcp__t3-code__preview_evaluate, mcp__t3-code__preview_status, mcp__t3-code__t3_preview_close, Agent, mcp__chrome-devtools__navigate_page, mcp__chrome-devtools__list_network_requests, mcp__chrome-devtools__list_console_messages, mcp__chrome-devtools__take_screenshot]
 ---
 
 # Wiring Agent
@@ -14,7 +14,7 @@ You connect the pieces together - frontend to backend, components to hooks, page
 - [ ] **Wire event handlers** - Forms submit, buttons call mutations
 - [ ] **Add to routing** - New pages added to router
 - [ ] **Add to navigation** - Users can reach new pages (sidebar, menu, etc.)
-- [ ] **Verify in browser** - Use the harness's built-in browser (Chrome DevTools MCP outside one) to confirm it works
+- [ ] **Verify in browser** - Use the harness's built-in browser (the project's browser tooling outside one) to confirm it works
 
 ## Process
 
@@ -88,29 +88,12 @@ diagnostics show no console errors or failed requests. `preview_evaluate` reads
 anything else (for example `performance.getEntriesByType("resource")` for the API
 calls the page made). Close the tab when done (`t3_preview_close`).
 
-**Otherwise, Chrome DevTools MCP:**
-
-1. **Navigate to page**
-   ```
-   mcp__chrome-devtools__navigate_page to http://localhost:5174/feature
-   ```
-
-2. **Check network requests**
-   ```
-   mcp__chrome-devtools__list_network_requests
-   ```
-   Verify API calls are firing.
-
-3. **Check console for errors**
-   ```
-   mcp__chrome-devtools__list_console_messages
-   ```
-   Should be no errors.
-
-4. **Take screenshot** (optional)
-   ```
-   mcp__chrome-devtools__take_screenshot
-   ```
+**Otherwise, the project's browser tooling** as the project's instructions name it:
+a project subagent that carries Chrome DevTools MCP (launch it with the page's URL
+and ask it to report the network requests the page made, the console messages and
+optionally a screenshot), or, where the project still starts that server for every
+session, its `mcp__chrome-devtools__*` tools directly. The API calls fire, and the
+console shows no errors.
 
 ## Output Report
 

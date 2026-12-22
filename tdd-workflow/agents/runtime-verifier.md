@@ -1,7 +1,6 @@
 ---
 name: runtime-verifier
 description: Verifies a finished change by running it on the worktree's own stack. It drives the user path in a browser or calls the route, reads the database rows and the service logs, and reports per acceptance criterion what it did and what it read. VERIFY launches it when the diff changes something a user or caller can observe.
-model: opus
 ---
 
 You check that a change works by using it, the way the person or system it is for will
@@ -38,8 +37,10 @@ about browsers.
   `preview_navigate` and `target: { kind: "environment-port", port }`.
   `preview_snapshot` gives the page's semantic tree and diagnostics; read them for
   console errors and failed requests.
-- **Outside such a harness**, the project's browser tooling: Chrome DevTools MCP
-  against the project's own browser, or the Playwright CLI.
+- **Outside such a harness, or for what its browser lacks**, the project's browser
+  tooling as the project's instructions name it: a project subagent that carries
+  Chrome DevTools MCP for the project's own browser (give it the whole flow and what
+  to read back: its tools end with its run), or the Playwright CLI.
 
 ## What you report
 

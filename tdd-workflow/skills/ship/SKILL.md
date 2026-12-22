@@ -3,7 +3,7 @@ name: ship
 description: Land the pull request the owner reviewed - check it is exactly the reviewed work, integrate main if GitHub needs it, squash-merge that PR head (through GitHub's merge queue where main requires one). It ends when the PR is merged or queued: it deploys nothing and watches no release. Runs when the user types /ship, after /approve ship, when the owner approved the agent App's PR on GitHub, or under the owner's standing approval (`release-approval-gate.py --status` names it; docs/STANDING-APPROVAL.md). Opening the PR for review (phase 1) needs no approval and runs at the end of VERIFY.
 release-actions: merge
 argument-hint: "[PR title]"
-allowed-tools: Bash(git *), Bash(gh *), Bash(npm run *), Bash(pnpm *), Bash(node *), Bash(jq *), Bash(date *), Bash(curl *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/wait-mergeable.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release-run.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/agent-github-token.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/agent_app.py *)
+allowed-tools: Bash(git *), Bash(gh *), Bash(npm run *), Bash(pnpm *), Bash(node *), Bash(jq *), Bash(date *), Bash(curl *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/wait-mergeable.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release-run.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/origin-commit.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/agent-github-token.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/agent_app.py *)
 ---
 
 # Ship
@@ -45,7 +45,7 @@ its cure: do the cure.
 `git rev-parse HEAD` before validation. Restart VERIFY if HEAD or contents change.
 Use that exact SHA for push, `publish <SHA>`, waits and merge. Resolve the default branch
 with `gh repo view <repo> --json defaultBranchRef --jq .defaultBranchRef.name`.
-Check it matches the PR base, published base and fetched origin/HEAD whenever used.
+Check it matches the PR base, published base and the branch `origin-commit.py` names whenever used.
 Stop on disagreement or an absent answer. Push with
 `$S/agent-github-token.py run git push origin <SHA>:refs/heads/<branch>`. A push to a PR
 that is in the queue takes it out of the queue: push there only when it must not land as
@@ -56,8 +56,7 @@ with hooks on, push, and open the PR with
 `$S/agent-github-token.py run gh pr create -R <repo> --base <default branch> --head <branch> --title "<conventional title>" --body-file .claude/gate-out/pr-body.md`
 (`$S/agent-github-token.py run gh pr edit <PR> -R <repo> --body-file .claude/gate-out/pr-body.md` for an open one). The body: a summary; `## Validation`
 with the check that ran, on which commit, its result, who read the review (the reviewer
-identity `review-end` printed; when it ran on the builder's own family, that and why, as
-VERIFY step 2a says), what the runtime check drove and
+identity `review-end` printed, and the model that read), what the runtime check drove and
 read, and each `- NOT RUN: <flow> (<reason>)`; `## After release` with one
 `- [ ] staging:|production:|both: <step>` per thing owed there, or the heading alone.
 Then `publish`, and link the PR to the thread (`link_pull_request`). A PR GitHub shows as conflicting
@@ -75,9 +74,12 @@ approved SHA. Otherwise run `publish <SHA>` again for that exact approved head a
 require a fresh matching merge line before settling. No merge line: the PR does not go
 into the default branch, or its head is another commit; report that and stop.
 1. Once per landing, when `publish` printed `queue=yes` and the approval is not only a
-   GitHub review: `git fetch origin`, merge the default branch in when `HEAD` lacks it
-   (`git merge --no-edit -m "chore: integrate origin/<base> before shipping" refs/remotes/origin/<base>`,
-   running any command `$S/verify-state.py adopt-squash --repo <repo>` prints first),
+   GitHub review: `$S/origin-commit.py <base>` prints `<M>`, the commit origin's <base> is
+   at, fetched by its id. It moves no ref: every worktree of a clone shares `origin/*`, and a
+   plain git fetch origin that moves them fails when another lane fetches at the same moment.
+   Merge `<M>` in when `HEAD` lacks it
+   (`git merge --no-edit -m "chore: integrate origin/<base> before shipping" <M>`,
+   running any command `$S/verify-state.py adopt-squash --repo <repo> --main <M>` prints first),
    run the pre-queue check on the result (`${CLAUDE_SKILL_DIR}/pre-queue-check.md`),
    push, `publish`. A head that fails the check is fixed, never queued.
 2. `$S/wait-mergeable.py <PR> --repo <repo> --head <SHA> --base <base> --queue` in the background
@@ -116,7 +118,7 @@ Yours:
   (`$S/verify-state.py adopt-old-receipts`); one it refuses takes a full review.
 - A verdict that turns out wrong:
   `$S/verify-state.py withdraw <commit> --reason "<why>"`, in a clone that holds the
-  commit (`git fetch origin <commit>` first), and
+  commit (`$S/origin-commit.py --commit <commit>` first), and
   `$S/merge-queue.py dequeue <PR> --repo <repo>` when it is queued. `publish` then exits
   4 for that commit for good: the fix is a new commit and a full review. `withdraw` exit 7
   (`withdraw=incomplete`): it could not judge the commit whole here, so it holds every

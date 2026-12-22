@@ -12,9 +12,11 @@ from unittest.mock import patch
 from test_release_approval_gate import FakeResolver, Transcript, gate, merged, no_sleep, on_branch
 from test_release_skills import ROOT, commands, read, skill
 
-INTEGRATION_COMMAND = 'git merge --no-edit -m "chore: integrate origin/main before shipping" origin/main'
+INTEGRATION_COMMAND = 'git merge --no-edit -m "chore: integrate origin/main before shipping" ' + "a" * 40
 
-DEFAULT_INTEGRATION = 'git merge --no-edit -m "chore: integrate origin/<base> before shipping" refs/remotes/origin/<base>'
+# The skills merge the commit `origin-commit.py <base>` printed, never `origin/<base>`, a ref
+# every worktree of the clone shares and a fetch of another lane moves.
+DEFAULT_INTEGRATION = 'git merge --no-edit -m "chore: integrate origin/<base> before shipping" <M>'
 
 # A test or typecheck run: a package manager, its options (`-r`, `--filter <pkg>`, ...)
 # and `run`, then the script `test` or `typecheck`; or `turbo run test|typecheck`. Its
@@ -173,7 +175,7 @@ class DirectReleaseTest(unittest.TestCase):
 class ReleaseRedesignContractTest(unittest.TestCase):
     def test_version_and_no_retired_mechanisms(self):
         manifest = json.loads(read(os.path.join(ROOT, ".claude-plugin", "plugin.json")))
-        self.assertEqual(manifest["version"], "1.24.2")
+        self.assertEqual(manifest["version"], "1.28.0")
         for relative in ("skills/ship/SKILL.md", "skills/ship/generic.md", "skills/merge/SKILL.md", "skills/quickship/SKILL.md",
                          "skills/feature/phases/04-verify.md", "skills/refactor/phases/05-verify.md",
                          "skills/tdd-methodology/SKILL.md",
@@ -319,13 +321,19 @@ class ReleaseRedesignContractTest(unittest.TestCase):
         self.assertIn("/spinup", verify)
         self.assertNotIn("worktree-stack.sh down", verify)
 
-    def test_the_reviewer_runs_at_the_named_or_highest_reasoning_setting(self):
-        # Owner, 2026-10-20: the review is what VERIFY leans on, never at a catalog's
-        # low default; 2026-12-13: the setting is the instructions' or the highest the
-        # catalog lists, for whichever model reads.
-        verify = read(os.path.join(ROOT, "skills/feature/phases/04-verify.md"))
-        self.assertIn("at the highest reasoning or thinking setting the catalog lists for it", verify)
-        self.assertIn('"options": { "<its reasoning option id>": "<the chosen value>" }', verify)
+    def test_no_plugin_text_names_a_model(self):
+        # Owner, 2026-12-22: which model an agent runs on is one line in the repository's
+        # CLAUDE.md. A name in a skill, or a `model:` in an agent's frontmatter, would keep
+        # sending agents to the old model after that line changes.
+        name = re.compile(r"\b(?:opus|sonnet|haiku|fable|gemini|neon|gpt|codex|claude-[a-z]+-\d)\b", re.I)
+        for folder in ("skills", "agents"):
+            for directory, _, files in os.walk(os.path.join(ROOT, folder)):
+                for file in (f for f in files if f.endswith(".md")):
+                    path = os.path.join(directory, file)
+                    text = read(path)
+                    self.assertEqual(name.findall(text), [], path)
+                    if folder == "agents":
+                        self.assertNotRegex(text.split("\n---", 1)[0], r"(?m)^model:", path)
 
     def test_review_reports_its_coverage_and_the_parent_checks_it(self):
         brief = read(os.path.join(ROOT, "agents/correctness-reviewer.md"))
@@ -441,16 +449,19 @@ fi
             self.assertTrue(integrations, relative)
             for template in integrations:
                 for base in (("main", "trunk") if "<base>" in template else ("main",)):
-                    command = template.replace("<base>", base)
-                    self.exercise_merge(relative, command, base)
+                    self.exercise_merge(relative, template, base)
 
-    def exercise_merge(self, relative, command, base):
-        with self.subTest(skill=relative, command=command), tempfile.TemporaryDirectory() as directory:
+    def exercise_merge(self, relative, template, base):
+        with self.subTest(skill=relative, command=template, base=base), tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             git = self.repository(path)
             if base == "trunk":
                 self.assertEqual(git("update-ref", "refs/remotes/origin/trunk", "origin/main").returncode, 0)
                 self.assertEqual(git("update-ref", "refs/remotes/origin/main", "HEAD").returncode, 0)
+            # The id origin-commit.py printed for origin's <base> (`<M>` in ship and merge, `<B>`
+            # in quickship).
+            tip = git("rev-parse", f"origin/{base}").stdout.strip()
+            command = template.replace("<base>", base).replace("<M>", tip).replace("<B>", tip)
             result = git(*shlex.split(command)[1:])
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
             subject = git("log", "-1", "--format=%s").stdout.strip()
