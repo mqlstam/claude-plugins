@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -240,6 +241,56 @@ class GitWritesUnderTheLockTest(unittest.TestCase):
             self.assertTrue(Path(root, "linked", "b").is_file())
             with vv.clone_lock(common, "withdraw HEAD") as busy:
                 self.assertIsNone(busy)
+
+
+class ReviewStartAsksOriginBeforeTheLockTest(unittest.TestCase):
+    """`review-start` asks origin for main before it takes the clone's lock: while an origin
+    that does not answer keeps it waiting, the lanes sharing the clone still get the lock."""
+
+    def test_the_lock_is_free_while_origin_keeps_review_start_waiting(self):
+        with tempfile.TemporaryDirectory(prefix="lock-origin-", dir="/tmp") as root:
+            env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                   "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+
+            def git(cwd, *args):
+                subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, timeout=60)
+
+            clone, remote = Path(root, "clone"), Path(root, "remote.git")
+            git(root, "init", "-q", "-b", "main", str(clone))
+            Path(clone, "a").write_text("a\n")
+            git(clone, "add", "a")
+            git(clone, "commit", "-q", "-m", "first")
+            git(root, "clone", "-q", "--bare", str(clone), str(remote))
+            git(clone, "remote", "add", "origin", str(remote))
+            git(clone, "switch", "-q", "-c", "lane")
+            Path(clone, "b").write_text("b\n")
+            git(clone, "add", "b")
+            git(clone, "commit", "-q", "-m", "second")
+            asked, answer = Path(root, "asked"), Path(root, "answer")
+            slow = Path(root, "slow-upload-pack")
+            # Origin answers only once the test says so; 50 s ends it below ls-remote's own 60.
+            slow.write_text(f"#!/bin/sh\n: > {asked}\ni=0\n"
+                            f"while [ ! -e {answer} ] && [ $i -lt 500 ]; do sleep 0.1; i=$((i+1)); done\n"
+                            'exec git-upload-pack "$@"\n')
+            slow.chmod(0o755)
+            git(clone, "config", "remote.origin.uploadpack", str(slow))
+            started = subprocess.Popen(
+                [sys.executable, str(SCRIPTS / "verify-state.py"), "review-start", "--full"],
+                cwd=clone, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            try:
+                deadline = time.monotonic() + 40
+                while not asked.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(asked.exists(), "review-start never asked origin")
+                with vv.clone_lock(vv.GitPort.common_git_dir(str(clone)), "publish HEAD") as busy:
+                    self.assertIsNone(busy)
+                self.assertIsNone(started.poll())
+            finally:
+                answer.touch()
+                out, _ = started.communicate(timeout=120)
+            self.assertEqual(started.returncode, 0, out)
+            self.assertIn("(full)", out)
 
 
 class CommandLineBeforeTheLockTest(unittest.TestCase):
