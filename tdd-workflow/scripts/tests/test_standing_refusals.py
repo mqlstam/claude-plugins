@@ -317,13 +317,63 @@ class TextThatIsNotACommandTest(Checkouts):
 
 
 class RepositoryWideTest(Checkouts):
-    def test_every_hook_bypass_is_refused_scratch_included(self):
-        for command in ('git commit -q --no-verify -m "wip"', 'git commit -qam "style" --no-verify',
-                        'git commit -an -m x', "git commit -m x -n", "git merge --no-edit --no-verify origin/main",
-                        "git push --no-verify origin HEAD", "git -c core.hooksPath=/dev/null commit -q -m eval",
-                        "git config core.hooksPath /dev/null", "git commit-tree abc -p HEAD -m trial"):
-            self.refused(command, word="hooks")
-            self.refused(command.replace("git ", f"git -C {self.own} ", 1), cwd=self.own)
+    COMMIT_BYPASSES = ('git commit -q --no-verify -m "wip"', 'git commit -qam "style" --no-verify',
+                       'git commit -an -m x', "git commit -m x -n", "git merge --no-edit --no-verify origin/main",
+                       "git -c core.hooksPath=/dev/null commit -q -m eval", "git commit-tree abc -p HEAD -m trial",
+                       # as run: 9712a525 (2026-12-13), and a trial merge, a862160c (2026-12-22)
+                       'git status --short && git add -A && git commit -q --no-verify -m "WIP: slice 1834 step 1"',
+                       'C=$(git commit-tree $T -p c4e34a43 -p 886c6126 -m "probe: both changes together"); echo $C')
+    PUSH_BYPASSES = ("git push --no-verify origin HEAD", "git -c core.hooksPath=/dev/null push origin HEAD",
+                     "git config core.hooksPath /dev/null", "HUSKY=0 git push origin HEAD",
+                     "env HUSKY=0 git push origin HEAD", "export HUSKY=0; git push origin HEAD",
+                     "HUSKY=0 python3 /p/scripts/agent-github-token.py run git push origin HEAD",
+                     "git commit --no-verify -m x && git push --no-verify origin HEAD")
+
+    def husky(self, root, pre_push=True, installed=True):
+        """The checkout as husky leaves it: `.husky/_` from an install, `.husky/pre-push` from the branch."""
+        made = os.path.join(root, ".husky")
+        self.addCleanup(shutil.rmtree, made, True)
+        os.makedirs(os.path.join(made, "_"))
+        if installed:
+            open(os.path.join(made, "_", "pre-push"), "w").close()
+            os.chmod(os.path.join(made, "_", "pre-push"), 0o755)
+        if pre_push:
+            open(os.path.join(made, "pre-push"), "w").close()
+
+    def hooks_path(self):
+        config = os.path.join(self.primary, ".git", "config")
+        self.addCleanup(shutil.copyfile, config + ".before", config)
+        shutil.copyfile(config, config + ".before")
+        with open(config, "a") as f:
+            f.write("[core]\n\thooksPath = .husky/_\n")
+
+    def test_a_commit_may_skip_its_hooks_where_the_push_checks_it(self):
+        self.hooks_path()
+        self.husky(self.lane)
+        for command in self.COMMIT_BYPASSES:
+            self.allowed(command)
+
+    def test_a_commit_keeps_its_hooks_where_no_push_hook_would_check_it(self):
+        for command in self.COMMIT_BYPASSES:  # no hook at all
+            self.refused(command, word="no pre-push hook")
+        self.hooks_path()
+        for made in ({"pre_push": False}, {"installed": False}):  # a branch before the hook; no install
+            with self.subTest(made):
+                self.husky(self.lane, **made)
+                self.refused(self.COMMIT_BYPASSES[0], word="no pre-push hook")
+                shutil.rmtree(os.path.join(self.lane, ".husky"))
+        self.husky(self.lane)
+        self.refused('cd "$X" && git commit --no-verify -m x', word="literal path")  # where, it cannot tell
+
+    def test_what_is_pushed_never_skips_its_hook(self):
+        self.hooks_path()
+        self.husky(self.lane)
+        for command in self.PUSH_BYPASSES:
+            self.refused(command, word="off what is pushed")
+        self.allowed("git push origin HEAD:refs/heads/x")
+        self.allowed("HUSKY=0 pnpm install && git push origin HEAD:refs/heads/x")
+
+    def test_a_mention_is_no_bypass(self):
         for command in ('git commit -m "--no-verify is never used"', "git commit --no-verify-signatures",
                         "git config core.hooksPath", "git -c core.hooksPath=/dev/null status --short",
                         "git merge -n origin/main", 'git commit -m "-n is no-verify"'):

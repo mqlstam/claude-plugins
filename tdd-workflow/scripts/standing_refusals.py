@@ -1,4 +1,4 @@
-"""The owner's standing refusals: commands the project's rules forbid outright, read
+"""Standing refusals: commands the project's rules forbid outright, read
 from the command text by bash-shape-guard.py (rule 5), in the process that hook
 already runs, so they cost no extra start per Bash call.
 
@@ -29,11 +29,13 @@ machine are left alone: their sessions keep their own habits.
         working tree).
       - Anywhere in a guarded repository: removing a worktree past git's refusal
         (`git worktree remove --force`, or `rm -r` of a worktree's directory).
-      - Every hook bypass (`--no-verify`, `commit -n`, `-c core.hooksPath=`,
-        setting core.hooksPath, `commit-tree`), in every checkout, scratch
-        included: the hook rule has no scratch exception (memory, fourth and fifth
-        time). When the checkout cannot be read, the session's own repository
-        decides.
+      - A hook bypass on what is pushed: `git push` past its hooks (`--no-verify`,
+        `-c core.hooksPath=`, `HUSKY=0`) and setting core.hooksPath, which switches the
+        push's hook off for good. A commit may skip its hooks (`--no-verify`, `commit
+        -n`, `-c core.hooksPath=`, `commit-tree`) where the checkout has a pre-push
+        hook: that hook runs the same checks over every commit a push adds, however the
+        commit was made. Where it has none (an older branch, no install), or where the
+        checkout cannot be read, the commit's own hooks are the only ones and stay.
   * Every other rule applies when the session itself runs in a guarded repository.
 """
 from __future__ import annotations
@@ -166,6 +168,7 @@ class Cmd(NamedTuple):
     cwd: str | None  # the directory it runs in; None when computed at runtime
     remote: bool  # inside a text an `ssh` runs on another host
     pipe_to: list[list[str]]  # the words of each later command in its pipeline
+    env: tuple[str, ...] = ()  # the assignments before it (`X=1 git …`, `env X=1 git …`) and exported earlier
 
 
 _UNKNOWN = "\0unknown"
@@ -255,15 +258,18 @@ def _to_stdout_file(redirects: list[tuple[str, str]]) -> bool:
     return False
 
 
-def _strip(words: list[str]) -> tuple[list[str], str | None]:
+def _strip(words: list[str]) -> tuple[list[str], str | None, tuple[str, ...]]:
     """The words from the program a simple command runs, and the directory an
-    `env -C` / `env --chdir` moves it to (None when it does not move it)."""
+    `env -C` / `env --chdir` moves it to (None when it does not move it), and the
+    assignments it runs under."""
     moved = None
+    env: list[str] = []
     i = 0
     while i < len(words):
         w = words[i]
         name = os.path.basename(w)
         if _ASSIGNMENT.match(w) or w in _CONTROL:
+            env += [w] if w not in _CONTROL else []
             i += 1
         elif name in _WRAPPERS:
             takes = _WRAPPERS[name]
@@ -273,12 +279,13 @@ def _strip(words: list[str]) -> tuple[list[str], str | None]:
                     moved = words[i + 1]
                 elif name == "env" and words[i].startswith(("--chdir=", "-C")) and len(words[i]) > 2:
                     moved = words[i].split("=", 1)[1] if words[i].startswith("--") else words[i][2:]
+                env += [words[i]] if _ASSIGNMENT.match(words[i]) else []
                 i += 2 if words[i] in takes else 1
             if name == "timeout" and i < len(words):
                 i += 1  # the duration
         else:
             break
-    return words[i:], moved
+    return words[i:], moved, tuple(env)
 
 
 def _resolve(base: str | None, path: str, logical: bool = False) -> str | None:
@@ -410,9 +417,10 @@ class CdReading:
 
 
 def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
-             reading: CdReading | None = None) -> list[Cmd]:
+             reading: CdReading | None = None, env: tuple[str, ...] = ()) -> list[Cmd]:
     """Every simple command `text` runs, in order, with the directory it runs in, each `cd`
-    taken logically (bash's default) or physically as `reading` says."""
+    taken logically (bash's default) or physically as `reading` says, and the assignments
+    it runs under, `env` those of the shell that runs `text`."""
     if depth > 4:
         return []
     reading = reading or CdReading()
@@ -423,10 +431,14 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
     heredocs = [r for r in inert_regions(text) if r.kind == "heredoc"]
     segs = simple_commands(masked)
     parsed: list[tuple[list[str], list[tuple[str, str]], str | None, int, int, str]] = []
+    envs: list[tuple[str, ...]] = []
     for start, end, sep in segs:
         words, redirects = _words(code[start:end])
-        words, moved = _strip(words)
+        words, moved, own = _strip(words)
         parsed.append((words, redirects, moved, start, end, sep))
+        if words[:1] == ["export"]:
+            env += tuple(w for w in words[1:] if _ASSIGNMENT.match(w))
+        envs.append(env + own)
     out: list[Cmd] = []
     here, before = cwd, cwd
     stack: list[tuple[str | None, str | None]] = []
@@ -437,7 +449,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
         for m in _PLACEHOLDER.finditer(text, start, end):
             if int(m.group(1)) == tag:
                 out += commands(substituted[int(m.group(2))], None if here == _UNKNOWN else here, remote, depth + 1,
-                                reading)
+                                reading, envs[k])
         if not words:
             if sep == ")" and stack:
                 here, before = stack.pop()
@@ -468,7 +480,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
             run_dir = _resolve(here, moved) if moved else here
         else:
             run_dir = here
-        out.append(Cmd(words, redirects, run_dir, remote, pipe_to))
+        out.append(Cmd(words, redirects, run_dir, remote, pipe_to, envs[k]))
         # Texts this command hands to a shell.
         inner: list[tuple[str, bool]] = []
         if prog in _SHELLS:
@@ -497,7 +509,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
                     and k2 + 2 < len(words) and words[k2 + 1] == "run":
                 inner.append((shlex.join(words[k2 + 2:]), remote))
         for body, is_remote in inner:
-            out += commands(body, None if is_remote else run_dir, is_remote, depth + 1, reading)
+            out += commands(body, None if is_remote else run_dir, is_remote, depth + 1, reading, envs[k])
         if sep == ")" and stack:
             here, before = stack.pop()
     return out
@@ -573,6 +585,26 @@ def _help(args: list[str]) -> bool:
     return "--help" in args or "-h" in args
 
 
+_HOOKS_PATH = re.compile(r"^\s*hookspath\s*=\s*(\S+)\s*$", re.M | re.I)
+
+
+def has_pre_push_hook(co: Checkout) -> bool:
+    """Whether a push from this checkout runs a pre-push hook of the repository's: git's
+    hooks directory holds one, and where that is husky's (`.husky/_`, whose every hook only
+    starts the file of its name beside it, and which an install makes) that file is there too."""
+    try:
+        with open(os.path.join(co.primary, ".git", "config")) as f:
+            named = _HOOKS_PATH.findall(f.read())
+    except OSError:
+        return False
+    hooks = os.path.join(co.root, named[-1]) if named else os.path.join(co.primary, ".git", "hooks")
+    hook = os.path.join(hooks, "pre-push")
+    if not os.access(hook, os.X_OK):
+        return False
+    husky = os.path.basename(hooks.rstrip("/")) == "_"
+    return not husky or os.path.isfile(os.path.join(os.path.dirname(hooks.rstrip("/")), "pre-push"))
+
+
 def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | None:
     if cmd.remote or os.path.basename(cmd.words[0]) != "git":
         return None
@@ -582,7 +614,7 @@ def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | No
     co = resolver.checkout(here) if here else None
     repo_guarded = co.guarded if co else bool(session and session.guarded and here is None)
 
-    # Hook bypass: every checkout of a guarded repository.
+    # Hook bypass: what is pushed, and a commit no push would check.
     if repo_guarded:
         bypass = None
         if sub in _HOOK_RUNNERS and "--no-verify" in args:
@@ -596,9 +628,18 @@ def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | No
             bypass = "setting `core.hooksPath`"
         elif sub == "commit-tree":
             bypass = "`git commit-tree` (a commit no hook ran on)"
+        elif sub == "push" and "HUSKY=0" in cmd.env:
+            bypass = "`HUSKY=0 git push`"
+        if bypass and sub not in ("push", "config") and co and has_pre_push_hook(co):
+            bypass = None  # the push runs these checks over every commit it adds
+        if bypass and sub in ("push", "config"):
+            return (f"{bypass} keeps the repository's checks off what is pushed. Commits may skip their hooks "
+                    f"in a checkout with a pre-push hook, because the push checks them; so push with plain "
+                    f"`git push`, and if its hook fails, fix what it names")
         if bypass:
-            return (f"{bypass} skips the repository's git hooks, and the rule is never, not even on a local "
-                    f"or scratch commit. Commit with porcelain `git commit` and let the hooks run; if one "
+            return (f"{bypass} skips the repository's git hooks, and no pre-push hook that would check the commit "
+                    f"later was found where it runs. Commit with `git commit` and let the hooks run, or run it "
+                    f"(by a literal path) in a checkout that has `.husky/pre-push` and an install; if a hook "
                     f"fails, fix what it names, or stop and say why it cannot run")
 
     if co is None or not co.guarded:

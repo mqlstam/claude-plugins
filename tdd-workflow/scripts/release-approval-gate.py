@@ -3186,6 +3186,15 @@ def decide_skill(payload: dict, resolver: SkillResolver, read=build_ledger, slee
 REVIEWER_AGENT = "correctness-reviewer"
 
 
+# What may stand around `review-end`: a `cd` to a literal directory before it (it is run in
+# the clone that holds the review), its output into a file after it. A pipe would report the
+# filter's status as the review's, and a second command would run on whatever it answered.
+_LITERAL_PATH = r"(?:[\w./~@:+=,%-]+|'[^'\n]*'|\"[^\"`$\\\n]*\")"
+_REVIEW_END_AROUND = re.compile(
+    rf"\s*(?:cd\s+{_LITERAL_PATH}[ \t]*(?:&&|;|\n)\s*)?(?P<call>[^;&|\n<>]*?)"
+    rf"(?:[ \t]*(?:&>>?|[12]?>>?)[ \t]*{_LITERAL_PATH}|[ \t]*2>&1)*\s*")
+
+
 def review_end_problem(cmd: str, payload: dict) -> str | None:
     """`verify-state.py review-end` writes the reviewer's receipt that a VERIFY verdict is
     made from (plugin 1.22.0). A subagent may end a review only as the correctness-reviewer
@@ -3209,9 +3218,12 @@ def review_end_problem(cmd: str, payload: dict) -> str | None:
             return None
     except ValueError:
         pass
+    alone = _REVIEW_END_AROUND.fullmatch(cmd)
+    cmd = alone["call"] if alone else cmd
     if re.search(r"[;&|`$()<>\n\\]", cmd):
-        return ("Refused before running: `verify-state.py review-end` runs as one plain command, "
-                "with literal words and no redirection. Nothing was used.")
+        return ("Refused before running: `verify-state.py review-end` runs alone, in literal words: at most a "
+                "`cd <directory> &&` before it and a `> <file> 2>&1` after it, no pipe and no other command. "
+                "The call already reports its own exit status. Nothing was used.")
     try:
         words = shlex.split(cmd)
     except ValueError:

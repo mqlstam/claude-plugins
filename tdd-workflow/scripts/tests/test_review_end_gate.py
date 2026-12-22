@@ -73,7 +73,29 @@ class ReviewEndGateTest(unittest.TestCase):
 
     def test_review_end_is_one_plain_command(self):
         reason = hook(f"{VS} review-end 0123456789abcdef READY --reviewer attested:acme:m1:x && echo done")
-        self.assertIn("one plain command", reason)
+        self.assertIn("runs alone", reason)
+
+    # As the readers wrote it (2026-12-13..22): in the clone that holds the review, its output kept.
+    ENDS = f"{VS} review-end 3ca725973be80a5b READY --reviewer attested:claudeAgent_claude_hub:claude-opus-5-6:r3"
+
+    def test_review_end_may_follow_a_cd_and_write_its_output_to_a_file(self):
+        for command in (f"cd ~/scratch/checks/s2015-b && {self.ENDS}",
+                        f"cd /Users/x/.t3/worktrees/Endoxia/t3-1\n{self.ENDS}",
+                        f"{self.ENDS} > /tmp/re.log 2>&1", f"{self.ENDS} 2>&1 >> '/tmp/a b.log'",
+                        f"cd '/tmp/a b'; {self.ENDS} &> re.log"):
+            self.assertIsNone(hook(command), command)
+
+    def test_a_cd_and_a_file_change_nothing_about_who_may_end_it(self):
+        native = self.ENDS.split(" --reviewer")[0] + " --reviewer native"
+        self.assertIn("the main conversation does not end", hook(f"cd /tmp && {native} > /tmp/re.log 2>&1"))
+        self.assertIn("only the correctness-reviewer", hook(f"cd /tmp && {native}", agent_id="b9", agent_type="x"))
+
+    def test_nothing_else_runs_with_a_review_end(self):
+        for command in (f"{self.ENDS} | tail -2", f"{self.ENDS} > /tmp/re.log | cat", f"{self.ENDS}; echo exit=$?",
+                        f"cd ~/scratch && rm -rf x && {self.ENDS}", f"rm -rf ~/scratch/v; {self.ENDS}",
+                        f'cd "$WT" && {self.ENDS}', f"cd $(pwd) && {self.ENDS}", f"{self.ENDS} > $LOG",
+                        f"{self.ENDS} && {self.ENDS}"):
+            self.assertIn("runs alone", hook(command) or "", command)
 
     def test_a_search_for_the_word_is_not_ending_a_review(self):
         # Codex VERIFY finding 7: the plain-command rule refused a read-only search.
