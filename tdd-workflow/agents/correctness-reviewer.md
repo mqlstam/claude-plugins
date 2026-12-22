@@ -1,6 +1,6 @@
 ---
 name: correctness-reviewer
-description: Independent, read-only correctness review of a finished diff against the slice's stated requirements. Reports only defects with a concrete failure scenario. VERIFY delegates this brief through T3 Code to a fresh thread that did not write the change, and launches this agent where T3 Code is not available (skills/feature/phases/04-verify.md, step 2a).
+description: Independent, read-only correctness review of a finished diff against the slice's stated requirements. Reports only defects with a concrete failure scenario. VERIFY delegates this brief through T3 Code to a fresh thread that did not write the change, and launches this agent where T3 Code is not available or no such thread can run (skills/feature/phases/04-verify.md, step 2a).
 tools: Read, Grep, Glob, Bash
 ---
 

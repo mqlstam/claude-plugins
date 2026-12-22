@@ -100,8 +100,11 @@ carries on, and the summary names each flow NOT RUN with that reason.
   and the release gate point here. The plugin names no model, so a change of model is one
   line in that file. Where it names none, the user's own instructions decide; where those
   name none either, the reader runs on the session's own model. Name the model and the
-  effort in the call, since a default can resolve to another model. Inside T3 Code (the `t3-code` MCP tools are available), take the provider
-  instance, the model id and the effort's option id from `orchestrator_capabilities`:
+  effort in the call, since a default can resolve to another model.
+- **Inside T3 Code** (the `t3-code` MCP tools are available), launch it with
+  `delegate_task`, also when the model is your own provider's: `review-end` refuses the
+  identity below from a native subagent. Take the provider instance, the model id and
+  the effort's option id from `orchestrator_capabilities`:
 
   ```json
   {
@@ -130,12 +133,14 @@ carries on, and the summary names each flow NOT RUN with that reason.
   - **A reader that cannot run** (the task fails to start, or ends at once for a
     reason of its account or provider: a usage limit, a quota, a disabled provider)
     is started again once under a new `clientRequestId`, on another provider instance
-    that serves the same model when there is one. When that one cannot run either,
-    another model reads only when those instructions allow it; otherwise the verdict is
-    BLOCKED, naming the reason.
-- **Outside T3 Code**: the `correctness-reviewer` agent, with the same model in the call's
-  `model` (its alias, where the call takes only aliases), the review request and the
-  review context (it ends the review as `native`).
+    that serves the same model when there is one. When that one cannot run either, the
+    `correctness-reviewer` agent reads, as outside T3 Code, and the PR body says so.
+    When that cannot run on the named model, another model reads only when those
+    instructions allow it; otherwise the verdict is BLOCKED, naming the reason.
+- **Outside T3 Code**: the `correctness-reviewer` agent, with the same model and effort
+  where the call takes them (the model's alias, where it takes only aliases), the review
+  request and the review context. It ends the review as `native`, which the release gate
+  accepts from this agent only.
 - **The summary and the PR body name the model that read.**
 
 **b. Runtime verification**, when in scope: the `runtime-verifier` agent, on
