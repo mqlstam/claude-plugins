@@ -69,6 +69,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bounded  # noqa: E402
+import origin_tip  # noqa: E402
 import verify_verdict  # noqa: E402
 from verify_verdict import (  # noqa: E402
     GitPort,
@@ -100,6 +101,33 @@ __all__ = ["covers", "publish", "withdraw", "main"]
 
 class Refusal(Exception):
     """The contents or arguments cannot be used as they stand."""
+
+
+def main_now(root: Path, main: str | None) -> tuple[str | None, str | None]:
+    """(the commit taken as main, None) or (None, the refusal). `--main` named one: that commit,
+    in this clone. Else origin's default branch as origin has it now, fetched by its id
+    (`origin_tip`), so no lane reads a main another worktree's fetch left behind or moved; when
+    origin cannot be asked, (None, None): the main this clone tracks, said on stderr."""
+    if main is not None:
+        oid = GitPort.resolve_commit(str(root), main)
+        if not oid:
+            return None, (
+                f"--main {main!r} is not a commit in this clone; `origin-commit.py` prints "
+                "origin's default branch fetched by its id, `origin-commit.py --commit <id>` fetches one by id"
+            )
+        return oid, None
+    tip, branch, why, _git_failed = origin_tip.current(cwd=str(root))
+    if tip is not None:
+        print(f"note: main is origin's {branch} at {tip}, fetched by its id; no ref moved", file=sys.stderr)
+        return tip, None
+    tracked, _tip, _branch = GitPort.tracking_tip(str(root))
+    print(
+        f"note: origin's default branch could not be read ({why}), so main is "
+        + (f"{tracked}, as the last fetch of any worktree of this clone left it" if tracked else "none")
+        + "; `--main <id>` names one",
+        file=sys.stderr,
+    )
+    return None, None
 
 
 def git(root, *args, stdin=None, check=True, env=None):
@@ -493,8 +521,9 @@ def _question_review(
             main_tip, ref_name = verify_verdict.main_of(str(root), main)
             if main_tip is not None and not sandbox.is_ancestor(theirs, main_tip):
                 return (
-                    f"the merged-in parent {theirs[:12]} is not part of {ref_name}; "
-                    "only an integration of the fetched default branch is accepted"
+                    f"the merged-in parent {theirs[:12]} is not part of {ref_name}; only an "
+                    "integration of origin's default branch is accepted: merge the commit "
+                    "`origin-commit.py` prints"
                 )
             clean, expected, conflicted = sandbox.merge_two_parents_with_conflicts(ours, theirs)
             actual = sandbox.tree_of(head)
@@ -621,23 +650,10 @@ def review_start(
     machine_id = read_machine_id()
     review_id = os.urandom(8).hex()
 
-    main_oid: str | None = None
-    if main is not None:
-        main_oid = GitPort.resolve_commit(str(root), main)
-        if not main_oid:
-            print(
-                f"refused: --main {main!r} is not a commit in this clone; `origin-commit.py` prints "
-                "origin's default branch fetched by its id, `origin-commit.py --commit <id>` fetches one by id"
-            )
-            return 1
-    else:
-        tracked, _tip, _branch = GitPort.tracking_tip(str(root))
-        if tracked is not None:
-            print(
-                f"note: no --main named, so main is {tracked}, as the last fetch of any worktree of this "
-                "clone left it; `origin-commit.py` prints origin's default branch now, for `--main`",
-                file=sys.stderr,
-            )
+    main_oid, refused = main_now(root, main)
+    if refused is not None:
+        print(f"refused: {refused}")
+        return 1
 
     if target_commit is not None:
         head = GitPort.resolve_commit(str(root), target_commit)
@@ -894,14 +910,20 @@ def merged_prs(root: Path, branch: str, repo: str):
 
 def check_direct(root: Path, commit: str, base: str) -> int:
     """Bind the unqueued push to the clean validated commit and the main it integrated: `base`
-    is the id `origin-commit.py` printed, never a ref another worktree's fetch moves. A main
-    that moved at origin since is the push's to refuse (not a fast-forward)."""
+    is the id `origin-commit.py` printed, and must be where origin's default branch is now
+    (asked of origin, never read from a ref another worktree's fetch moves)."""
     if not all(verify_verdict._is_full_oid(oid) for oid in (commit, base)):
         raise Refusal("supply the full validated commit and fetched main IDs")
     if git(root, "rev-parse", "--verify", "HEAD").decode().strip() != commit:
         raise Refusal("HEAD moved, integrate and validate again")
-    if not is_commit(root, base):
-        raise Refusal(f"main {base[:12]} is not in this clone; `origin-commit.py --commit {base}` fetches it")
+    tip, branch, why, _git_failed = origin_tip.current(cwd=str(root))
+    if tip is None:
+        raise Refusal(f"origin's default branch could not be read: {why}")
+    if tip != base:
+        raise Refusal(
+            f"origin's {branch} is at {tip[:12]}, not {base[:12]}; merge the commit "
+            "`origin-commit.py` prints and validate again"
+        )
     if not head_is_clean(root) or not is_ancestor(root, base, commit):
         raise Refusal("the validated checkout must equal the commit and include fetched main")
     result = covers(str(root), commit, base)
@@ -913,22 +935,22 @@ def check_direct(root: Path, commit: str, base: str) -> int:
 
 def adopt_squash(root: Path, repo: str, main: str | None = None) -> int:
     """Print the `git merge -s ours` command for this branch's qualifying squash-merged PRs,
-    judged against `main` (`--main`, the id `origin-commit.py` printed), else the main this
-    clone tracks."""
+    judged against `main` (`--main`, the id `origin-commit.py` printed), else origin's default
+    branch as `main_now` reads it."""
     branch = git(root, "branch", "--show-current").decode().strip()
     if not branch:
         print("refused: HEAD is detached; adopt-squash runs on the branch being shipped")
         return 1
-    if main is not None:
-        main_tip = GitPort.resolve_commit(str(root), main)
-        if not main_tip:
-            print(f"refused: --main {main!r} is not a commit in this clone; `origin-commit.py --commit <id>` fetches it")
-            return 1
-        main_ref = main_tip
+    main_tip, refused = main_now(root, main)
+    if refused is not None:
+        print(f"refused: {refused}")
+        return 1
+    if main_tip is not None:
+        main_ref = f"main {main_tip[:12]}"
     else:
         main_ref, main_tip, _ = GitPort.tracking_tip(str(root))
     if not main_ref or not main_tip:
-        print("refused: no --main named and this clone tracks no main; `origin-commit.py` prints origin's default branch, for `--main`")
+        print(f"refused: no main could be read; {verify_verdict.NO_MAIN_CURE}")
         return 1
     if is_ancestor(root, "HEAD", main_tip):
         print(f"adopt nothing: {branch} is already part of the fetched default branch")

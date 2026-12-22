@@ -18,8 +18,9 @@ Ports boundary (§11):
   4. object format (read from `<common_dir>/config`),
   5. push URL for a 404 refusal (`remote get-url --push origin`),
   6. the commit it tracks as main (`origin/HEAD`, else `origin/main`): the main `review-start`
-     takes when its caller names none with `--main` (the id `origin-commit.py` prints). A refusal's
-     cure never reads it: it names the server's base as `--main`.
+     takes only when its caller names none with `--main` and origin cannot be asked (else it
+     takes origin's default branch now, fetched by id: `origin_tip`). A refusal's cure never
+     reads it: it names the server's base as `--main`.
 """
 from __future__ import annotations
 
@@ -2085,8 +2086,8 @@ NO_MAIN_CURE = (
 
 
 def main_of(clone: str, main: str | None) -> tuple[str | None, str | None]:
-    """(the commit review-start takes as main, its name): `--main`'s commit when the caller named
-    one, else what this clone tracks as main (`origin/HEAD`, else `origin/main`), else
+    """(the commit review-start takes as main, its name): `main` when given (`--main`, or
+    origin's default branch as `review-start` read it now), else what this clone tracks as main (`origin/HEAD`, else `origin/main`), else
     (None, None)."""
     if main is not None:
         return main, f"main {main[:12]}"
@@ -2109,8 +2110,8 @@ def refusal_before_review(
     tip, main_name = main_of(clone, main)
     if tip is None:
         return (
-            "no main was named and this clone tracks none (`origin/HEAD` or `origin/main`), so the "
-            f"rule cannot be asked about this review at the base `publish` takes: {NO_MAIN_CURE}"
+            "origin's default branch could not be read and this clone tracks no main (`origin/HEAD` "
+            f"or `origin/main`), so the rule cannot be asked about this review at the base `publish` takes: {NO_MAIN_CURE}"
         )
     tree = request.get("tree")
     commit = head if sandbox.tree_of(head) == tree else sandbox.make_commit(str(tree), [head])

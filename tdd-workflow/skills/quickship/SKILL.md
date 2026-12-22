@@ -29,7 +29,7 @@ production (`/promote`, `/release`, `/hotfix`) need their own approval.
 1. **Only main, in the primary checkout.** Otherwise STOP and use /ship from the
    feature branch. Never switch branches in a shared tree. If nothing changed, STOP.
    **Which landing path:** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py mode --repo <REPO>`.
-   Require `branch=main` and matching origin/HEAD, otherwise stop and use /ship.
+   Require `branch=main` and `origin-commit.py` (no branch named) saying origin's main, otherwise stop and use /ship.
    `1` `merge_queue=none` → push to main (step 7). `0` `merge_queue=required` →
    GitHub refuses every push to main (`GH013 … Changes must be made through the
    merge queue`), so step 7 lands through a PR instead. `2` → GitHub could not be
@@ -64,8 +64,8 @@ production (`/promote`, `/release`, `/hotfix`) need their own approval.
    refuses the environment. Resolve the named cause; no other exit is a pass.
    Without either script follow `${CLAUDE_PLUGIN_ROOT}/skills/ship/generic.md`.
    Background calls that can exceed about 8 minutes; its completion wakes you, so carry the workflow on from it in that turn.
-6. **Report main health.** Read the newest `endoxia/main-health` status on origin's
-   main tip; print red, pending or missing status and whether this change fixes a
+6. **Report main health.** Read the newest `endoxia/main-health` status on <B>, origin's
+   main tip as step 4 read it; print red, pending or missing status and whether this change fixes a
    red. A red main does not block this push. Through a merge queue a landing can no
    longer turn main red by a semantic conflict: the queue proves the merge result
    before main moves.

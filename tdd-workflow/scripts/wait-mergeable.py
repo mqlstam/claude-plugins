@@ -19,8 +19,9 @@ raced again. A state counts only once `headRefOid` is the commit we pushed.
 
 Exit status and the last line printed (`merge_state=<STATE> head=<sha>`):
   0  CLEAN or HAS_HOOKS: merge now, in the same minute.
-  3  DIRTY or BEHIND: main moved or conflicts. Fetch and check
-     `git rev-list --count HEAD..origin/main` before merging main in.
+  3  DIRTY or BEHIND: main moved or conflicts. Take main's commit from
+     `origin-commit.py <base>` and merge that id in (never `origin/main`, a ref every
+     worktree's fetch moves).
   4  BLOCKED: a required check or review is missing. Report it; do not force.
   5  merge_state_wait_deadline: GitHub had not settled the state by the bound.
   6  UNSTABLE at the bound: mergeable, but a check that is not required is

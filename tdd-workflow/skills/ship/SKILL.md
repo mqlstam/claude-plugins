@@ -45,7 +45,7 @@ its cure: do the cure.
 `git rev-parse HEAD` before validation. Restart VERIFY if HEAD or contents change.
 Use that exact SHA for push, `publish <SHA>`, waits and merge. Resolve the default branch
 with `gh repo view <repo> --json defaultBranchRef --jq .defaultBranchRef.name`.
-Check it matches the PR base, published base and fetched origin/HEAD whenever used.
+Check it matches the PR base, published base and the branch `origin-commit.py` names whenever used.
 Stop on disagreement or an absent answer. Push with
 `$S/agent-github-token.py run git push origin <SHA>:refs/heads/<branch>`. A push to a PR
 that is in the queue takes it out of the queue: push there only when it must not land as
