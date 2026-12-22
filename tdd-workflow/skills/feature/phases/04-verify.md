@@ -110,7 +110,8 @@ carries on, and the summary names each flow NOT RUN with that reason.
     The family is the model's maker, not its provider: tell it from the model's id and
     label, since one provider may serve several makers. A model whose maker neither tells
     (an automatic router, a "default") is no reader.
-  - The setting goes in `target.options` under the option id the catalog gives:
+  - Launch it with `delegate_task`, also when it is your own provider's model. The setting
+    goes in `target.options` under the option id the catalog gives:
 
   ```json
   {
@@ -141,7 +142,8 @@ carries on, and the summary names each flow NOT RUN with that reason.
     is followed by the next candidate, under a new `clientRequestId`.
 - **Only when no candidate can run as a delegated thread**, or outside T3 Code: the
   `correctness-reviewer` agent, the review request and the review context (it ends the
-  review as `native`). Name the model the instructions name in the Agent call.
+  review as `native`), on the model and effort the instructions name, where the Agent
+  call takes them.
 - The summary and the PR body name the model that read, and say so when it is of the
   builder's own family.
 
