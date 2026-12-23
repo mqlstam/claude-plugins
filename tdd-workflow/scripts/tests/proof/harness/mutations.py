@@ -1092,6 +1092,8 @@ MUTATIONS.update({
          '                    raise Unanswered(f"the tree {tree[:12]} of {oid[:12]} is not in '
          'this clone")\n',
          '                tree = self._graph[oid][0]\n'),
+        # Rule 4 reads the tree as well and would stop there itself.
+        ('    change = sandbox.changes(base_tree, commit_tree)\n', '    return []\n'),
     ],
     # A refusal on a judgement that stopped names the review the cure finds, as an answered
     # "no" does (INTERFACE section 1, *The cure holds*).

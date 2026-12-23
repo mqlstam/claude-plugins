@@ -1980,15 +1980,14 @@ def _covers_at(
         # covered; tried only within the bound, a property of the commit and its base (§4).
         parents = sandbox.parents_of(commit)
         refusal: str | None = None
-        merges = 0
         if len(parents) == 2:
             merges = sum(1 for anc_commit, _t in ancestors if len(sandbox.parents_of(anc_commit)) == 2)
-        if merges > MERGE_DEPTH:
-            refusal = (
-                f"{merges} merges between base and commit, more than {MERGE_DEPTH}: "
-                "only a read chain covers it (rule 1)"
-            )
-        elif len(parents) == 2:
+            if merges > MERGE_DEPTH:
+                refusal = (
+                    f"{merges} merges between base and commit, more than {MERGE_DEPTH}: "
+                    "only a read chain covers it (rule 1)"
+                )
+        if refusal is None and len(parents) == 2:
             p1, p2 = parents
             if sandbox.is_ancestor(p2, base):
                 p1_mb = sandbox.unique_merge_base(p1, base)

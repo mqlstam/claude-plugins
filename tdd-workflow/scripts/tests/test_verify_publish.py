@@ -52,7 +52,8 @@ vs = _load_script("verify_state_real_test", "verify-state.py")
 
 
 def _clean_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    ids = ("T3CODE_THREAD_ID", "CLAUDE_CODE_SESSION_ID")  # the tests' own conversation reads nothing
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in ids}
     env.update(
         LC_ALL="C",
         TZ="UTC",
@@ -317,7 +318,8 @@ class NamedTestsSection11Test(unittest.TestCase):
     @logic_only(JUDGEMENT)
     def test_own_squash_after_integration(self):
         w = self._assert_case("read-C")
-        self.assertIn("squash-after-merge", w.refusals)
+        # The same change on another base keeps its verdict (rule 4): refused before 1.31.0.
+        self.assertEqual(w.refusals, set())
 
     @logic_only(JUDGEMENT)
     def test_full_then_delta(self):

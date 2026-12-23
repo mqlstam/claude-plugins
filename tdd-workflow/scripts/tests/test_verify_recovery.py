@@ -430,6 +430,9 @@ class Recovery(unittest.TestCase):
             def tree(self, c):
                 return str(c)
 
+            def blobs(self, c):
+                return {}
+
             def parents(self, c):
                 return [("M", c[1]-1), ("B", c[1])] if c[0] == "M" and c[1] else []
 

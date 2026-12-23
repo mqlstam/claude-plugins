@@ -799,18 +799,18 @@ def review_end(
         if reviewer is None:
             print(f"refused: {why}")
             return 1
-    if reviewer.startswith("attested:") and caller is not None and caller == request.get("startedBy"):
-        print(
-            "refused: this conversation started the review, so it is its author; the delegated reader "
-            "ends it in its own thread"
-        )
-        return 1
     if not REVIEWER_PATTERN.fullmatch(reviewer):
         print(
             "refused: --reviewer names the run that read the change: `native` for a "
             "correctness-reviewer subagent, `attested:<provider>:<model>:<clientRequestId>` for "
             "a reviewer delegated through T3, or `reader:<provider>:<model>:<session>` for a "
             "session reading another author's branch, naming the provider and model that read"
+        )
+        return 1
+    if reviewer.startswith("attested:") and caller is not None and caller == request.get("startedBy"):
+        print(
+            "refused: this conversation started the review, so it is its author; the delegated reader "
+            "ends it in its own thread"
         )
         return 1
     if request.get("kind") == "integration" and reviewer.startswith("reader:"):

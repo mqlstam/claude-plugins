@@ -54,7 +54,9 @@ class Binding(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_(self, *args):
-        return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.root, capture_output=True, text=True)
+        # Without the ids of the conversation the tests run in: it would be author and reader at once.
+        env = {k: v for k, v in os.environ.items() if k not in ("T3CODE_THREAD_ID", "CLAUDE_CODE_SESSION_ID")}
+        return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.root, capture_output=True, text=True, env=env)
 
     def code(self, *args):
         return self.run_(*args).returncode
