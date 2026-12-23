@@ -105,7 +105,7 @@ audited per-worktree teardown script runs its `docker volume rm` as a subprocess
 hook never sees, so surgical teardown still works. (It was block-destructive-docker.sh,
 a process of its own on every Bash call.)
 
-Rule 7, a question to the owner that would be on no list: `owner:dm` run from a checkout
+Rule 7, a message to the owner past his question list: `owner:dm` run from a checkout
 whose command is from before the list. It lives in owner_question.py, read only for a
 command that names `owner:dm`.
 
