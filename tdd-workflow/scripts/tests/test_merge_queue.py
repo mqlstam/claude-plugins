@@ -96,7 +96,7 @@ class FakeGh:
             query = args[3]
             if "mutation" in query:
                 return {"data": {"x": {}}} if self.mutation_ok else {"errors": [{"message": "no"}]}
-            if query == mq.queued_repos.IS_ON_QUERY:
+            if mq.queued_repos.IS_ON_QUERY in query:
                 return {"data": {"repository": {"pullRequests": {"nodes": [{"isMergeQueueEnabled": True}]}}}}
             if "mergeQueue(branch" in query:
                 return {"data": {"repository": {"mergeQueue": self.queue}}}
