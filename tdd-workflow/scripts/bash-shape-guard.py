@@ -26,8 +26,9 @@ Rule 1, foreground waiting. Refused when the call is NOT `run_in_background`:
 
   * the command sleeps more than SETTLE_BOUND_S seconds in total
     (`sleep 190; cat <task output>`);
-  * a `sleep` inside a loop body (`until grep -q exit log; do sleep 15; done`),
-    or `watch`: a loop's total wait cannot be read from its text;
+  * a `sleep` in a loop whose text shows no end (`until grep -q exit log; do sleep
+    15; done`), or `watch`. A loop with a fixed end passes: a `for` list, a counter,
+    the clock (`$SECONDS`, `$(date +%s)`), or `timeout N` around it;
   * `gh run watch` / `gh pr checks --watch`: a foreground watch of an event
     that ends with a notification when it runs in the background.
 
@@ -89,9 +90,9 @@ watch belongs in the background, so that is where this rule matters):
     The fix is `--interval 60`. An interval computed at runtime (`-i "$N"`) cannot
     be read and passes; `--help` watches nothing and passes.
 
-Rule 5, the owner's standing refusals. Refused in either mode: the commands the
+Rule 5, the standing refusals. Refused in either mode: the commands the
 guarded repository's rules forbid outright (moving or emptying the primary checkout,
-a forced worktree removal, a hook bypass, pattern pkill, `docker system prune`, a
+a forced worktree removal, a hook bypass on what is pushed, pattern pkill, `docker system prune`, a
 production secrets prune, an own `ssh -L` to the corpus box, removing the corpus
 cutover lock, writing the owner's approval file, a provider key fetched into a file,
 an env file printed whole). They live in
@@ -117,6 +118,7 @@ import os
 import re
 import shlex
 import sys
+from typing import NamedTuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from shell_text import Region, inert_regions, mask_inert, simple_commands  # noqa: E402
@@ -171,7 +173,7 @@ def visible_text(cmd: str) -> str:
     return mask_inert(cmd, keep=_runs_shell_text(cmd, masked_all))
 
 
-_CMD_WORD_BEFORE = {"do", "then", "else", "nohup", "exec", "time", "command"}
+_CMD_WORD_BEFORE = {"do", "while", "until", "then", "else", "nohup", "exec", "time", "command"}
 
 
 def _in_command_position(text: str, pos: int) -> bool:
@@ -206,14 +208,151 @@ def _sleep_seconds(args: str) -> float | None:
     return total
 
 
-_LOOP_KEYWORD = re.compile(r"(?:^|[;\n&|(])[ \t]*(do|done)(?=[\s;)]|$)")
+# --- the end of a loop ------------------------------------------------------------
+#
+# A loop that waits in the foreground needs an end that comes whatever it waits for: a
+# `for` over a list, a counter, the clock (`$SECONDS`, `$(date +%s)`), or `timeout N`
+# around it. Read on the text, so an end this cannot read is an endless loop here. Of the
+# 502 commands refused for their loop in the 16 days to 2026-12-22, 449 or more had one.
+
+_LOOP_WORD = re.compile(r"(?<![\w$./-])(for|select|while|until|do|done)(?=[\s;()'\"`|&<>]|$)")
+_BLOCK_WORD = re.compile(r"(?<![\w$./-])(if|fi|case|esac)(?=[\s;)'\"`|&<>]|$)")
 
 
-def _loop_depth_at(text: str, pos: int) -> int:
-    depth = 0
-    for m in _LOOP_KEYWORD.finditer(text[:pos]):
-        depth += 1 if m.group(1) == "do" else -1
-    return max(depth, 0)
+class _Loop(NamedTuple):
+    word: str  # for, select, while or until
+    start: int
+    body: int  # just past `do`
+    end: int  # where `done` starts
+
+
+def _loops(text: str) -> list[_Loop]:
+    """The loops of `text`, its inert parts blanked: `while …; do …; done`."""
+    out: list[_Loop] = []
+    opened: list[list] = []
+    for m in _LOOP_WORD.finditer(text):
+        if not _in_command_position(text, m.start()):
+            continue
+        word = m.group(1)
+        if word == "do":
+            if opened and opened[-1][2] is None:
+                opened[-1][2] = m.end()
+        elif word == "done":
+            if opened:
+                name, start, body = opened.pop()
+                out.append(_Loop(name, start, body if body is not None else m.start(), m.start()))
+        else:
+            opened.append([word, m.start(), None])
+    out += [_Loop(name, start, body if body is not None else len(text), len(text)) for name, start, body in opened]
+    return out
+
+
+_OPERAND = (r"(?:\"?\$?(?:\{|\(\(\s*)?(?:\+\+|--)?(?<!\w)(?P<var>[A-Za-z_]\w*)(?:\+\+|--)?(?:\}|\s*\)\))?\"?"
+            r"|\"?(?P<date>\$\(date \+%s\)|`date \+%s`)\"?)")
+_COMPARED = re.compile(_OPERAND + r"\s*(?P<op>-lt|-le|-ne|-ge|-gt|-eq|<=|>=|==|!=|<|>)\s*[\"$({]*\w")
+_BELOW, _ABOVE = {"-lt", "-le", "<", "<="}, {"-ge", "-gt", ">", ">="}
+_NEGATED = {"-lt": "-ge", "-le": "-gt", "-ne": "-eq", "-ge": "-lt", "-gt": "-le", "-eq": "-ne",
+            "<": ">=", "<=": ">", "!=": "==", ">=": "<", ">": "<=", "==": "!="}
+
+
+def _open_blocks(text: str, at: int) -> int:
+    """How many `if` and `case` blocks of `text` are open at `at`."""
+    return sum(1 if w.group(1) in ("if", "case") else -1 for w in _BLOCK_WORD.finditer(text, 0, at)
+               if _in_command_position(text, w.start()))
+
+
+def _step(raw: str, text: str, name: str) -> int:
+    """+1 or -1 when every turn through `raw` moves the counter `name` up or down, else 0.
+    A step behind `&&` or `||`, or inside an `if` or `case`, is not taken every turn."""
+    v = re.escape(name)
+    for m in re.finditer(rf"\b{v}=\$\(\(\s*\$?{v}\s*([+-])|\blet\s+[\"']?{v}([+-])[+=]"
+                         rf"|\(\(\s*{v}\s*([+-])[+=]|\(\(\s*(\+\+|--){v}\b|\$?\b{v}(\+\+|--)", raw):
+        before = text[:m.start()].rstrip(" \t(")
+        if before.endswith(("&&", "||")):
+            continue
+        if _open_blocks(text, m.start()) > 0:
+            continue
+        return 1 if "+" in "".join(g or "" for g in m.groups()) else -1
+    return 0
+
+
+def _ends_on_its_condition(loop: _Loop, raw: str, text: str) -> bool:
+    """Whether the condition of a while or until stops the loop at a count or a time."""
+    head, masked = raw[loop.start + len(loop.word):loop.body], text[loop.start + len(loop.word):loop.body]
+    head, masked = head[:head.rstrip().rfind("do")], masked[:masked.rstrip().rfind("do")]
+    # The last statement decides; its parts are joined from left to right.
+    statements = [m.end() for m in re.finditer(r"[;\n]", masked[:len(masked.rstrip(" \t;\n"))])]
+    first = statements[-1] if statements else 0
+    joins = list(re.finditer(r"&&|\|\|", masked[first:]))
+    edges = [0] + [m.end() for m in joins] + [len(masked) - first]
+    needed = "&&" if loop.word == "while" else "||"
+    for k in range(len(edges) - 1):
+        if any(j.group(0) != needed for j in joins[max(k - 1, 0):]):
+            continue
+        part = head[first + edges[k]:first + edges[k + 1]]
+        m = _COMPARED.search(part)
+        if not m or re.search(r"\s-o\s" if loop.word == "while" else r"\s-a\s", part):
+            continue
+        op = _NEGATED[m["op"]] if part.lstrip().startswith("!") else m["op"]
+        op = _NEGATED[op] if loop.word == "until" else op  # what keeps the loop going
+        if m["date"] or m["var"] == "SECONDS":
+            step = 1
+        else:
+            # A count in the part itself is taken every turn: past an `||` or `&&` the loop is over.
+            step = _step(part, masked[first + edges[k]:first + edges[k + 1]], m["var"]) or \
+                _step(raw[loop.start:loop.end], text[loop.start:loop.end], m["var"])
+        if (step > 0 and op in _BELOW | {"-ne", "!="}) or (step < 0 and op in _ABOVE | {"-ne", "!="}):
+            return True
+    return False
+
+
+def _breaks_at_a_count(loop: _Loop, raw: str, text: str, inner: list[_Loop]) -> bool:
+    """Whether the body leaves the loop at a count or a time: `[ $i -ge 30 ] && break`,
+    `if (( SECONDS > 300 )); then …; break; fi`. The count alone decides it: nothing before
+    it by `&&`, no block around it, and no loop of its own that the `break` would leave."""
+    body, masked = raw[loop.body:loop.end], text[loop.body:loop.end]
+    for m in _COMPARED.finditer(body):
+        rest = masked[m.end():]
+        then = re.match(r"(?P<test>[^;&|\n]*)(?:&&(?:\s*(?:echo|printf)\b[^;&|\n]*&&)*|\|\||[;\n]\s*then\b)\s*(?:\{\s*)?", rest)
+        if not then or re.search(r"\s-a\s", then["test"]):
+            continue
+        leaves = re.match(r"(?:(?!\bfi\b|\belse\b|\bdone\b)[^}])*?\b(break|exit|return)\b"
+                          if "then" in then.group(0)[len(then["test"]):] or then.group(0).rstrip().endswith("{")
+                          else r"(break|exit|return)\b", rest[then.end():], re.S)
+        if not leaves:
+            continue
+        first = max(masked.rfind(";", 0, m.start()), masked.rfind("\n", 0, m.start())) + 1
+        at = loop.body + m.start()
+        if "&&" in masked[first:m.start()] or _open_blocks(masked, first) > 0 or \
+                (leaves.group(1) == "break" and any(w.start < at < w.end for w in inner)):
+            continue
+        if m["date"] or m["var"] == "SECONDS" or _step(body, masked, m["var"]):
+            return True
+    return False
+
+
+def _ends(loop: _Loop, raw: str, text: str, loops: list[_Loop]) -> bool:
+    if loop.word == "for":
+        arithmetic = re.match(r"for\s*\(\((?P<init>[^;]*);(?P<test>[^;]*);(?P<step>[^;]*)\)\)", raw[loop.start:loop.body])
+        return bool(arithmetic["test"].strip() and arithmetic["step"].strip()) if arithmetic else True
+    inner = [w for w in loops if loop.start < w.start < loop.end]
+    return loop.word != "select" and (_ends_on_its_condition(loop, raw, text)
+                                      or _breaks_at_a_count(loop, raw, text, inner))
+
+
+_TIMEOUT = re.compile(r"(?:^|[\s/])timeout\s+(?:-\S+\s+(?:[A-Z]+\s+)?)*(\d+(?:\.\d+)?)[smhd]?\s")
+
+
+def _under_timeout(cmd: str, pos: int) -> bool:
+    """Whether the text at `pos` is in a text handed to a shell under `timeout <a number>`
+    (`timeout 90 bash -c '…'`). `timeout 0` never ends anything."""
+    masked = mask_inert(cmd)
+    region = next((r for r in inert_regions(cmd) if r.start <= pos < r.end), None)
+    at = region.anchor if region else pos
+    m = _TIMEOUT.search(masked[_segment_start(masked, at):at])
+    if m and float(m.group(1)) > 0:
+        return True
+    return region is not None and _under_timeout(cmd[region.start:region.end], pos - region.start)
 
 
 def foreground_wait(cmd: str) -> str | None:
@@ -221,12 +360,17 @@ def foreground_wait(cmd: str) -> str | None:
     text = visible_text(cmd)
     total = 0.0
     shown: list[str] = []
+    loops = _loops(text)
     for m in re.finditer(r"\bsleep\b", text):
         if not _in_command_position(text, m.start()):
             continue
         rest = re.match(r"[^;&|)\n'\"`]*", text[m.end():]).group(0)
-        if _loop_depth_at(text, m.start()) > 0:
-            return f"it sleeps inside a loop (`sleep{rest.rstrip()}` between `do` and `done`)"
+        around = [loop for loop in loops if loop.start < m.start() < loop.end]
+        if around:
+            if not _under_timeout(cmd, m.start()) and not all(_ends(loop, cmd, text, loops) for loop in around):
+                return (f"it sleeps in a loop with no end this can read (`sleep{rest.rstrip()}`): a `for` list, "
+                        f"a counter, `$SECONDS` or `timeout N` around it ends one")
+            continue
         seconds = _sleep_seconds(rest)
         if seconds is not None:
             total += seconds

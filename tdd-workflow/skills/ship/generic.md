@@ -23,8 +23,8 @@ of tool wall-clock was `sleep`/poll loops** around a validation that exceeds the
    Do not re-run a command "to see where it is". While a background call runs, do
    something useful in the foreground (read the diff, draft the PR body) or simply
    wait. The plugin's `bash-shape-guard` hook refuses a foreground `sleep` above
-   10 s, a `sleep` inside a loop, and a `| tail` whose status is then used, in
-   subagents too. The completion wakes you, so carry the validation on from it in
+   10 s, a `sleep` in a loop with no fixed end (a counter, a clock or `timeout`),
+   and a `| tail` whose status is then used, in subagents too. The completion wakes you, so carry the validation on from it in
    that turn.
 3. **Independent steps run side by side.** Lint, typecheck and the format check read
    only the source and none waits on another: issue them in ONE message. Test and

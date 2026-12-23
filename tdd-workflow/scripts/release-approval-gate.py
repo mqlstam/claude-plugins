@@ -2145,7 +2145,7 @@ def _branch_may_move(cmd: str, commands: list[tuple[int, int, str]], masked: str
     let through. Such a push names its branch."""
     for s, e, _ in commands:
         text = masked[s:e]
-        if s >= start or not re.search(r"\bgit\b|\$", text):
+        if s >= start or not re.search(r"\bgit\b|\bgh\b|\$", text):
             continue
         try:
             words = [w.text for w in read_words(cmd, s)[0]]
@@ -2153,6 +2153,11 @@ def _branch_may_move(cmd: str, commands: list[tuple[int, int, str]], masked: str
             if re.search(r"\b(?:checkout|switch|symbolic-ref)\b", text):
                 return True
             continue
+        # `gh pr checkout <n>` (`gh co`) checks out the pull request's branch.
+        g = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] == "gh"), len(words))
+        plain = [w for before, w in zip(words[g:], words[g + 1:]) if not w.startswith("-") and before not in ("-R", "--repo")]
+        if plain[:1] == ["co"] or plain[:2] == ["pr", "checkout"]:
+            return True
         # `git`, or `$G` where a command stands: `echo $A $B` names none.
         i = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] == "git" or (
             w == COMPUTED and all(b in _SHELL_KEYWORDS or _ASSIGNMENT.match(b) for b in words[:i]))), len(words)) + 1
@@ -2286,6 +2291,9 @@ def _classify_push(args: list[str], repo_dir: str, remote: str | None, branch_of
             mine.add("push-main")
         if current_branch_needed and moved:
             problem(UNNAMED_PUSH.format(why="a command before it may switch the branch"))
+        elif current_branch_needed and any(not _unresolved(d) and branch_of(d) is None for d in _dirs_of(repo_dir)):
+            # `git clone <url> x && cd x && git push origin HEAD`: x does not exist yet.
+            problem(UNNAMED_PUSH.format(why="the checkout it runs in has no branch that can be read now"))
     if "push-main" in mine:
         effect()
     if "push-main" in mine and details is not None:
@@ -3387,6 +3395,20 @@ def decide_skill(payload: dict, resolver: SkillResolver, read=build_ledger, slee
 REVIEWER_AGENT = "correctness-reviewer"
 
 
+# What may stand around `review-end`: a `cd` to a literal directory before it (it is run in
+# the clone that holds the review), its output into a file after it, and `; echo exit=$?`
+# last. That ending makes the call itself exit 0, and nothing reads that status: `publish` and
+# `withdraw` read the receipt `review-end` wrote, and the plugin has no hook after a call. A pipe
+# would print the filter's status as the review's, and any other command would run on whatever
+# it answered. A blank starts every redirect: without it `>a2>a2` reads two ways at each `2`,
+# and the time to refuse a line of them doubles with each, past the hook's own deadline.
+_LITERAL_PATH = r"(?:[\w./~@:+=,%-]+|'[^'\n]*'|\"[^\"`$\\\n]*\")"
+_REVIEW_END_AROUND = re.compile(
+    rf"\s*(?:cd\s+{_LITERAL_PATH}[ \t]*(?:&&|;|\n)\s*)?(?P<call>[^;&|\n<>]*?)"
+    rf"(?:[ \t]+(?:&>>?|[12]?>>?)[ \t]*{_LITERAL_PATH}|[ \t]+2>&1)*"
+    r"(?:[ \t]*;[ \t]*echo[ \t]+(?:exit=\$\?|\"exit=\$\?\"))?\s*")
+
+
 def review_end_problem(cmd: str, payload: dict) -> str | None:
     """`verify-state.py review-end` writes the reviewer's receipt that a VERIFY verdict is
     made from (plugin 1.22.0). A subagent may end a review only as the correctness-reviewer
@@ -3410,9 +3432,12 @@ def review_end_problem(cmd: str, payload: dict) -> str | None:
             return None
     except ValueError:
         pass
+    alone = _REVIEW_END_AROUND.fullmatch(cmd)
+    cmd = alone["call"] if alone else cmd
     if re.search(r"[;&|`$()<>\n\\]", cmd):
-        return ("Refused before running: `verify-state.py review-end` runs as one plain command, "
-                "with literal words and no redirection. Nothing was used.")
+        return ("Refused before running: `verify-state.py review-end` runs alone, in literal words: at most a "
+                "`cd <directory> &&` before it, a `> <file> 2>&1` after it and `; echo exit=$?` last, no pipe "
+                "and no other command. Nothing was used.")
     try:
         words = shlex.split(cmd)
     except ValueError:
