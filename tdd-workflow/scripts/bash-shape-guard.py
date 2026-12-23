@@ -105,6 +105,10 @@ audited per-worktree teardown script runs its `docker volume rm` as a subprocess
 hook never sees, so surgical teardown still works. (It was block-destructive-docker.sh,
 a process of its own on every Bash call.)
 
+Rule 7, a question to the owner that would be on no list: `owner:dm` run from a checkout
+whose command is from before the list. It lives in owner_question.py, read only for a
+command that names `owner:dm`.
+
 A crash in this script allows the command: it guards habits, not security, and
 must never be the reason work stops. The release gate is the security guard.
 """
@@ -813,6 +817,14 @@ def decide(payload: dict) -> str | None:
         why = None
     if why:
         return f"Refused before running: {why}. Nothing ran."
+    if "owner:dm" in cmd or "owner-dm.mjs" in cmd:
+        import owner_question
+        try:
+            why = owner_question.refusal(cmd, payload.get("cwd"), dict(os.environ))
+        except Exception:  # as rule 5: a crash allows the command, and rules 1-4 still read it
+            why = None
+        if why:
+            return why
     if not cmd or not any(w in cmd for w in ("sleep", "watch", "|")):
         return None
     why = watch_interval(cmd)
