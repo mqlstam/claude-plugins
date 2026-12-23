@@ -54,7 +54,9 @@ def decide(cmd, rules, origin="https://github.com/EndoxiaBV/Endoxia.git", on=Tru
 
     def run(argv, **_k):
         asked.append(argv)
-        if argv[0] == "gh":
+        if argv[0] == "gh" and any("actions/variables" in a for a in argv):
+            out = (0, "")  # nobody holds the queue (queue_hold.py)
+        elif argv[0] == "gh":
             out = (1, "") if rules is None else (0, json.dumps(said(on) if "graphql" in argv else rules))
         elif "get-url" in argv or "remote" in argv:
             out = (0, origin + "\n")

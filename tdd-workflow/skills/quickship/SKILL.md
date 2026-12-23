@@ -89,7 +89,9 @@ production (`/promote`, `/release`, `/hotfix`) need their own approval.
      exit 6 means the review holds without a gate. Report that and follow /ship
      using the printed route and merge line. Read other exits as /ship does).
      Take `<PR>` and `<base>` from `publish`'s output. Require the same repo, PR,
-     main base and <C>. On queue=no follow /ship’s direct PR route instead of the queue steps below. Then land it as `/ship` says
+     main base and <C>. On queue=no follow /ship’s direct PR route instead of the queue steps below. On queue=yes run
+     `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/queue_hold.py show --repo <REPO>` first, and where another thread
+     holds the queue (exit 3) end on the hand-over `/ship` describes. Then land it as `/ship` says
      (`${CLAUDE_PLUGIN_ROOT}/skills/ship/SKILL.md`), with `<SHA>` = `<C>`:
      `wait-mergeable.py <PR> --head <C> --base <base> --queue --repo <REPO>`, then
      `gh pr merge <PR> -R <REPO> --squash --match-head-commit <C>`, then
@@ -104,7 +106,7 @@ production (`/promote`, `/release`, `/hotfix`) need their own approval.
      `merge-queue.py dequeue <PR> --repo <REPO>`, landed under this same unspent approval. Local
      main keeps the commits the queue squashed; the next integration merges
      origin's main (step 4's <B>) in without changing a file for them. Never reset or rewrite it.
-8. **Report, and end.** The landed commit `<P>`, or that the PR is queued. Deploy
+8. **Report, and end.** The landed commit `<P>`, that the PR is queued, or the thread it was handed to. Deploy
    nothing, push no tag and watch no release run: staging follows main within the
    hour, and the repository's own workflow does it (it rolls main when main
    moved, and before every promote, watched by one session). **Never create or
