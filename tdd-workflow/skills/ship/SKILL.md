@@ -57,8 +57,9 @@ with hooks on, push, and open the PR with
 (`$S/agent-github-token.py run gh pr edit <PR> -R <repo> --body-file .claude/gate-out/pr-body.md` for an open one). The body: a summary; `## Validation`
 with the check that ran, on which commit, its result, who read the review (the reviewer
 identity `review-end` printed, and the model that read), what the runtime check drove and
-read, and each `- NOT RUN: <flow> (<reason>)`; `## After release` with one
-`- [ ] staging:|production:|both: <step>` per thing owed there, or the heading alone.
+read, and each `- NOT RUN: <flow> (<reason>)`. A step owed after a release stands where the
+project's rules keep such steps; a project without such a rule gets it as a plain line in the
+body and in your report.
 Then `publish`, and link the PR to the thread (`link_pull_request`). A PR GitHub shows as conflicting
 (`gh pr view <PR> -R <repo> --json mergeable`) is resolved as under Yours before you
 report. Without an approval in force, watch the PR (`watch_pull_request`) and end the turn on the report. Woken
