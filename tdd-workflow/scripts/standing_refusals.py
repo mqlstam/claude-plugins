@@ -710,8 +710,10 @@ def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | No
     if unchecked:
         return (f"no pre-push hook runs in {co.root}, and what this pushes (`{unchecked}`) comes from a branch "
                 f"that has one: its commits may have skipped their hooks, and nothing here would check them. "
-                f"Push the same commit from a checkout that has `{_HOOK_FILE}` and an install, or make this one "
-                f"so: `bash scripts/worktree-deps.sh` installs, and merging main brings the file")
+                f"No install is needed: push the same commit from another worktree on this machine that has "
+                f"`{_HOOK_FILE}` and its packages, `cd <that worktree> && git push origin "
+                f"<commit id>:refs/heads/<branch>`. Or make this checkout so: `bash scripts/worktree-deps.sh` "
+                f"installs, and merging main brings the file")
     if sub == "worktree" and args[:1] and args[0] in ("remove", "rm") and \
             (_long(args[1:], "--force", 3) or "f" in _short_flags(args[1:])):
         return _FORCED_REMOVAL.format(what=f"`git worktree {' '.join(args)}`")
