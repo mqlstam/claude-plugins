@@ -330,6 +330,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from shell_text import inert_regions, mask_inert, simple_commands  # noqa: E402
 import agent_app  # noqa: E402
 import push_refs  # noqa: E402
+import queued_repos  # noqa: E402
 
 ACTION_CLASSES = ("merge", "push-main", "deploy-tag", "dispatch", "dispatch-staging")
 
@@ -1583,11 +1584,15 @@ def _api_effect(endpoint: str, fields: dict[str, str], has_input: bool = False) 
         return "deploy-tag", None  # a tag, or a ref only the payload names
     if re.search(r"(?:^|/)git/(?:refs/.+|tags(?:/.*)?)$", path):
         return "deploy-tag", None
+    if re.search(r"(?:^|/)contents(?:/.*)?$", path):
+        # A commit on `branch`; without one on the default branch. A payload may name main.
+        branch = fields.get("branch", "").removeprefix("refs/heads/")
+        return None if branch and _literal(branch) and branch not in _MAIN_BRANCHES else ("push-main", None)
     return None
 
 
 _LIST_DETAILS = ("tags", "tag_dirs", "tag_remotes", "merges", "push_dirs", "push_remotes", "reruns",
-                 "tag_plain", "dispatches", "unbounded_why")
+                 "tag_plain", "dispatches", "unbounded_why", "api_main")
 
 
 def _merge_details(outer: dict, inner: dict) -> None:
@@ -1698,7 +1703,8 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
     `tags` (deploy tags pushed by their literal name), `tag_dirs` (the repository
     of each, in the same order: the same name in two repositories is two tags), `tags_literal` (every deploy tag of the call is one of `tags`),
     `merges` (the PR each merge names), `push_dirs` and `push_single` (a push to
-    main with one destination), `reruns` ((run id, target dir, -R slug) of each
+    main with one destination), `api_main` ((repository, dir) of each write to main
+    through `gh api`), `reruns` ((run id, target dir, -R slug) of each
     `gh run rerun <id> --failed`), `sole` (the call is one simple command),
     `tag_plain` (tags pushed as a bare `<tag>` refspec, whose source is the local
     tag itself), `dispatches` (the workflow or run each dispatch names),
@@ -1719,6 +1725,7 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
         details.setdefault("tags_literal", True)
         details.setdefault("merges", [])
         details.setdefault("push_dirs", [])
+        details.setdefault("api_main", [])
         details.setdefault("push_single", True)
         details.setdefault("reruns", [])
         details.setdefault("tag_plain", [])
@@ -1983,6 +1990,8 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
                 details["reruns"].append((named, where, repo))
             elif cls == "deploy-tag":
                 details["tags_literal"] = False
+            elif cls == "push-main":
+                details["api_main"].append((repo, where))
             continue
 
         if view.kind == "gh-pr-review":
@@ -2225,6 +2234,10 @@ def _repo_path(repo: str | None) -> str | None:
     return slug if re.fullmatch(r"[\w.-]+/[\w.-]+", slug) else None
 
 
+# A push to a directory of this machine: no GitHub branch moves.
+LOCAL_REPOSITORY = "a local directory"
+
+
 class World:
     """The lookups that tell whether a release took effect. None is "could not
     be read"; the ledger charges that. Answers are memoised for the decision.
@@ -2282,6 +2295,44 @@ class World:
     def remote_slug(self, directory: str, remote: str | None) -> str | None:
         """The repository a push destination names (shared with the scope)."""
         return remote_slug(directory, remote, self._git)
+
+    def _push_slug(self, directory: str, remote: str) -> str | None:
+        """`owner/name` a push writes to, whatever the host: an SSH alias hides GitHub's name and
+        never the path, and a path that is not a declared one needs no queue."""
+        slug = self.remote_slug(directory, remote)
+        if slug or _computed(remote):
+            return slug
+        where = remote
+        if not _REMOTE_URL.match(remote) and "/" not in remote and remote != ".":
+            where = "" if _unresolved(directory) else (
+                self._git(["git", "-C", directory, "remote", "get-url", "--push", remote]) or "").strip()
+        if where.startswith(("/", ".", "~", "file:")):
+            return LOCAL_REPOSITORY
+        path = re.search(r"[:/]([^/:\s]+/[^/:\s]+?)(?:\.git)?/?$", where)
+        return path.group(1).lower() if path else None
+
+    def queue_problem(self, slug: str | None, directory: str, remote: str | None) -> str | None:
+        """Why a merge (`remote` None) or a push to main may not land now: its repository
+        needs a merge queue and GitHub names none, or did not say."""
+        slug = _repo_path(slug) or (self._push_slug(directory, remote) if remote else self.repo_slug(directory))
+        if not queued_repos.requires_queue(slug):
+            return None
+        if not slug and remote:
+            return ("the repository this push lands in cannot be told, so neither can its merge queue; "
+                    "push to its URL (`git push https://github.com/<owner>/<name>.git <commit>:refs/heads/main`)")
+        if not slug:
+            return "the repository this lands in cannot be told, so neither can its merge queue; name it (`-R owner/name`)"
+        out = self._call(["gh", "api", f"repos/{slug}/rules/branches/main?per_page=100"])
+        try:
+            rules = json.loads(out[1]) if out and out[0] == 0 else None
+        except ValueError:
+            rules = None
+        if not isinstance(rules, list):
+            return (f"whether {slug} still has its merge queue could not be read from GitHub (its request limit "
+                    "may be spent), and without one nothing proves what lands; run it again when GitHub answers")
+        if any(isinstance(r, dict) and r.get("type") == "merge_queue" for r in rules):
+            return None
+        return queued_repos.gone(slug, "main")
 
     def pr_state(self, ref: str, repo: str | None) -> PrState | None:
         path = _repo_path(repo)
@@ -3292,6 +3343,16 @@ def decide_bash(payload: dict, resolver: SkillResolver, read=build_ledger,
                 f"skill of the repository declares tag pushes) one tag pushed by its literal name, "
                 f"never `--tags`. Nothing was used.")
     world = world or World()
+    # Whatever approves it: a merge or a push to main that no queue would prove is not made.
+    targets = [(m["slug"], m["dir"], None) for m in details.get("merges", [])] + [
+        (None, d, r or "origin") for d, r in zip(details.get("push_dirs", []), details.get("push_remotes", []))]
+    targets += [(slug, directory, None) for slug, directory in details.get("api_main", [])]
+    if not targets and classes & {"merge", "push-main"}:
+        targets = [(None, UNRESOLVED_DIR, None)]  # one the gate cannot place
+    for slug, directory, remote in targets:
+        why = world.queue_problem(slug, _first_dir(directory), remote)
+        if why:
+            return f"Refused before running: {why}. Nothing was used."
     if classes <= world.standing_actions(resolver):
         return None
     missing: list[str] = []
