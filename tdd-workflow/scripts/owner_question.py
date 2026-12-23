@@ -7,8 +7,8 @@ Slack message alone: such a question is in no overview, and his answer under it 
 
 `refusal` names the same command from a current checkout on this machine. It is decided by
 what the checkout's own command can do, never by a date or a version. Everything not read
-here with certainty passes: an info, a dry run, a message file that is computed or edited in
-the same command, a loop, another host. So does a question when the current checkout is
+here with certainty passes: an info, a dry run, a message file that something else in the
+same command may write, a loop, another host. So does a question when the current checkout is
 missing, or outside a T3 thread, where the current command takes no question: a question is
 held up by one step, never lost.
 
@@ -39,6 +39,12 @@ _ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)=(.*)", re.S)
 _PLAIN = re.compile(r"[\w@%+=:,./-]*")
 _HEREDOC_FILE = (re.compile(r"\s*cat\s*>\s*(?P<file>[^\s<>|;&]+)\s*<<(?P<rest>[^\n]*)$"),
                  re.compile(r"\s*cat\s*<<(?P<rest>-?\s*['\"]?\w+['\"]?)\s*>\s*(?P<file>[^\s<>|;&]+)\s*$"))
+# A heredoc that inert_regions bounds as bash does; another delimiter's lines would read as commands.
+_HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)[A-Za-z_]\w*\1(?=[\s;&|<>)]|$)")
+# Commands that write no file unless redirected. After any other, what a message file says is not known.
+_READS = {"echo", "printf", "ls", "cat", "head", "tail", "wc", "jq", "grep", "test", "[", "true", ":", "date", "sleep",
+          "mkdir", "set"}
+_WRITES_TO = re.compile(r">(?!&|\s*/dev/null)")
 # Words after which this reader no longer knows what runs, or where.
 _LOSES_TRACK = {"if", "then", "elif", "else", "for", "while", "until", "do", "case", "select", "function",
                 "{", "[[", "eval", "source", ".", "pushd", "popd"}
@@ -77,8 +83,8 @@ def _expand(text: str, known: dict[str, str]) -> str:
     return "".join(out)
 
 
-def _invocation(words: list[str], cwd: str) -> tuple[str, list[str]] | None:
-    """(checkout, arguments) when these words start `owner:dm`."""
+def _invocation(words: list[str], cwd: str) -> tuple[str, list[str], str] | None:
+    """(checkout, arguments, the directory it runs in) when these words start `owner:dm`."""
     i = 0
     while i < len(words) and _ASSIGNMENT.fullmatch(words[i]):
         i += 1
@@ -89,7 +95,7 @@ def _invocation(words: list[str], cwd: str) -> tuple[str, list[str]] | None:
         i += 1
     rest = words[i:]
     if rest[:1] == ["node"] and len(rest) > 1 and os.path.basename(rest[1]) == "owner-dm.mjs":
-        return os.path.dirname(os.path.dirname(os.path.join(cwd, rest[1]))), rest[2:]
+        return os.path.dirname(os.path.dirname(os.path.join(cwd, rest[1]))), rest[2:], cwd
     if rest[:1] != ["pnpm"]:
         return None
     root, k = cwd, 1
@@ -104,11 +110,11 @@ def _invocation(words: list[str], cwd: str) -> tuple[str, list[str]] | None:
     if k == len(rest):
         return None
     arguments = rest[k + 1:]
-    while not os.path.isfile(os.path.join(root, "package.json")):  # pnpm runs the nearest one's script
+    while not os.path.isfile(os.path.join(root, "package.json")):  # pnpm runs the nearest one's script, there
         if os.path.dirname(root) == root:
             return None
         root = os.path.dirname(root)
-    return root, arguments[1:] if arguments[:1] == ["--"] else arguments
+    return root, arguments[1:] if arguments[:1] == ["--"] else arguments, root
 
 
 def _read(path: str) -> str | None:
@@ -145,8 +151,12 @@ def _unlisted(cmd: str, cwd: str, home: str) -> tuple[str, dict[str, str]] | Non
     and the arguments, their paths made absolute."""
     regions, masked = inert_regions(cmd), mask_inert(cmd)
     known = {"HOME": home}
+    for m in re.finditer(r"(?<!<)<<(?!<)", masked):
+        if not _HEREDOC.match(cmd, m.start()):
+            return None
+    closing = {r.end for r in regions if r.kind == "heredoc"}  # where the line that ends one starts
     files: dict[str, str | None] = {}  # what a heredoc of this command writes
-    accounted: list[tuple[int, int]] = []  # text whose mention of a message file changes nothing
+    on_disk = True  # whether a file still says what it does now
     depth, before = 0, ""
     for start, end, after in simple_commands(masked):
         opened, after_or = depth, before == "||"
@@ -154,25 +164,25 @@ def _unlisted(cmd: str, cwd: str, home: str) -> tuple[str, dict[str, str]] | Non
         before = after
         if depth < 0:  # a `case` branch or a function
             return None
-        # A subshell or a substitution, in which nothing changes this shell, or a heredoc's line.
-        if opened or not masked[start:end].strip():
+        if start in closing or not masked[start:end].strip():  # a heredoc's lines, or nothing
             continue
-        raw = cmd[start:end]
-        text = _expand(raw, known)
-        written = next((m for m in (p.match(text) for p in _HEREDOC_FILE) if m), None)
+        text = _expand(cmd[start:end], known)
+        written = None if opened else next((m for m in (p.match(text) for p in _HEREDOC_FILE) if m), None)
         if written:
             body = next((r for r in regions if r.kind == "heredoc" and start <= r.anchor < end), None)
             file = os.path.normpath(os.path.join(cwd, written["file"].strip("'\"")))
             literal = body is not None and COMPUTED not in file and "$" not in file and (
                 "'" in written["rest"] or '"' in written["rest"] or not re.search(r"[$`\\]", cmd[body.start:body.end]))
             files[file] = cmd[body.start:body.end] if literal and not after_or else None
-            accounted.append((start, body.end if body else end))
             continue
         try:
             words = [w.text for w in read_words(text.lstrip("\n"), 0)[0]]
         except Unreadable:
+            words = [COMPUTED]
+        if not words or (words[0] in _READS and not _WRITES_TO.search(masked[start:end])):
             continue
-        if not words:
+        if opened or words == [COMPUTED]:  # a subshell or a substitution changes files, never this shell
+            files, on_disk = {}, False
             continue
         if words[0] in _LOSES_TRACK or words[0].startswith(COMPUTED):
             return None
@@ -192,29 +202,19 @@ def _unlisted(cmd: str, cwd: str, home: str) -> tuple[str, dict[str, str]] | Non
             continue
         found = _invocation(words, cwd)
         if found is None:
+            files, on_disk = {}, False
             continue
-        checkout, arguments = found
-        accounted.append((start, end))
+        checkout, arguments, directory = found
         options = dict(zip(arguments[::2], arguments[1::2]))
         if (len(arguments) % 2 or not set(options) <= {"--file", "--attach"} or "--file" not in options
                 or any(COMPUTED in w for w in (checkout, *arguments))):
             continue  # a dry run, or what is not read here
-        options = {k: os.path.normpath(os.path.join(cwd, v)) for k, v in options.items()}
+        options = {k: os.path.normpath(os.path.join(directory, v)) for k, v in options.items()}
         file = options["--file"]
-        others = "".join(cmd[a:b] for a, b in _gaps(accounted, start))
-        if os.path.basename(file) in others:  # something else here may have changed it
-            continue
-        if _is_question(files[file] if file in files else _read(file)) and _keeps_the_list(checkout) is False:
+        message = files[file] if file in files else _read(file) if on_disk else None
+        if _is_question(message) and _keeps_the_list(checkout) is False:
             return checkout, options
     return None
-
-
-def _gaps(spans: list[tuple[int, int]], end: int) -> list[tuple[int, int]]:
-    out, at = [], 0
-    for a, b in spans:
-        out.append((at, a))
-        at = max(at, b)
-    return [*out, (at, end)] if at < end else out
 
 
 def refusal(cmd: str, cwd: str | None, env: dict[str, str]) -> str | None:

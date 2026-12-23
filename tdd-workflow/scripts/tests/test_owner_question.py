@@ -28,6 +28,8 @@ class OwnerQuestion(unittest.TestCase):
         os.symlink(self.new, self.link)
         self.write("q.json", QUESTION)
         self.write("info.json", INFO)
+        self.write("own.json", INFO)
+        self.write("old/own.json", QUESTION)
 
     def write(self, name, text):
         path = os.path.join(self.home, name)
@@ -59,6 +61,9 @@ class OwnerQuestion(unittest.TestCase):
             (heredoc + "timeout 60 node scripts/owner-dm.mjs --file ~/dm/q1.json; echo rc=$?", None, "dm/q1.json"),
             (f"W={self.old}; S=~/dm\ncat > q1.json <<EOF\n{QUESTION}\nEOF\ncd $W && node scripts/owner-dm.mjs --file $S/q1.json",
              os.path.join(self.home, "dm"), "dm/q1.json"),
+            ("F=~/q.json; jq . $F && pnpm owner:dm --file $F", None, "q.json"),
+            # pnpm runs the script in the checkout, whatever folder the shell is in.
+            (f"pnpm -C {self.old} owner:dm --file own.json", self.home, "old/own.json"),
         ):
             with self.subTest(command=command):
                 reason = self.run_hook(command, cwd)
@@ -76,6 +81,11 @@ class OwnerQuestion(unittest.TestCase):
             "pnpm owner:dm --file ~/missing.json",
             f"cat > ~/q.json <<'EOF'\n{INFO}\nEOF\npnpm owner:dm --file ~/q.json",  # what it is by then
             "sed -i s/question/info/ ~/q.json; pnpm owner:dm --file ~/q.json",
+            "python3 gen.py && pnpm owner:dm --file ~/q.json",
+            "X=$(python3 gen.py); pnpm owner:dm --file ~/q.json",
+            "node scripts/owner-dm.mjs --file ../own.json",
+            "cat > ~/note.md <<'END-X'\npnpm owner:dm --file ~/q.json\nEND-X",
+            "ssh box <<\\EOF\npnpm owner:dm --file ~/q.json\nEOF",
             "for f in q; do pnpm owner:dm --file ~/$f.json; done",
             "cd $(git rev-parse --show-toplevel) && pnpm owner:dm --file ~/q.json",
             "ssh box 'pnpm owner:dm --file ~/q.json'",
