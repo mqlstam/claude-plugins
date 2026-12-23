@@ -49,6 +49,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bounded  # noqa: E402
+import queued_repos  # noqa: E402
 
 CONTEXT = "verify/verdict"
 
@@ -3911,6 +3912,8 @@ def _publish_report(res: _PublishResult, clone: str, commit: str | None, repo: s
             )
         elif rules.bypass == "unread":
             lines.append(f"who may push directly was not read ({rules.read})")
+        if not rules.queue and queued_repos.requires_queue(repo):
+            return 10, [*lines, f"queue=gone: {queued_repos.gone(repo, str(res.branch))}"]
         for pr in res.open_head_prs:
             if pr.get("base") == res.branch and pr.get("number"):
                 lines.append(

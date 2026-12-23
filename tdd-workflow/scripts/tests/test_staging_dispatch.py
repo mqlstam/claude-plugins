@@ -58,12 +58,15 @@ NOT_STAGING_ONLY = (
     STAGING + " -f accept_off=a-b",
     STAGING + " -f accept_off=1a",
     STAGING + " extra.yml",
-)
-# Words the gate refuses to read at all in a release command (quotes, `;`): refused
-# before any approval is asked, so never covered either.
-UNREADABLE = (
     STAGING + " -f accept_off='a b'",
-    STAGING + ' -f accept_off="a,b"',
+)
+# A value in quotes is read as bash passes it on: a list of names is a staging dispatch,
+# and what is no such list needs the approval of a promotion.
+QUOTED_LIST = STAGING + ' -f accept_off="a,b"'
+# A word bash computes: refused before any approval is asked, so never covered.
+UNREADABLE = (
+    STAGING + ' -f accept_off="$OFFS"',
+    STAGING + " -f accept_off=$(cat offs)",
 )
 SPLIT = STAGING + " -f accept_off=a;b"
 
@@ -97,6 +100,7 @@ class DeployApprovalTest(unittest.TestCase):
             self.assertIsNone(bash_decision(t, STAGING))
             self.assertIsNone(bash_decision(t, WITH_OFFS))
             self.assertIsNone(bash_decision(t, STAGING + " -f accept_off=a,b"))
+            self.assertIsNone(bash_decision(t, QUOTED_LIST))
             for cmd in NOT_STAGING_ONLY:
                 reason = bash_decision(t, cmd)
                 self.assertIn("release action (dispatch)", reason or "allowed", cmd)

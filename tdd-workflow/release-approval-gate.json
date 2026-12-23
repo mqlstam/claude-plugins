@@ -1,4 +1,6 @@
 {
   "$comment": "Repositories whose release commands (merge, push to main, tag push, workflow dispatch) need a typed or /approve'd release skill. Owner decision 2026-10-05: Endoxia only; other repos keep merging freely. The release SKILLS need an approval for model invocation in every repo regardless. mqlstam/Endoxia is the pre-transfer name, which GitHub still redirects.",
-  "guardedRepos": ["EndoxiaBV/Endoxia", "mqlstam/Endoxia"]
+  "guardedRepos": ["EndoxiaBV/Endoxia", "mqlstam/Endoxia"],
+  "$queuedRepos": "Repositories that land only through GitHub's merge queue. When GitHub names no queue for one, publish, merge-queue.py mode and the release gate stop instead of taking the direct route (scripts/queued_repos.py).",
+  "queuedRepos": ["EndoxiaBV/Endoxia", "mqlstam/Endoxia"]
 }

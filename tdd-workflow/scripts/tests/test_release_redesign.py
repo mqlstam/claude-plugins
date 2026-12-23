@@ -118,7 +118,9 @@ class DirectReleaseTest(unittest.TestCase):
             transcript = Transcript().typed(typed, args)
             path = transcript.write()
             try:
-                with patch.object(gate.subprocess, "run", side_effect=AssertionError("unexpected git/API probe")):
+                # What is asked is whether the merge queue is still there (test_queue_gone.py), nothing else.
+                with patch.object(gate.World, "queue_problem", return_value=None), \
+                        patch.object(gate.subprocess, "run", side_effect=AssertionError("unexpected git/API probe")):
                     reason = gate.decide_bash(
                         {"tool_input": {"command": "gh pr merge 42 --squash --match-head-commit abc"},
                          "transcript_path": path, "cwd": "/repo"},

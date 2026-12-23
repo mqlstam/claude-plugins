@@ -31,7 +31,9 @@ Landing v2 (plugin 1.23.0):
   judged at, reads it back, and prints the merge line for any open PR into the default
   branch whose head is that commit. It posts no `success` where the default branch is
   not governed (no merge queue, or a ruleset an actor may bypass by a direct push): exit
-  6, the review holds and the merge line is printed. Exit 8 (`pending`): a review in this
+  6, the review holds and the merge line is printed. Where the repository is declared to land
+  only through a queue (`queued_repos.py`) and GitHub names none: exit 10, no merge line, and
+  nothing lands. Exit 8 (`pending`): a review in this
   clone is marked or held and the clone cannot walk the commit whole, so its green is put on
   `pending`; fetch the history and publish it again.
 - `withdraw` posts `failure` on the named commit from any clone, marks every receipt its
