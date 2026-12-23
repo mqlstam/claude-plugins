@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -65,7 +66,10 @@ class ForegroundWaitTest(unittest.TestCase):
                     "end=$((SECONDS+300)); while [ $SECONDS -lt $end ]; do sleep 5; done",
                     "end=$(($(date +%s)+90)); while [ $(date +%s) -lt $end ]; do sleep 3; done",
                     "n=0; while true; do test -f x && break; n=$((n+1)); [ $n -ge 20 ] && break; sleep 5; done",
-                    "while :; do test -f x && break; if [ $SECONDS -gt 200 ]; then echo late; exit 1; fi; sleep 5; done"):
+                    "while :; do test -f x && break; if [ $SECONDS -gt 200 ]; then echo late; exit 1; fi; sleep 5; done",
+                    "until curl -sf localhost:3000 || (( i++ >= 30 )); do sleep 2; done",
+                    "while :; do i=$((i+1)); [[ $i -ge 30 ]] && echo late && break; sleep 2; done",
+                    "timeout 60 bash -c 'until test -f x; do sleep 1; done'; sleep 3"):
             self.assertIsNone(decide(cmd), cmd)
 
     def test_an_end_that_does_not_come_is_no_end(self):
@@ -74,6 +78,11 @@ class ForegroundWaitTest(unittest.TestCase):
                     "i=0; while [ $i -lt 30 ]; do test -f x && i=$((i+1)); sleep 5; done",  # counted only sometimes
                     "i=0; while :; do sleep 5; i=$((i+1)); [ $i -ge 3 ] && echo late; done",  # says so, goes on
                     "while true; do for i in 1 2 3; do sleep 1; done; done",
+                    "while :; do n=$((n+1)); if [ -f x ] && [ $n -gt 3 ]; then break; fi; sleep 1; done",
+                    "while :; do n=$((n+1)); if test -f x; then [ $n -gt 3 ] && break; fi; sleep 1; done",
+                    "while :; do n=$((n+1)); [ $n -gt 3 -a -f x ] && break; sleep 1; done",
+                    "while [ $SECONDS -lt 100 -o ! -f x ]; do sleep 1; done",
+                    "while :; do n=$((n+1)); for s in a b; do [ $n -gt 3 ] && break; done; sleep 1; done",
                     "for i in 1 2; do until test -f x; do sleep 1; done; done",
                     "timeout 0 bash -c 'until test -f x; do sleep 3; done'",
                     "timeout 5 true; until test -f x; do sleep 3; done"):
@@ -81,6 +90,12 @@ class ForegroundWaitTest(unittest.TestCase):
 
     def test_the_settle_pause_outside_a_loop_keeps_its_bound(self):
         self.assertIn("60 s", decide("for i in 1 2; do sleep 5; done; sleep 60; cat x"))
+        self.assertIn("240 s", decide("ssh host 'for c in a b; do docker logs $c; done' > x.log; sleep 240; tail x.log"))
+
+    def test_a_long_word_in_a_loop_is_read_well_within_the_hook_s_deadline(self):
+        started = time.monotonic()
+        decide("while :; do echo " + "a" * 60_000 + "; sleep 5; done")
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_sleep_in_text_is_not_a_command(self):
         self.assertIsNone(decide('git commit -m "fix: wait less (was sleep 300 in a loop)"'))

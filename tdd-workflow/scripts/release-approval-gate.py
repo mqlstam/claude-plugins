@@ -3187,12 +3187,17 @@ REVIEWER_AGENT = "correctness-reviewer"
 
 
 # What may stand around `review-end`: a `cd` to a literal directory before it (it is run in
-# the clone that holds the review), its output into a file after it. A pipe would report the
-# filter's status as the review's, and a second command would run on whatever it answered.
+# the clone that holds the review), its output into a file after it, and `; echo exit=$?`
+# last. That ending makes the call itself exit 0, and nothing reads that status: `publish` and
+# `withdraw` read the receipt `review-end` wrote, and the plugin has no hook after a call. A pipe
+# would print the filter's status as the review's, and any other command would run on whatever
+# it answered. A blank starts every redirect: without it `>a2>a2` reads two ways at each `2`,
+# and the time to refuse a line of them doubles with each, past the hook's own deadline.
 _LITERAL_PATH = r"(?:[\w./~@:+=,%-]+|'[^'\n]*'|\"[^\"`$\\\n]*\")"
 _REVIEW_END_AROUND = re.compile(
     rf"\s*(?:cd\s+{_LITERAL_PATH}[ \t]*(?:&&|;|\n)\s*)?(?P<call>[^;&|\n<>]*?)"
-    rf"(?:[ \t]*(?:&>>?|[12]?>>?)[ \t]*{_LITERAL_PATH}|[ \t]*2>&1)*\s*")
+    rf"(?:[ \t]+(?:&>>?|[12]?>>?)[ \t]*{_LITERAL_PATH}|[ \t]+2>&1)*"
+    r"(?:[ \t]*;[ \t]*echo[ \t]+(?:exit=\$\?|\"exit=\$\?\"))?\s*")
 
 
 def review_end_problem(cmd: str, payload: dict) -> str | None:
@@ -3222,8 +3227,8 @@ def review_end_problem(cmd: str, payload: dict) -> str | None:
     cmd = alone["call"] if alone else cmd
     if re.search(r"[;&|`$()<>\n\\]", cmd):
         return ("Refused before running: `verify-state.py review-end` runs alone, in literal words: at most a "
-                "`cd <directory> &&` before it and a `> <file> 2>&1` after it, no pipe and no other command. "
-                "The call already reports its own exit status. Nothing was used.")
+                "`cd <directory> &&` before it, a `> <file> 2>&1` after it and `; echo exit=$?` last, no pipe "
+                "and no other command. Nothing was used.")
     try:
         words = shlex.split(cmd)
     except ValueError:

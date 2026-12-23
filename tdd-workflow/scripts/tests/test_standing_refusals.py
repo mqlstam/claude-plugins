@@ -373,6 +373,29 @@ class RepositoryWideTest(Checkouts):
         self.allowed("git push origin HEAD:refs/heads/x")
         self.allowed("HUSKY=0 pnpm install && git push origin HEAD:refs/heads/x")
 
+    def test_a_commit_from_a_hooked_branch_leaves_only_where_the_hook_runs(self):
+        """The primary checkout stands on an old commit without the hook, and the proof pushes of
+        2026-12-22 left from it: husky's wrapper finds no file there and exits 0."""
+        self.hooks_path()
+        old = "HEAD:refs/heads/proof-tests/5101-55b8d916e3"
+        self.allowed(f"git push origin {old}", cwd=self.primary)  # an old branch: no commit of it could skip
+        self.husky(self.lane)
+        git("add", "-f", ".husky/pre-push", cwd=self.lane)
+        git("commit", "-q", "-m", "hook", cwd=self.lane)
+        self.addCleanup(git, "reset", "-q", "--hard", "HEAD~1", cwd=self.lane)
+        for source in ("t3/lane", "+t3/lane"):
+            push = f"git push origin {source}:refs/heads/proof-tests/5101-55b8d916e3"
+            self.refused(push, cwd=self.primary, word="no pre-push hook runs in")
+            self.allowed(push)  # the lane runs it
+        self.refused("python3 /p/scripts/agent-github-token.py run git push origin t3/lane:refs/heads/x",
+                     cwd=self.primary, word="no pre-push hook runs in")
+        for command in (f"git push origin {old}", "git push origin", "git push origin --delete t3/lane",
+                        "git push origin :refs/heads/t3/lane"):
+            self.allowed(command, cwd=self.primary)
+        os.unlink(os.path.join(self.lane, ".husky", "_", "pre-push"))  # no install
+        self.refused("git push -u origin HEAD", word="worktree-deps.sh")
+        self.refused('git push origin "$(cat /s/sha):refs/heads/proof-tests/x"', word="no pre-push hook runs in")
+
     def test_a_mention_is_no_bypass(self):
         for command in ('git commit -m "--no-verify is never used"', "git commit --no-verify-signatures",
                         "git config core.hooksPath", "git -c core.hooksPath=/dev/null status --short",

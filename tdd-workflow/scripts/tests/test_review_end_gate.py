@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -82,7 +83,9 @@ class ReviewEndGateTest(unittest.TestCase):
         for command in (f"cd ~/scratch/checks/s2015-b && {self.ENDS}",
                         f"cd /Users/x/.t3/worktrees/Endoxia/t3-1\n{self.ENDS}",
                         f"{self.ENDS} > /tmp/re.log 2>&1", f"{self.ENDS} 2>&1 >> '/tmp/a b.log'",
-                        f"cd '/tmp/a b'; {self.ENDS} &> re.log"):
+                        f"cd '/tmp/a b'; {self.ENDS} &> re.log",
+                        # 302 of the 656 refused in the 16 days to 2026-12-22 ended like these
+                        f"{self.ENDS}; echo exit=$?", f'cd /tmp && {self.ENDS} > /tmp/re.log 2>&1; echo "exit=$?"'):
             self.assertIsNone(hook(command), command)
 
     def test_a_cd_and_a_file_change_nothing_about_who_may_end_it(self):
@@ -91,11 +94,20 @@ class ReviewEndGateTest(unittest.TestCase):
         self.assertIn("only the correctness-reviewer", hook(f"cd /tmp && {native}", agent_id="b9", agent_type="x"))
 
     def test_nothing_else_runs_with_a_review_end(self):
-        for command in (f"{self.ENDS} | tail -2", f"{self.ENDS} > /tmp/re.log | cat", f"{self.ENDS}; echo exit=$?",
+        for command in (f"{self.ENDS} | tail -2", f"{self.ENDS} > /tmp/re.log | cat", f"{self.ENDS} && echo exit=$?",
+                        f"{self.ENDS}; echo exit=$?; git push", f"{self.ENDS}; echo exit=$(id)", f"{self.ENDS}; echo $HOME",
                         f"cd ~/scratch && rm -rf x && {self.ENDS}", f"rm -rf ~/scratch/v; {self.ENDS}",
                         f'cd "$WT" && {self.ENDS}', f"cd $(pwd) && {self.ENDS}", f"{self.ENDS} > $LOG",
                         f"{self.ENDS} && {self.ENDS}"):
             self.assertIn("runs alone", hook(command) or "", command)
+
+    def test_a_line_of_redirects_is_refused_at_once(self):
+        # Review of 1.29.0: with no blank asked before a redirect, 30 of these took over 32 s, and
+        # a hook past its 30 s deadline refuses nothing, here not the release tag after it either.
+        started = time.monotonic()
+        self.assertIn("runs alone", hook(self.ENDS + ">a2" * 40 + "\ngit push origin deploy-x") or "")
+        self.assertIn("runs alone", hook(self.ENDS + " >a2" * 4000 + "\ngit push origin deploy-x") or "")
+        self.assertLess(time.monotonic() - started, 10)
 
     def test_a_search_for_the_word_is_not_ending_a_review(self):
         # Codex VERIFY finding 7: the plain-command rule refused a read-only search.

@@ -35,7 +35,10 @@ machine are left alone: their sessions keep their own habits.
         -n`, `-c core.hooksPath=`, `commit-tree`) where the checkout has a pre-push
         hook: that hook runs the same checks over every commit a push adds, however the
         commit was made. Where it has none (an older branch, no install), or where the
-        checkout cannot be read, the commit's own hooks are the only ones and stay.
+        checkout cannot be read, the commit's own hooks are the only ones and stay. Such
+        a commit is pushed from a checkout whose hook runs too: git runs the hooks of the
+        checkout a push starts in, and says nothing where there are none, so a push is
+        refused there when what it pushes carries the hook file (`_unchecked_push`).
   * Every other rule applies when the session itself runs in a guarded repository.
 """
 from __future__ import annotations
@@ -46,6 +49,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 from typing import NamedTuple
 
 from shell_text import inert_regions, mask_inert, simple_commands
@@ -605,6 +609,45 @@ def has_pre_push_hook(co: Checkout) -> bool:
     return not husky or os.path.isfile(os.path.join(os.path.dirname(hooks.rstrip("/")), "pre-push"))
 
 
+_PUSH_TAKES = frozenset({"-o", "--push-option", "--repo", "--receive-pack", "--exec"})
+_HOOK_FILE = ".husky/pre-push"
+
+
+def _pushed(args: list[str]) -> list[str]:
+    """What a `git push` pushes, as revisions of its checkout: a refspec's source, or HEAD
+    where the command names none. A deletion pushes nothing."""
+    if "-d" in args or "--delete" in args:
+        return []
+    named, i = [], 0
+    while i < len(args):
+        if not args[i].startswith("-"):
+            named.append(args[i])
+        i += 2 if args[i] in _PUSH_TAKES else 1
+    sources = [spec.lstrip("+").split(":", 1)[0] for spec in named[1:]]
+    return [s for s in sources if s] if sources else ["HEAD"]
+
+
+def _unchecked_push(args: list[str], co: Checkout) -> str | None:
+    """The revision a push from `co` would send past the repository's own pre-push hook: `co`
+    runs none (an older branch, no install), and the pushed tree carries the hook's file, so
+    its commits may have skipped theirs. One that cannot be read here (computed, or made by
+    the same command) is judged by HEAD and by the remote's main branch."""
+    def git(*words: str) -> bool:
+        try:
+            return subprocess.run(["git", "-C", co.root, *words], capture_output=True, timeout=5).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    pushed = _pushed(args)
+    if not pushed or has_pre_push_hook(co):
+        return None
+    for source in pushed:
+        known = git("rev-parse", "--verify", "--quiet", "--end-of-options", source + "^{commit}")
+        for rev in (source,) if known else ("HEAD", "refs/remotes/origin/main"):
+            if git("cat-file", "-e", f"{rev}:{_HOOK_FILE}"):
+                return source
+    return None
+
+
 def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | None:
     if cmd.remote or os.path.basename(cmd.words[0]) != "git":
         return None
@@ -644,6 +687,12 @@ def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | No
 
     if co is None or not co.guarded:
         return None
+    unchecked = _unchecked_push(args, co) if sub == "push" else None
+    if unchecked:
+        return (f"no pre-push hook runs in {co.root}, and what this pushes (`{unchecked}`) comes from a branch "
+                f"that has one: its commits may have skipped their hooks, and nothing here would check them. "
+                f"Push the same commit from a checkout that has `{_HOOK_FILE}` and an install, or make this one "
+                f"so: `bash scripts/worktree-deps.sh` installs, and merging main brings the file")
     if sub == "worktree" and args[:1] and args[0] in ("remove", "rm") and \
             (_long(args[1:], "--force", 3) or "f" in _short_flags(args[1:])):
         return _FORCED_REMOVAL.format(what=f"`git worktree {' '.join(args)}`")
