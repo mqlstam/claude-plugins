@@ -54,6 +54,16 @@
         ]
       },
       {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/run-cached.py\" question-card-guard.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
         "matcher": "mcp__t3-code__delegate_task",
         "hooks": [
           {
