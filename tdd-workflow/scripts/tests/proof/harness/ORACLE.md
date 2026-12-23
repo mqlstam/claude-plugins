@@ -564,7 +564,8 @@ base and the commit whose merge base with the base has the base's tree, with eve
 that commit is covered there; rule 2, a merge whose second parent is under the base and
 whose tree is git's clean merge, with every way its first parent is covered at its merge
 base with the base; rule 3, the same with a READY integration review from the merge's
-tree (conflict markers and all) to the commit's. Rules 2 and 3 count at most 128 two-parent
+tree (conflict markers and all) to the commit's; rule 4, every chain between two other
+trees whose files differ blob for blob as the base's and the commit's do. Rules 2 and 3 count at most 128 two-parent
 commits in the difference from the base, including the merge itself. `oracle.Facts` asks git each fact of the remote's
 commits once. `World.covering` is the one judgment: with no marks, what a withdrawal takes
 (`World.takes`, the union over the judged bases, including only re-reads in the lineage of an actual way);

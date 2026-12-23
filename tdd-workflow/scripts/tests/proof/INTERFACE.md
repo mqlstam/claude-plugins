@@ -153,7 +153,9 @@ Terms the sentence rests on (the product's, not the rule's):
   tree of a commit rule 1 lets a chain start from, and then one way that commit is
   covered, at its own merge base with the base; by rule 2, one way the merge's first
   parent is covered; by rule 3, one integration review of the merge and one way its
-  first parent is covered. Rules 2 and 3 allow at most 128 two-parent commits in the
+  first parent is covered; by rule 4, one read chain between two other trees that differ
+  exactly as the base's tree and the commit's do (the same change, read on another base).
+  Rules 2 and 3 allow at most 128 two-parent commits in the
   commit minus the base, including the merge itself, independent of the route.
   The reviews of a way are the links of its chains (a re-read
   with the review it settled, *Ended*) and its integration reviews. A read chain is
@@ -595,7 +597,8 @@ the rule imports nothing from the harness and catches them by class name
 Answers:
 
 ```python
-covers   -> {"covered": bool, "how": "reviewed" | "clean merge of main" | "reviewed integration" | None,
+covers   -> {"covered": bool, "how": "reviewed" | "clean merge of main" | "reviewed integration" |
+                    "same change reviewed" | None,
              "receipts": [ids the judgement used], "reason": str, "holds": [...]}
 publish  -> {"outcome": "published" | "ungoverned" | "refused" | "withdrawn" | "held" | "pending" | "unconfirmed"
                         | "unread" | "busy",

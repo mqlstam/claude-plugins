@@ -702,9 +702,9 @@ class _Sandbox:
             raise self._unanswered(f"{path} in tree {tree_oid[:12]}", res)
         return next((rec.split("\t", 1)[0] for rec in res.stdout.split("\0") if rec.endswith("\t" + path)), None)
 
-    def holding(self, trees: list[str], wanted: list[tuple[str, str]]) -> list[str]:
-        """The trees this clone holds in which every (path, blob id) of `wanted` is so, asked in
-        one call: a quick "no" for most, never the judgement."""
+    def holding(self, trees: list[str], wanted: list[tuple[str, str | None]]) -> list[str]:
+        """The trees this clone holds in which every (path, blob id) of `wanted` is so (None: no
+        such path), asked in one call: a quick "no" for most, never the judgement."""
         if not trees:
             return []
         lines = [line for tree in trees for line in (tree, *(f"{tree}:{path}" for path, _oid in wanted))]
@@ -716,7 +716,10 @@ class _Sandbox:
         return [
             tree for k, tree in enumerate(trees)
             if answers[k * step] == tree
-            and all(answers[k * step + 1 + n] == oid for n, (_path, oid) in enumerate(wanted))
+            and all(
+                answer.endswith(" missing") if oid is None else answer == oid
+                for (_path, oid), answer in zip(wanted, answers[k * step + 1:(k + 1) * step])
+            )
         ]
 
     def ls_tree_entries(self, tree_oid: str) -> dict[str, tuple[str, str]]:
@@ -1795,14 +1798,22 @@ def _same_change_chains(
         return chains
     # Most reviews are ruled out by a few of the files, each asked by its blob in one call.
     blobs = [(path, entry) for path, entry in change.items() if "\n" not in path and GITLINK_MODE not in entry[:2]]
-    came = [(path, e[3]) for path, e in blobs if e[1] != NO_MODE][:3]
-    was = [(path, e[2]) for path, e in blobs if e[0] != NO_MODE][:3]
+    came = [(path, e[3] if e[1] != NO_MODE else None) for path, e in blobs[:8]]
+    was = [(path, e[2] if e[0] != NO_MODE else None) for path, e in blobs[:8]]
     links = [r for r in receipts.values() if r.kind in ("full", "delta") and r.base is not None and not r.withdrawn]
     ends = sandbox.holding(_dedup_preserve([r.tree for r in links if r.verdict == "READY"]), came)
     starts = sandbox.holding(_dedup_preserve([str(r.base) for r in links]), was) if ends else []
+    read_from: dict[str, set[str]] = {}
+    for r in links:
+        read_from.setdefault(r.tree, set()).add(str(r.base))
     for end in ends:
+        # Only a tree some links lead from to this end can start a chain: thousands of pairs else.
+        leads, back = {end}, [end]
+        while back:
+            back.extend(new := read_from.get(back.pop(), set()) - leads)
+            leads |= new
         for start in starts:
-            if (start, end) == (base_tree, commit_tree) or not find_chain(start, end):
+            if start not in leads or (start, end) == (base_tree, commit_tree) or not find_chain(start, end):
                 continue
             try:
                 if sandbox.changes(start, end) != change:
