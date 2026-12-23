@@ -84,6 +84,15 @@ class PrimaryCheckoutTest(Checkouts):
     """The owner's decision of 2026-12-12: git's own refusals protect the lanes; only
     the primary checkout's HEAD and files, and a forced worktree removal, are refused."""
 
+    def test_a_fetch_that_can_delete_a_shared_reference_names_the_whole_source(self):
+        for command in ("git fetch origin main:refs/remotes/origin/main", "git fetch -q origin +main:refs/remotes/origin/main t3/x"):
+            self.refused(command, word="refs/heads/main:refs/remotes/origin/main")
+        for command in ("git fetch origin main", "git fetch origin refs/heads/main:refs/remotes/origin/main",
+                        "git fetch origin +refs/heads/*:refs/remotes/origin/*", "git fetch --no-prune origin main:refs/remotes/origin/main",
+                        "git fetch origin main:refs/lane/main"):
+            self.allowed(command)
+        self.allowed("git fetch origin main:refs/remotes/origin/main", cwd=self.clone)
+
     def test_the_checkouts_are_read_from_git_files(self):
         r = sr.Resolver(GUARDED)
         lane, own, clone, primary = (r.checkout(p) for p in (self.lane, self.own, self.clone, self.primary))

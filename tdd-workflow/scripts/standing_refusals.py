@@ -29,6 +29,8 @@ machine are left alone: their sessions keep their own habits.
         working tree).
       - Anywhere in a guarded repository: removing a worktree past git's refusal
         (`git worktree remove --force`, or `rm -r` of a worktree's directory).
+      - A fetch from a short branch name into `refs/remotes/` (`_pruned_target`): git then
+        deletes the reference every worktree shares.
       - A hook bypass on what is pushed: `git push` past its hooks (`--no-verify`,
         `-c core.hooksPath=`, `HUSKY=0`) and setting core.hooksPath, which switches the
         push's hook off for good. A commit may skip its hooks (`--no-verify`, `commit
@@ -648,6 +650,18 @@ def _unchecked_push(args: list[str], co: Checkout) -> str | None:
     return None
 
 
+def _pruned_target(args: list[str]) -> tuple[str, str] | None:
+    """(source, target) of a fetch that writes `refs/remotes/…` from a branch's short name. git 2.53.0 with
+    `fetch.prune` deletes that target when it is up to date; origin/main went twice on 2026-12-23."""
+    if "--no-prune" in args:
+        return None
+    for arg in args:
+        source, colon, target = arg.partition(":")
+        if colon and target.startswith("refs/remotes/") and not re.match(r"\+?(?:refs/|[0-9a-f]{40}$|$)", source):
+            return source, target
+    return None
+
+
 def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | None:
     if cmd.remote or os.path.basename(cmd.words[0]) != "git":
         return None
@@ -687,6 +701,12 @@ def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | No
 
     if co is None or not co.guarded:
         return None
+    if sub == "fetch" and not _is_scratch(co.primary) and (lost := _pruned_target(args)):
+        source, target = lost
+        return (f"`git fetch … {source}:{target}` can delete `{target}`, which every worktree here reads: with "
+                f"`fetch.prune` on, git takes the target of a short branch name for one that is gone from the "
+                f"remote. Use `git fetch origin {source.lstrip('+')}`, or write the source out: "
+                f"`refs/heads/{source.lstrip('+')}:{target}`")
     unchecked = _unchecked_push(args, co) if sub == "push" else None
     if unchecked:
         return (f"no pre-push hook runs in {co.root}, and what this pushes (`{unchecked}`) comes from a branch "
