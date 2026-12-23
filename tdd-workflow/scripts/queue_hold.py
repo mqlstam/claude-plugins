@@ -8,8 +8,8 @@
     python3 queue_hold.py clear  --repo owner/name [--from <thread id>]
 
 `closed`: nobody queues. `holder`: only the holder's thread does. The holder also receives the
-pull requests of the lanes that may not queue. `set` names the calling T3 thread unless told
-otherwise. Dequeuing is always free, and a hold leaves alone what is queued already.
+pull requests of the lanes that may not queue. A first `set` names the calling T3 thread unless
+told otherwise, and a later one keeps the holder. `extend` never brings the end nearer. Dequeuing is always free, and a hold leaves alone what is queued already.
 
 `show` exits 0 when this thread may queue, 3 when it may not (its last line says what to do
 instead), 2 when GitHub did not say. The other commands exit 0 when done, 1 when refused, 2 when
@@ -186,11 +186,16 @@ def run(args: argparse.Namespace, gh: Gh = _gh, now: float | None = None) -> tup
     if args.cmd == "extend":
         if not held:
             return 1, "nothing changed: there is no hold to extend; `set` makes one"
-        new = held._replace(until=until)
+        new = held._replace(until=max(until, held.until))  # `set` is what shortens one
     else:
         if bool(args.holder) != bool(args.environment):
             return 1, "nothing changed: --holder and --environment go together"
-        thread, environment = args.holder or me, args.environment or _this_environment()
+        if args.holder:
+            thread, environment = args.holder, args.environment
+        elif held and not args.taken_from:  # another mode or end leaves the hold with its holder
+            thread, environment = held.thread, held.environment
+        else:
+            thread, environment = me, _this_environment()
         if not thread or not environment:
             return 1, "nothing changed: this is no T3 thread; name the holder with --holder and --environment"
         new = Hold(args.mode, thread, environment, args.reason, until, me or thread)

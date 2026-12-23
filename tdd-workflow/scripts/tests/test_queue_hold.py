@@ -121,6 +121,14 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(self.run_as(LANE, f"set --mode holder --for 1h --reason mine --from {HOLDER}")[0], 0)
         self.assertEqual(queue_hold.parse(self.value).thread, LANE)
 
+    def test_the_thread_that_set_a_hold_for_another_changes_its_mode_and_not_its_holder(self):
+        self.run_as(LANE, f"set --mode closed --for 5h --reason release --holder {HOLDER} --environment mac")
+        self.run_as(LANE, "set --mode holder --for 5h --reason release")
+        until = queue_hold.parse(self.value).until
+        self.run_as(HOLDER, "extend --for 1h")
+        kept = queue_hold.parse(self.value)
+        self.assertEqual((kept.mode, kept.thread, kept.until), ("holder", HOLDER, until))
+
     def test_show_says_who_may_queue_and_warns_before_the_end(self):
         self.run_as(HOLDER, "set --mode holder --for 1h --reason release")
         self.assertEqual(self.run_as(LANE, "show")[0], 3)

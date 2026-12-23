@@ -77,9 +77,9 @@ approved SHA. Otherwise run `publish <SHA>` again for that exact approved head a
 require a fresh matching merge line before settling. No merge line: the PR does not go
 into the default branch, or its head is another commit; report that and stop.
 With `queue=yes`, first ask whether this thread may queue:
-`$S/queue_hold.py show --repo <repo>`. Exit 0: go on. Exit 3: another thread holds the queue.
-Send its holder the PR number and `<SHA>` as the last line says and end the turn: that
-hand-over is the end of this landing, so report `handed over` with the holder's thread. The
+`$S/queue_hold.py show --repo <repo>`. Exit 0: go on. Exit 3: it may not, and the last line
+says why. Where another thread holds the queue, send that holder the PR number and `<SHA>`
+as the line says and end the turn: that hand-over is the end of this landing, so report `handed over` with the holder's thread. The
 holder integrates, checks and queues it. A merge refused later because the queue was held
 since ends the same way. Exit 2: run it once more, then report and queue nothing.
 1. Once per landing, when `publish` printed `queue=yes` and the approval is not only a
