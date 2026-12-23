@@ -330,6 +330,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from shell_text import inert_regions, mask_inert, simple_commands  # noqa: E402
 import agent_app  # noqa: E402
 import push_refs  # noqa: E402
+import queued_repos  # noqa: E402
 
 ACTION_CLASSES = ("merge", "push-main", "deploy-tag", "dispatch", "dispatch-staging")
 
@@ -2283,6 +2284,26 @@ class World:
         """The repository a push destination names (shared with the scope)."""
         return remote_slug(directory, remote, self._git)
 
+    def queue_problem(self, slug: str | None, directory: str, remote: str | None) -> str | None:
+        """Why a merge (`remote` None) or a push to main may not land now: its repository
+        needs a merge queue and GitHub names none, or did not say."""
+        slug = _repo_path(slug) or (self.remote_slug(directory, remote) if remote else self.repo_slug(directory))
+        if not queued_repos.requires_queue(slug):
+            return None
+        if not slug:
+            return "the repository this lands in cannot be told, so neither can its merge queue; name it (`-R owner/name`)"
+        out = self._call(["gh", "api", f"repos/{slug}/rules/branches/main?per_page=100"])
+        try:
+            rules = json.loads(out[1]) if out and out[0] == 0 else None
+        except ValueError:
+            rules = None
+        if not isinstance(rules, list):
+            return (f"whether {slug} still has its merge queue could not be read from GitHub (its request limit "
+                    "may be spent), and without one nothing proves what lands; run it again when GitHub answers")
+        if any(isinstance(r, dict) and r.get("type") == "merge_queue" for r in rules):
+            return None
+        return queued_repos.gone(slug, "main")
+
     def pr_state(self, ref: str, repo: str | None) -> PrState | None:
         path = _repo_path(repo)
         if path is None:
@@ -3292,6 +3313,13 @@ def decide_bash(payload: dict, resolver: SkillResolver, read=build_ledger,
                 f"skill of the repository declares tag pushes) one tag pushed by its literal name, "
                 f"never `--tags`. Nothing was used.")
     world = world or World()
+    # Whatever approves it: a merge or a push to main that no queue would prove is not made.
+    targets = [(m["slug"], m["dir"], None) for m in details.get("merges", [])] + [
+        (None, d, r or "origin") for d, r in zip(details.get("push_dirs", []), details.get("push_remotes", []))]
+    for slug, directory, remote in targets:
+        why = world.queue_problem(slug, _first_dir(directory), remote)
+        if why:
+            return f"Refused before running: {why}. Nothing was used."
     if classes <= world.standing_actions(resolver):
         return None
     missing: list[str] = []

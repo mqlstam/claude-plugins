@@ -65,6 +65,9 @@ class FakeWorld(gate.World):
         self._run_info = run_info or no_github
         self.asked = []
 
+    def queue_problem(self, slug, directory, remote):
+        return None  # the queue is there; one that is gone is test_queue_gone.py's
+
     @staticmethod
     def _no_subprocess(*_a, **_k):
         raise AssertionError("FakeWorld ran a subprocess")

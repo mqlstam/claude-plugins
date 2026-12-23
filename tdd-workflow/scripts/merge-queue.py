@@ -5,7 +5,8 @@
         Exit 0, `merge_queue=required branch=<B>`: the branch's active rules include a
         `merge_queue` rule (REST `GET /repos/{o}/{r}/rules/branches/{B}`), so a PR lands
         by `gh pr merge`, which then adds it to the queue, and a push to it is refused.
-        Exit 1, `merge_queue=none branch=<B>`: land directly, as before.
+        Exit 1, `merge_queue=none branch=<B>`: land directly, as before. Exit 2,
+        `merge_queue=gone`: a repository declared to need a queue has none; stop.
         Exit 2: GitHub could not be read. The skills STOP and report: a guess of
         "direct" in a queue repo pushes into a refusal, a guess of "queue" in a direct
         repo waits for a queue that never merges.
@@ -84,6 +85,8 @@ import subprocess
 import sys
 import time
 from datetime import datetime
+
+import queued_repos
 
 # One slice of a background queue wait: 28 min fits under the harness's 30-min default
 # background command timeout and above the 23.7-min measured queue median (landing-v2 §12).
@@ -215,6 +218,8 @@ def mode(repo: str, branch: str | None) -> tuple[int, str]:
                    "read; STOP and report, never guess the path")
     if any(isinstance(r, dict) and r.get("type") == "merge_queue" for r in rules):
         return 0, f"merge_queue=required branch={branch} repo={slug}"
+    if queued_repos.requires_queue(slug):
+        return 2, f"merge_queue=gone branch={branch} repo={slug}: {queued_repos.gone(slug, branch)}"
     return 1, f"merge_queue=none branch={branch} repo={slug}"
 
 

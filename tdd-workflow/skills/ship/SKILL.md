@@ -27,6 +27,8 @@ Exit 6 (`verdict=ungoverned`): the review holds, but nothing gates this reposito
 default branch has no merge queue, or someone may bypass it by pushing directly), so no
 status was posted. Land with the merge line it printed and say in the report that the
 landing was not gated, with the line `publish` printed about it.
+Exit 10 (`queue=gone`): this repository lands only through its merge queue, and GitHub
+names none now. STOP: merge nothing, by no other route, and report the line it printed.
 Exit 7 (`verdict=held`): a `withdraw` in this clone stopped before it could judge its
 commit whole, and this commit's cover needs a review it holds. Every answer's first line
 names the hold and its cure: do exactly that (fetch the history, run that `withdraw` again,

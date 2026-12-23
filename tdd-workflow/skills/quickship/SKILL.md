@@ -33,7 +33,8 @@ production (`/promote`, `/release`, `/hotfix`) need their own approval.
    `1` `merge_queue=none` → push to main (step 7). `0` `merge_queue=required` →
    GitHub refuses every push to main (`GH013 … Changes must be made through the
    merge queue`), so step 7 lands through a PR instead. `2` → GitHub could not be
-   read: report it and STOP, never guess.
+   read, or the queue this repository needs is gone (`merge_queue=gone`): report it and
+   STOP, never guess and never push to main instead.
 2. **VERIFY before changing HEAD.** Complete VERIFY first so a reviewer's READY receipt
    covers the current contents (`review-start --full` or `--delta`, then the reviewer's
    `review-end`).
