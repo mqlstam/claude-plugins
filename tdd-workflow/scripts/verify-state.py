@@ -662,7 +662,10 @@ def reviewer_here(request: dict, caller: str | None) -> tuple[str | None, str | 
             "correctness-reviewer subagent with `--reviewer native`)"
         )
     if not reader or not author or caller is None:
-        return None, "who read is not known here: name the run with `--reviewer <identity>`, as the brief gives it"
+        return None, (
+            "who read is not known here: name the run that read, "
+            "`--reviewer attested:<provider>:<model>:<clientRequestId>`"
+        )
     task = re.sub(r"[^\w.@/+-]", "-", unquote(caller).rsplit(":", 1)[-1])
     return f"{reader}:{task}", None
 

@@ -1818,8 +1818,9 @@ def _same_change_chains(
             try:
                 if sandbox.changes(start, end) != change:
                     continue
+                # Only the reviews between the two trees can be in the chain.
                 differs = {
-                    path for r in receipts.values() for path in r.read
+                    path for path in {p for r in links if r.tree in leads for p in r.read}
                     if sandbox.entry(end, path) != sandbox.entry(commit_tree, path)
                 }
             except Unanswered:

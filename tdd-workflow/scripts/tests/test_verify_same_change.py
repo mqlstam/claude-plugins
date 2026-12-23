@@ -148,7 +148,7 @@ class SameChange(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("this conversation started the review, so it is its author", said)
         code, said = self.run_it("review-end", rid, "READY", thread=None)
-        self.assertIn("name the run with `--reviewer <identity>`", said)
+        self.assertIn("`--reviewer attested:<provider>:<model>:<clientRequestId>`", said)
         (self.repo.parent / "read.txt").write_text("no/such.file\n")
         code, said = self.run_it("review-end", rid, "READY", "--read-list", str(self.repo.parent / "read.txt"), thread="reader")
         self.assertEqual(code, 1)
