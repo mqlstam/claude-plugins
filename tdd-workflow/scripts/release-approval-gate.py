@@ -2128,6 +2128,7 @@ _SHORT_PUSH_OPTIONS = re.compile(r"-[quvn]+")
 _MAIN_SET = frozenset(_MAIN_BRANCHES)
 UNKNOWN_BRANCH = "\0"  # a branch only the shell or git knows
 _GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
+_REBASE_VALUE_OPTIONS = {"--onto", "-X", "--strategy-option", "-s", "--strategy", "-x", "--exec"}
 _MAKE_BRANCH = {"-c", "-C", "-b", "-B", "--create", "--force-create", "--orphan"}
 
 
@@ -2150,6 +2151,8 @@ def _lands_on(sub: str, args: list[str]) -> str | None:
         if sub == "checkout" and (len(names) > 1 or not names or "." in names):
             return None  # paths, of one commit or of the index
         name = names[0] if len(names) == 1 else UNKNOWN_BRANCH
+        if name in ("HEAD", "@"):
+            return None
         if any(a in ("-t", "--track", "--track=direct") for a in args):
             name = name.partition("/")[2] or UNKNOWN_BRANCH  # `-t origin/x` makes `x`
         return UNKNOWN_BRANCH if COMPUTED in name or name.startswith(("-", "@")) else name.removeprefix("refs/heads/")
@@ -2159,10 +2162,16 @@ def _lands_on(sub: str, args: list[str]) -> str | None:
     if sub == "branch" and any(re.match(r"-[mM]|--move", a) for a in args):
         return names[-1] if names and COMPUTED not in names[-1] else UNKNOWN_BRANCH
     if sub == "rebase":
-        names = [n for n in names if args[max(args.index(n) - 1, 0)] != "--onto"]
+        names = [a for k, a in enumerate(args) if not a.startswith("-") and args[max(k - 1, 0)] not in _REBASE_VALUE_OPTIONS]
     if sub == "rebase" and len(names) > 1:
         return names[-1] if COMPUTED not in names[-1] else UNKNOWN_BRANCH
     return None
+
+
+def _is_branch(directory: str, name: str) -> bool:
+    """Whether the checkout has a branch `name`, its own or one of a remote that git would follow."""
+    return not _unresolved(directory) and bool(_git_out(
+        ["git", "-C", directory, "for-each-ref", "--count=1", f"refs/heads/{name}", f"refs/remotes/*/{name}"]))
 
 
 def _head_branches(cmd: str, commands: list[tuple[int, int, str]], masked: str, start: int, here: str,
@@ -2192,7 +2201,7 @@ def _head_branches(cmd: str, commands: list[tuple[int, int, str]], masked: str, 
         at = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] in ("git", COMPUTED)), None)
         if at is None:
             continue
-        plain = words[at] == "git" and all(w in _SHELL_KEYWORDS for w in words[:at])
+        plain = words[at] == "git" and all(w in _SHELL_KEYWORDS and w != "!" for w in words[:at])
         i = at + 1
         while i < len(words) and words[i].startswith("-"):
             plain = plain and words[i] not in ("-C", "--git-dir", "--work-tree") and "=" not in words[i]
@@ -2202,10 +2211,9 @@ def _head_branches(cmd: str, commands: list[tuple[int, int, str]], masked: str, 
         lands = _lands_on(words[i], words[i + 1:])
         if lands is None:
             continue
-        # `git checkout <name>` may restore a file of that name and stay where it is.
-        path = words[i] == "checkout" and lands in words[i + 1:] and not _MAKE_BRANCH & {w[:2] for w in words[i + 1:]} and (
-            "." in lands or _unresolved(here) or os.path.exists(os.path.join(here, lands)))
-        moves = words[i] in ("checkout", "switch") and lands != UNKNOWN_BRANCH and not path
+        # `git checkout <name>` restores a file of that name where no branch has it, and stays.
+        named = words[i] == "checkout" and lands in words[i + 1:] and not _MAKE_BRANCH & {w[:2] for w in words[i + 1:]}
+        moves = words[i] in ("checkout", "switch") and lands != UNKNOWN_BRANCH and not (named and not _is_branch(here, lands))
         now = {lands} if moves and plain and sure[k] else now | {lands}
         stood |= now
         if lands == UNKNOWN_BRANCH:

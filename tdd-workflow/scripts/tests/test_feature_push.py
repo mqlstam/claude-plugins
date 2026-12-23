@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -77,17 +78,22 @@ class FeaturePushTest(unittest.TestCase):
         self.assertEqual(verdict("git switch main; git switch -c t3/n; git push origin HEAD"), "push-main")
         # What stays on main after a move there, or may go back to it, is no move away.
         for stays in ("git merge t3/x && git branch -d t3/x", "git branch --show-current", "git checkout t3/x -- f", "git rebase origin/main",
-                      "git worktree remove ../x", "git commit -m 'switch'", "git switch -c t3/n && git switch -", "git switch -c main2 || true", "git checkout README.md", "git branch -m a b"):
+                      "git worktree remove ../x", "git commit -m 'switch'", "git switch -c t3/n && git switch -", "git switch -c main2 || true", "git checkout README.md", "git checkout Dockerfile", "git checkout -f HEAD",
+                      "git checkout HEAD", "git branch -m a b", "git rebase -X ours t3/x"):
             self.assertEqual(verdict(f"git checkout main && {stays} && git push origin HEAD > ~/p.log 2>&1"), "push-main", stays)
         for goes in ("main -q", "main 2>/dev/null", "main > /dev/null", "main --quiet", "main --", "-q main 2>&1 | tail -1;", "-f 'main'", "-t origin/main"):
             line = f"git checkout {goes} && git merge t3/x && git push origin HEAD > ~/p.log 2>&1".replace("; &&", ";")
             self.assertEqual(verdict(line), "push-main", line)
+        self.assertIsNone(verdict("git rebase -X theirs main && git push --force-with-lease origin HEAD"))
+        self.assertEqual(verdict("git merge t3/x && git checkout -f HEAD && git push origin HEAD", branch="main"), "push-main")
+        self.assertIsNotNone(verdict("git merge t3/x && ! git switch t3/none && git push origin HEAD", branch="main"))
         for cmd in ('git switch "$B" && git push origin HEAD', "git switch - && git push origin HEAD"):
             self.assertEqual(verdict(cmd), "refused", cmd)
         self.assertIsNone(verdict('git switch -c "$B" origin/main && git push -u origin HEAD > "$LOG" 2>&1'))
         for leaves in ("git checkout t3/x", "git switch t3/x 2>&1", "git switch --create t3/n", "git checkout --quiet -b t3/n", "git switch -c 't3/n'",
                        "git switch -qc t3/n origin/main && git branch --show-current", "git checkout -b t3/n -- && git rebase --onto main t3/o"):
-            self.assertIsNone(verdict(f"git checkout main && git pull -q && {leaves} && git push -u origin HEAD > ~/p.log"), leaves)
+            with unittest.mock.patch.object(gate, "_is_branch", lambda _d, name: name == "t3/x"):
+                self.assertIsNone(verdict(f"git checkout main && git pull -q && {leaves} && git push -u origin HEAD > ~/p.log"), leaves)
         self.assertIsNotNone(verdict("git \\\n switch main && git merge t3/x && git push origin HEAD > ~/p.log"))
         self.assertIsNone(verdict("git switch main && git pull && git switch -c t3/n && git push -u origin HEAD"))
         self.assertIsNone(verdict("git checkout -b t3/n && git push -u origin HEAD && git checkout main"))
