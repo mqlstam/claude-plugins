@@ -757,7 +757,7 @@ class HoldIsNeverSilentTest(unittest.TestCase):
             env = {**os.environ}
             # A detached HEAD: adopt-squash refuses before it would ask GitHub for anything.
             hgit(w.dev, "update-ref", "--no-deref", "HEAD", h)
-            for command in (["review-end", "0123456789abcdef", "READY", "--reviewer", "native"],
+            for command in (["review-end", "0123456789abcdef", "READY", "--reviewer", "native", "--read-list", "none"],
                             ["adopt-squash", "--repo", "o/r"]):
                 run = subprocess.run([sys.executable, str(SCRIPT), *command], cwd=w.dev,
                                      capture_output=True, text=True, env=env)

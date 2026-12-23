@@ -853,7 +853,7 @@ MUTATIONS.update({
          'every=every)',
          '_covers_at(sandbox, receipts, anc_commit, anc_mb, memo, in_progress, chain_cache, '
          'every=False)'),
-        ('_covers_at(sandbox, receipts, p1, p1_mb, memo, in_progress, chain_cache, every=every)',
+        ('_covers_at(sandbox, receipts, p1, p1_mb, memo, in_progress, chain_cache, every=every, findings=findings)',
          '_covers_at(sandbox, receipts, p1, p1_mb, memo, in_progress, chain_cache, every=False)'),
     ],
     # The read of 01973fa (R1, S1): a link of a way follows only the review it names; the
@@ -932,13 +932,13 @@ MUTATIONS.update({
          '                _ROUTE[1] += 1\n'),
         ('                    cov_p1 = under(\n'
          '                        _covers_at(sandbox, receipts, p1, p1_mb, memo, in_progress, '
-         'chain_cache, every=every)\n'
+         'chain_cache, every=every, findings=findings)\n'
          '                    )\n',
          '                    _ROUTE[0] += 1\n'
          '                    try:\n'
          '                        cov_p1 = under(\n'
          '                            _covers_at(sandbox, receipts, p1, p1_mb, memo, in_progress, '
-         'chain_cache, every=every)\n'
+         'chain_cache, every=every, findings=findings)\n'
          '                        )\n'
          '                    finally:\n'
          '                        _ROUTE[0] -= 1\n'),
@@ -970,13 +970,13 @@ MUTATIONS.update({
          '                _ROUTE[1] += 1\n'),
         ('                    cov_p1 = under(\n'
          '                        _covers_at(sandbox, receipts, p1, p1_mb, memo, in_progress, '
-         'chain_cache, every=every)\n'
+         'chain_cache, every=every, findings=findings)\n'
          '                    )\n',
          '                    _ROUTE[0] += 1\n'
          '                    try:\n'
          '                        cov_p1 = under(\n'
          '                            _covers_at(sandbox, receipts, p1, p1_mb, memo, in_progress, '
-         'chain_cache, every=every)\n'
+         'chain_cache, every=every, findings=findings)\n'
          '                        )\n'
          '                    finally:\n'
          '                        _ROUTE[0] -= 1\n'),
@@ -1338,7 +1338,18 @@ UNIT_WORDS = {
     "keeps-stop": "names no question the cure met",
 }
 
+MUTATIONS.update({
+    # The rule until 1.31.0: a READY covers its change whatever a later review of it found.
+    "finding-ignored": [
+        ('    settled = {\n        link\n        for r in receipts.values() if r.verdict == "READY"\n',
+         '    return []\n    settled = {\n        link\n        for r in receipts.values() if r.verdict == "READY"\n'),
+    ],
+})
+
+
 WITNESSES = {
+    "finding-ignored": (("found-after-ready", "finding"), ("found-after-ready-same", "finding"),
+                        ("found-after-ready-merge", "finding")),
     "tree-binds": ((0, "claim"),),
     # The stale base is the base the success names: the gate would refuse its landing,
     # so its red is the name, no longer the claim (since the base binding of a0ffcc6).

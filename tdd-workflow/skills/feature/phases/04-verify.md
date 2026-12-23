@@ -201,7 +201,9 @@ there is yours to weigh and buys no round.
   ...). Keep the reason for the summary and for the next round. When the review
   ended NEEDS_FIX and you change nothing, `review-start --delta` starts a re-reading
   of the same paths: give the reviewer your reason for each rejected finding, and its
-  verdict decides.
+  verdict decides. Nothing else clears a NEEDS_FIX on an unchanged change: not an earlier
+  READY, not a fresh full review, not a rebase. `publish` refuses until the re-read ends
+  READY, and names it.
 - **Style, naming, structure or speculation:** do not act on it. Hold or block only
   for a failing run at this head or a fault a user would hit.
 
@@ -230,7 +232,7 @@ production-code change.
     file that was read: the merge queue judges the merged result.
   - **A rebase, a squash or a new base** keeps it when the commit changes exactly the files
     that were reviewed, each with the same contents and the same mode before and after,
-    and every other file the review recorded as read (`review-end --read-list`) still has
+    and every other file the reader named as read (`review-end --read-list`) still has
     the contents the reader saw. It is judged by content, never by commit. A file main
     changed, renamed or removed, a changed mode, a generated file made again, or contents
     that cannot be read here end the verdict.

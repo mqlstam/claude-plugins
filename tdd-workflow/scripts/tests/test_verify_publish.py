@@ -581,12 +581,12 @@ class NamedTestsSection11Test(unittest.TestCase):
             self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
             rid = _re.search(r"review (\w+)", started.stdout).group(1)
 
-            bad = run_cli(root, "review-end", rid, "READY", "--reviewer", "attested:codex")
+            bad = run_cli(root, "review-end", rid, "READY", "--reviewer", "attested:codex", "--read-list", "none")
             self.assertEqual(bad.returncode, 1)
             for provider in ("codex", "claude", "gemini", "openai", "anthropic"):
                 self.assertNotIn(provider, bad.stdout.lower(), bad.stdout)
 
-            ok = run_cli(root, "review-end", rid, "READY", "--reviewer", unknown_reader)
+            ok = run_cli(root, "review-end", rid, "READY", "--reviewer", unknown_reader, "--read-list", "none")
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
             common = Path(os.path.realpath(hgit(root, "rev-parse", "--path-format=absolute", "--git-common-dir")))
             receipt = json.loads((common / "verify-reviews" / f"{rid}.receipt.json").read_text())

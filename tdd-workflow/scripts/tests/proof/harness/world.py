@@ -1264,6 +1264,10 @@ class World:
                     if why:
                         self.red(f"published status description {why}: "
                                  + repr(status["description"]), "report")
+                finding = self.finding(repo, head)
+                if finding:
+                    self.red(f"publish {head[:10]} published a change that review {finding.id} of "
+                             "this clone ended NEEDS_FIX on, and no READY re-read settled", "finding")
                 self.mark("published")
                 self.published[head] = status
                 self.check("at publication", fresh=head)
@@ -1287,8 +1291,19 @@ class World:
         if not base or not removed:
             return False
         ways = self.ways_of(self.place(repo))
-        return (ways.at(head, base, ways.mask(prior))[0]
-                and not ways.at(head, base, ways.mask(set(prior) | set(removed)))[0])
+        return (ways.at(head, base, ways.mask(prior), findings=False)[0]
+                and not ways.at(head, base, ways.mask(set(prior) | set(removed)),
+                                findings=False)[0])
+
+    def finding(self, repo, head, base=None, marks=None):
+        """Section 1, Ended: the open NEEDS_FIX of this place on what `head` changes over its
+        base, or None."""
+        base = base or self.one_base(head)
+        if base is None:
+            return None
+        ways = self.ways_of(self.place(repo))
+        change = ways.differences(self.facts.blobs(base), self.facts.blobs(head))
+        return ways.finding_on(change, ways.mask(self.markers(repo) | self.held(repo)))
 
     def based_and_governed(self, repo, head, answer, events, actor, observed):
         """Section 1, Names a base and Governed, for one call of `publish`: every success it
@@ -1391,6 +1406,8 @@ class World:
         if len(options) != 2 or options[0] != "--delta" or options[1].startswith("--"):
             return None
         rid = options[1]
+        if rid == getattr(self.finding(repo, head), "id", None):
+            return None  # the re-read of the open finding on its change
         place = self.place(repo)
         marks = self.markers(repo)
         here = [r for r in self.reviews.values()
@@ -1440,7 +1457,13 @@ class World:
             self.review(head, start=options[2], repo=repo)
         elif options[:1] == ["--delta"] and len(options) == 2 and options[1] in self.reviews:
             link = self.reviews[options[1]]
-            self.review(head, after=link.id, reread=link.tree == tree(clone, head), repo=repo)
+            finding = self.finding(repo, head)
+            if finding and finding.id == link.id and link.tree != tree(clone, head):
+                # The same change on another base: review-start shows the finding's own trees.
+                shown = json.loads((review_dir(self.home[repo]) / f"{link.id}.json").read_text())
+                self.review(shown["head"], after=link.id, reread=True, repo=repo)
+            else:
+                self.review(head, after=link.id, reread=link.tree == tree(clone, head), repo=repo)
         elif options == ["--integration"] and len(
                 git(clone, "rev-list", "--parents", "-1", head).split()) == 3:
             self.review(head, integration=next(reversed(self.reviews), "none"), repo=repo,
@@ -1628,9 +1651,9 @@ class World:
                 live_whole=whole(ways.mask(set(marks) | set(held))),
                 whole=whole(ways.mask(marks)),
                 marks_way=ways.at(head, base, ways.mask(marks), can_merge=merges,
-                                  can_visit=visit)[0],
+                                  can_visit=visit, findings=False)[0],
                 free_way=ways.at(head, base, ways.mask(()), can_merge=merges,
-                                 can_visit=visit)[0],
+                                 can_visit=visit, findings=False)[0],
                 free_whole=whole(ways.mask(())))
 
     def covers_here(self, repo, head, base, gone):
@@ -1804,8 +1827,17 @@ class World:
             kinds.add(self.rewritten[head])
         if self.needs_held(repo, head):
             kinds.add("held")
+        if self.closed_by_finding(repo, head):
+            kinds.add("open-finding")
         assert kinds <= KINDS, kinds
         return kinds
+
+    def closed_by_finding(self, repo, head):
+        """Covered by its evidence here, and not with the open findings of this place."""
+        base = self.one_base(head)
+        marks = self.markers(repo) | self.held(repo)
+        return (base is not None and self.covering(repo, head, base, marks, findings=False)[0]
+                and not self.covering(repo, head, base, marks)[0])
 
     def off_base(self, head):
         """Section 1, What is refused: the reviews made against a main the head is no longer
@@ -2233,7 +2265,7 @@ class World:
                                    self.kinds, self.facts)
         return self.built[key]
 
-    def covering(self, repo, commit, base, marks=()):
+    def covering(self, repo, commit, base, marks=(), findings=True):
         """Section 1, Withdrawn (b): whether the commit is covered at `base` with `marks`
         marked, and the reviews of every way, by this place's reviews (`repo`), as `covers`
         reads them; or, with `repo` None, by every review of the world wherever it was made
@@ -2243,7 +2275,7 @@ class World:
         open head, which a withdrawal fails where it is covered without what was withdrawn
         and not with it."""
         ways = self.ways_of(None if repo is None else self.place(repo))
-        held, mask = ways.at(commit, base, ways.mask(marks))
+        held, mask = ways.at(commit, base, ways.mask(marks), findings=findings)
         return held, ways.ids(mask) if held else set()
 
     def takes(self, repo, head, bases):
@@ -2253,7 +2285,7 @@ class World:
         review a re-read settled, the re-read (*Ended*). Never the marks the rule wrote."""
         taken = set()
         for base in bases:
-            taken |= self.covering(repo, head, base)[1]
+            taken |= self.covering(repo, head, base, findings=False)[1]
         return frozenset(taken)
 
     def withdraw_cut(self, head, repo):
@@ -3138,7 +3170,7 @@ class World:
         count = len(ways.reviews)
         if count > DEPENDS:
             return None
-        covered = [ways.at(commit, base, live)[0] for live in range(1 << count)]
+        covered = [ways.at(commit, base, live, findings=False)[0] for live in range(1 << count)]
         return {r.id for i, r in enumerate(ways.reviews)
                 if any(covered[live] and not covered[live & ~(1 << i)]
                        for live in range(1 << count) if live & 1 << i)}

@@ -45,6 +45,7 @@ PROPERTIES = {
     "names-a-base",     # section 1, Names a base: a success names the base of its call
     "governed",         # section 1, Governed: no success where R is not governed
     "gate-never-takes", # section 1, No success the gate can never take: several bases refused
+    "finding",          # section 1, Ended: no success over an open NEEDS_FIX on the change
     "ended",            # section 1, Ended: a re-read is named with the NEEDS_FIX it settled
     "withdrawn-a",      # section 1, Withdrawn (a): the named commit has no success after
     "withdrawn-b",      # section 1, Withdrawn (b): no open head green on a withdrawn review
@@ -98,6 +99,7 @@ KINDS = {
     "several-bases",   # several merge bases whose count the clone and the server disagree on
     "delta-across-merge",  # a delta continuing a review from before a merge of main into the work
     "held",            # a cover that needs a review a standing hold lists (section 1, Held)
+    "open-finding",    # a NEEDS_FIX of this place on the change, which no READY re-read settled
 }
 
 
@@ -375,6 +377,21 @@ class Ways:
             frontier |= new
         return reached
 
+    def open_findings(self, live):
+        """Section 1, Ended: the unmarked full and delta reviews that ended NEEDS_FIX and that no
+        READY re-read, itself with an unmarked lineage, settled."""
+        settled, usable = 0, self.usable(live)
+        for i, r in enumerate(self.reviews):
+            if r.verdict == "READY" and usable & 1 << i:
+                settled |= self.lineage[i]
+        return [r for i, r in enumerate(self.reviews)
+                if r.verdict == "NEEDS_FIX" and self.chainable & live & ~settled & 1 << i]
+
+    def finding_on(self, change, live):
+        """The newest open finding shown exactly `change`, blob for blob, or None."""
+        return next((r for r in reversed(self.open_findings(live))
+                     if change and self.differences(r.before, r.after) == change), None)
+
     def chains(self, start, target, usable):
         """Every review of every read chain from tree `start` to tree `target` (0 for the
         empty chain between equal trees), or None when there is none."""
@@ -404,15 +421,22 @@ class Ways:
         mask = self.chains(start, target, self.usable(self.mask(marks)))
         return None if mask is None else self.ids(mask)
 
-    def at(self, commit, base, live, *, can_merge=None, can_visit=None):
+    def at(self, commit, base, live, *, can_merge=None, can_visit=None, findings=True):
         """(covered, the reviews of every way) of `commit` at `base` with the reviews of
-        `live` unmarked."""
+        `live` unmarked. An open finding on the change of a commit closes it; with `findings`
+        off, only the evidence is asked for."""
         usable = self.usable(live)
         memo, links = {}, {}
+        open_ = self.open_findings(live) if findings else []
+        closed = {(r.base, r.tree) for r in open_}
 
         def chains(start, target):
             if (start, target) not in links:
-                links[start, target] = self.chains(start, target, usable)
+                # No READY read of, and no chain through, the two trees of an open finding.
+                passes = usable & ~sum(
+                    1 << i for i, r in enumerate(self.reviews) if r.verdict == "READY"
+                    and ((r.base, r.tree) in closed or (start, r.tree) in closed))
+                links[start, target] = self.chains(start, target, passes)
             return links[start, target]
 
         facts = self.facts
@@ -427,6 +451,9 @@ class Ways:
             if not facts.is_ancestor(base, commit):
                 return memo[key]
             mine, origin = facts.tree(commit), facts.tree(base)
+            change = self.differences(facts.blobs(base), facts.blobs(commit))
+            if open_ and self.finding_on(change, live):
+                return memo[key]
             covered, mask = False, 0
             # Rule 1, from the base's tree.
             direct = chains(origin, mine)
@@ -462,7 +489,6 @@ class Ways:
                         if read:
                             covered, mask = True, mask | below | read
             # Rule 4: the same change, blob for blob, read on another base.
-            change = self.differences(facts.blobs(base), facts.blobs(commit))
             for start, end in self.pairs(change):
                 read = chains(start, end)
                 if read:

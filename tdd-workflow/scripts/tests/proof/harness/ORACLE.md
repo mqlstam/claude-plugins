@@ -28,7 +28,15 @@ description, the rule's chosen receipts, ancestry of H, or text matching.
   unchanged paths, without approving a superseded intermediate.
 * A copied receipt is the same review in both clones. Remove withdrawn IDs
   globally and recompute. A later reviewer still saw their own diff. An
-  independent READY review can still supply the missing evidence.
+  independent READY review of another diff can still supply the missing evidence.
+* An open finding closes its change: no success on a commit whose change over its base,
+  blob for blob, a full or delta review of the publishing place ended NEEDS_FIX on, unless
+  a READY re-read of that review settled it. No other READY of that change does, made
+  before it or after it. (Until 1.31.0 an independent READY did; a commit whose later
+  review found a fault then published on the earlier one.) Reviews made in other clones
+  do not close it: that clone cannot know them. `Ways.at` judges it, red as `finding`; a
+  refusal for it is the kind `open-finding`. What a withdrawal takes is asked of the
+  evidence alone (`findings` off).
 
 Immediately after every withdrawal, if the server holds the named commit
 and the call could read and write, its newest verify/verdict must be failure.
@@ -324,6 +332,7 @@ Counted as the shape `several-bases-told`.
 **The cure, as named.** A refusal that names a review names it with `--commit <H>`, H the
 refused commit; it names none for a commit that is no branch's head (a commit under a
 branch head, a fork's head). A `--delta <id>` continuing a NEEDS_FIX is named only when
+it is the re-read of the open finding on H's change, or when
 the newest NEEDS_FIX on H's line (reviews of this place, not withdrawn, not integration
 reviews, whose tree is on the line from the merge base to H) is one no review of the
 place continues, and `<id>` is that one.

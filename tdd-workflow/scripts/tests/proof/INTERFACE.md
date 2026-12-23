@@ -114,6 +114,12 @@ Terms the sentence rests on (the product's, not the rule's):
   same reason a re-read has no place without that review: when the review it settled is
   withdrawn, the re-read covers nothing either, whichever withdrawal marked that review
   and whether or not the re-read was marked itself.
+  An **open finding** closes its change: while a full or delta review that ended NEEDS_FIX has
+  no READY re-read, no commit with that change (the same two trees, or two that differ blob for
+  blob as the commit's and its base's do) is covered in the clone that holds the review, by any
+  way and whatever another review of the change ended, nor is a clean merge on top of it. The
+  fixed commit is another change, covered by the delta that continues the finding. An
+  integration review is settled by one that ended after it. Reviews of other clones are not known.
 - *Withdrawn*: `withdraw <commit>` is a reader saying that commit's verdict is wrong. Two
   things follow. (a) From whichever clone it is said: when R holds the commit, the commit
   itself has no `success` afterwards (its newest `verify/verdict` is `failure`), whether
@@ -323,7 +329,8 @@ Terms the sentence rests on (the product's, not the rule's):
   (`review-start` names its cure with the same routine, the design's §4; the harness
   does not call `review-start`, and the plugin's unit tests hold that its refusal names
   the review `publish` would.) It always names the commit to review (`--commit <H>`), and
-  the review it names is the first of the design's list that the rule accepts: a delta
+  the review it names is the first of the design's list that the rule accepts: a
+  re-read of the open finding on the commit's change (*Ended*); a delta
   continuing a NEEDS_FIX only when the newest NEEDS_FIX on the commit's line is one that
   no review continues. Once the server has answered
   for the commit (the design's `publish` step 2) and the clone holds every object the
@@ -403,7 +410,8 @@ Terms the sentence rests on (the product's, not the rule's):
   on (S3; the design's `publish` step 2), a delta that continues a review from before a
   merge of the default branch into the work, from a tree that merge left below the base
   (the design's rule 1b; its cure is a delta from the merge: the read of `bfca75d`, S1),
-  a cover that needs a review held by a withdrawal not yet completed (*Held*).
+  a cover that needs a review held by a withdrawal not yet completed (*Held*), a change an
+  open finding closes (*Ended*).
   A refusal of complete
   evidence of any other kind is red: it is a reviewed change that cannot land. The kinds
   are a closed list in the oracle; a kind of refusal the rule gains later is red until
@@ -459,7 +467,9 @@ Terms the sentence rests on (the product's, not the rule's):
     `ended`, and `origin`: `{"machine": <the label of the machine the review was ended
     on>, "git_dir": <the real path of that clone's common git directory, symbolic links
     resolved>}`. Whoever ends a review writes it; a copy of the file keeps it as written.
-    A receipt of 1.22.1 has no `origin`.
+    A receipt of 1.22.1 has no `origin`. Since 1.31.0 a full or delta review's has `read`:
+    the files its reader read beyond the change, empty when they said `none`. Without it, in
+    an older receipt, the reader was not asked.
     `reviewer` names who read the change: `native`, or a form with the reader's family
     and model (`attested:<family>:<model>:<task>`, `reader:<family>:<model>:<session>`).
     The rule derives nothing from it except the text it copies into the status
@@ -750,6 +760,7 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 
 | Name | The earlier form |
 |---|---|
+| `finding-ignored` | A READY review covers its change whatever a later review of the same change found: a NEEDS_FIX that no review re-read closes nothing. (The rule until 1.31.0.) |
 | `tree-binds` | 1.22.1's rule: a commit is covered when a READY receipt whose chain of predecessors reaches a full review has its tree, or it is git's clean merge of main onto such a commit, or a READY integration review names it. No base is compared. |
 | `tracking-ref-base` | The base is taken from the clone's `refs/remotes/origin/<default>` instead of from `compare`. |
 | `merge-in-clone` | Git's merge of two parents is computed in the clone, by the clone's own git, with its configuration and its `shallow` file. |

@@ -146,6 +146,24 @@ def compact(w):
     w.publish(h)
 
 
+def found_after_ready(w, onto="rebase"):
+    """Section 1, Ended: a change is read READY, and later, as itself, rebased, or under a clean
+    merge of main, a full review ends NEEDS_FIX on it. No other READY settles that: not the
+    earlier one, and not a fresh full review after it. Its re-read does."""
+    a = w.change(w.base, "seen", {"seen": "seen-a"})
+    w.review(a)
+    main = w.on_main({"main": "seen-main"}, "update")
+    head = commit(w.dev, "again", merge(w.dev, a, main)[0], main) if onto == "rebase" else a
+    link = w.review(head, "NEEDS_FIX")
+    head = w.clean(a, main) if onto == "merge" else head
+    w.mark("found-after-ready")
+    w.publish(head)
+    w.review(head if onto == "rebase" else a)
+    w.publish(head)
+    w.review(a if onto != "rebase" else head, after=link, reread=True)
+    w.publish(head)
+
+
 def legacy(w):
     p = w.change(w.base, "P", {"feature": "feature"})
     initial = w.review(p)
@@ -3062,6 +3080,9 @@ OBJECTS_PASS = {f"objects-{where}-{direction}": (
 CASES = {
     **{"alternative-" + when: (lambda w, when=when: unanswered_alternative(w, when))
        for when in ("before", "held", "retry", "race", "race-held", "cut", "failure", "overlap", "reuse")},
+    "found-after-ready": found_after_ready,
+    "found-after-ready-same": lambda w: found_after_ready(w, "same"),
+    "found-after-ready-merge": lambda w: found_after_ready(w, "merge"),
     "A": linear, "B": own_squash, "intbase": shallow_integration, "legacy": legacy,
     "move": movement, "movedirect": lambda w: movement(w, True), "multi": multi,
     "partial": partial, "shallow": shallow, "shallowint": shallow_integration,

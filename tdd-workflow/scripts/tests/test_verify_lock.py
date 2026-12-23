@@ -195,7 +195,7 @@ class LockTest(unittest.TestCase):
             self.assertTrue(any(named in line for line in lines), lines)
             reviews = vv.GitPort.common_git_dir(str(w.dev)) / "verify-reviews"
             before = sorted(p.name for p in reviews.iterdir())
-            for args in (["review-start", "--full"], ["review-end", "0123456789abcdef", "READY", "--reviewer", "native"]):
+            for args in (["review-start", "--full"], ["review-end", "0123456789abcdef", "READY", "--reviewer", "native", "--read-list", "none"]):
                 with self.subTest(command=args[0]):
                     done = subprocess.run([sys.executable, str(SCRIPTS / "verify-state.py"), *args], cwd=w.dev,
                                           capture_output=True, text=True, timeout=60)

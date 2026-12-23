@@ -11,7 +11,7 @@ def start(runner, *flags):
 
 
 def end(runner, review_id, verdict="READY", reviewer="native"):
-    result = runner("review-end", review_id, verdict, "--reviewer", reviewer)
+    result = runner("review-end", review_id, verdict, "--reviewer", reviewer, "--read-list", "none")
     if result.returncode != 0:
         raise AssertionError(f"review-end failed: {result.stdout}{result.stderr}")
 

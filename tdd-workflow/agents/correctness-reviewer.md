@@ -166,13 +166,14 @@ without it. As your last step, after the report, run the command the review requ
 gave, with your verdict and who you are:
 
 ```
-python3 <verify-state.py path from the request> review-end <review id> READY|NEEDS_FIX --read-list <file>
+python3 <verify-state.py path from the request> review-end <review id> READY|NEEDS_FIX --read-list <file>|none
 ```
 
-- `--read-list` names a file you write outside the checkout, one path per line from the
+- `--read-list` says what else your verdict rests on, and a full or delta review does not end
+  without it. It names a file you write outside the checkout, one path per line from the
   repository's root: each file beyond the paths to read whose contents your verdict rests
   on (a caller, a contract, a rule). The verdict survives a rebase only while those files
-  are as you saw them. Leave the option out when there is none.
+  are as you saw them. When there is none, say `--read-list none`.
 - As this plugin's subagent, add `--reviewer native`. The release gate lets only the
   correctness-reviewer agent end a review that way.
 - As a delegated task through T3, the command names you itself. Where the request or the

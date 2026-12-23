@@ -4,7 +4,7 @@
     verify-state.py review-start --full [--commit <rev>]
     verify-state.py review-start --delta [<review id> | --from <rev>] [--commit <rev>]
     verify-state.py review-start --integration [--commit <rev>]
-    verify-state.py review-end <id> READY|NEEDS_FIX [--reviewer <identity>] [--read-list <file>]
+    verify-state.py review-end <id> READY|NEEDS_FIX [--reviewer <identity>] --read-list <file>|none
     verify-state.py publish [<commit>]
     verify-state.py withdraw <commit> --reason <text>
     verify-state.py check-direct <commit> <fetched-main>
@@ -20,7 +20,8 @@ Landing v2 (plugin 1.23.0):
 - `review-end` writes the receipt once. Without `--reviewer` it names the run itself: the provider and
   model `review-start --reader` was given, and the task it runs in. The session that started a
   review never ends it, except as `reader:`. `--read-list` names a file with one path per line: what
-  the reader read beyond the change and rests the verdict on (rule 4 compares it). `--reviewer` names the run: `native` for a
+  the reader read beyond the change and rests the verdict on (rule 4 compares it), or says `none`; a
+  full or delta review does not end without it. `--reviewer` names the run: `native` for a
   correctness-reviewer subagent (the release gate's hook allows it only from that agent
   type; a subagent cannot know its own id), `attested:<provider>:<model>:<clientRequestId>`
   for a reviewer delegated through T3, or `reader:<provider>:<model>:<session>` for a
@@ -498,6 +499,15 @@ def _classify_integration(
     }
 
 
+def _same_change(sandbox, reviewed: dict, head: str, tree: str, main_tip: str | None) -> bool:
+    """Whether `tree`, over where `head` left main, is the change `reviewed` was shown."""
+    bases = sandbox.merge_bases(head, main_tip) if main_tip and reviewed.get("base") else []
+    if len(bases) != 1:
+        return False
+    change = sandbox.changes(sandbox.tree_of(bases[0]), tree)
+    return bool(change) and change == sandbox.changes(reviewed["base"], reviewed["tree"])
+
+
 def _question_review(
     root: Path,
     common: Path,
@@ -626,6 +636,12 @@ def _question_review(
                         )
                     base_tree = prev_req["tree"]
                     request["predecessor"] = review_after
+                    if prev_rec.get("verdict") == "NEEDS_FIX" and tree != base_tree and _same_change(
+                        sandbox, prev_req, head, tree, verify_verdict.main_of(str(root), main)[0]
+                    ):
+                        # The same change on another base: its findings stand, on the trees it was shown.
+                        request["ofTree"] = tree
+                        tree = base_tree
                     if tree == base_tree:
                         if prev_rec.get("verdict") != "NEEDS_FIX":
                             return (
@@ -670,9 +686,9 @@ def reviewer_here(request: dict, caller: str | None) -> tuple[str | None, str | 
     return f"{reader}:{task}", None
 
 
-def read_paths(root: Path, tree: str, listing: str | None) -> list[str]:
-    """The files named in `--read-list`, each one in the tree that was read."""
-    if listing is None:
+def read_paths(root: Path, tree: str, listing: str) -> list[str]:
+    """The files named in `--read-list`, each one in the tree that was read; `none` says there are none."""
+    if listing == "none":
         return []
     try:
         text = Path(listing).expanduser().read_text(encoding="utf-8")
@@ -770,7 +786,8 @@ def review_start(
         print(f"  git diff --ignore-submodules=none {request['base']} {request['tree']}")
     print(f"  git show {request['tree']}:<path>    git grep <pattern> {request['tree']}")
     print(f"and ends with: python3 {script} review-end {review_id} READY|NEEDS_FIX"
-          + ("" if reader else " --reviewer <identity>"))
+          + ("" if reader else " --reviewer <identity>")
+          + ("" if kind == "integration" else " --read-list <file>|none"))
     paths = request["paths"]
     print(f"Paths to read ({len(paths)}):")
     for path in paths[:200]:
@@ -816,6 +833,12 @@ def review_end(
             "ends it in its own thread"
         )
         return 1
+    if read_list is None and request.get("kind") != "integration":
+        print(
+            "refused: say what else the verdict rests on: `--read-list <file>` (one path per line, each file "
+            "read beyond the change) or `--read-list none`"
+        )
+        return 1
     if request.get("kind") == "integration" and reviewer.startswith("reader:"):
         print(
             "refused: an integration review cannot be ended as `reader`; the session that resolved "
@@ -841,9 +864,8 @@ def review_end(
             "git_dir": common_real,
         },
     }
-    read = read_paths(root, request["tree"], read_list)
-    if read:
-        receipt["read"] = read
+    if read_list is not None:  # absent in an older receipt: its reader was not asked
+        receipt["read"] = read_paths(root, request["tree"], read_list)
     try:
         write_json(reviews_dir(root) / f"{review_id}.receipt.json", receipt, exclusive=True)
     except FileExistsError:
@@ -1112,7 +1134,7 @@ def _usage() -> int:
         "review-start --full [--main <commit>] [--commit <rev>] [--reader <provider and model>] | "
         "review-start --delta [<review id> | --from <rev>] [--main <commit>] [--commit <rev>] | "
         "review-start --integration [--main <commit>] [--commit <rev>] | "
-        "review-end <id> READY|NEEDS_FIX [--reviewer <identity>] [--read-list <file>] | "
+        "review-end <id> READY|NEEDS_FIX [--reviewer <identity>] --read-list <file>|none | "
         "publish [<commit>] | "
         "withdraw <commit> --reason <text> | "
         "check-direct <commit> <fetched-main> | adopt-squash --repo <owner/name> [--main <commit>] | "
