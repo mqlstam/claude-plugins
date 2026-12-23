@@ -171,6 +171,60 @@ class SameChange(unittest.TestCase):
                 self.read("--delta", finding, "--commit", at, main=main)
                 self.assertIsNotNone(self.covered(head, tip))
 
+    def refused(self, *kind, main=None):
+        """What `review-start` says when it refuses a review that would not count."""
+        code, said = self.run_it("review-start", *kind, "--main", main or self.main0, thread="author")
+        self.assertEqual(code, 1, said)
+        return said
+
+    def test_a_deltas_needs_fix_closes_the_whole_change_until_its_reread(self):
+        def course():
+            self.read(verdict="NEEDS_FIX")
+            head = self.save({"a.txt": "1\n2\n3\n4\n5\n6\nseven\nEIGHT\n"})
+            return head, self.read("--delta", verdict="NEEDS_FIX")
+
+        head, finding = course()
+        self.assertIn(f"`review-start --delta {finding}", self.refused("--full"))
+        tip = self.on_main({"other.txt": "main's own\n"})
+        rebased = self.rebased(tip)  # the delta showed only the last step, its course the whole change
+        self.assertIn(f"`review-start --delta {finding}", self.refused("--full", main=tip))
+        self.assertIsNone(self.covered(rebased, tip))
+        self.read("--delta", finding, main=tip)
+        self.assertEqual(self.covered(rebased, tip), "same change reviewed")
+        self.assertEqual(self.covered(head, self.main0), "reviewed")
+
+    def test_a_commit_on_top_does_not_pass_a_finding_over(self):
+        self.read()
+        seen = self.save({"a.txt": "1\n2\n3\n4\n5\n6\nseven\nEIGHT\n"})
+        late = self.start("--full")
+        self.read("--delta", "--from", "HEAD~1")
+        self.assertEqual(self.covered(seen, self.main0), "reviewed")
+        self.run_it("review-end", late, "NEEDS_FIX", "--read-list", "none", thread="reader")
+        top = self.save({"other.txt": "unrelated\n"})
+        self.assertIn(f"`review-start --delta {late}", self.refused("--delta", "--from", seen))
+        self.read("--delta", late)  # the reader of the finding reads on: this answers it
+        self.assertEqual(self.covered(top, self.main0), "reviewed")
+
+    def test_two_findings_on_one_change_are_settled_one_by_one(self):
+        first, second = self.start(), self.start()
+        for rid in (first, second):
+            self.run_it("review-end", rid, "NEEDS_FIX", "--read-list", "none", thread="reader")
+        self.read("--delta", first)
+        self.assertIsNone(self.covered(self.head, self.main0))
+        self.assertIn(f"`review-start --delta {second}", self.refused("--full"))
+        self.read("--delta", second)
+        self.assertEqual(self.covered(self.head, self.main0), "reviewed")
+
+    def test_a_reread_is_accepted_where_main_changed_a_file_the_reader_listed(self):
+        finding = self.read(listing="rule.md\n", verdict="NEEDS_FIX")
+        tip = self.on_main({"rule.md": "main's new rule\n"})
+        head = self.rebased(tip)
+        self.assertIn(f"`review-start --delta {finding}", self.refused("--full", main=tip))
+        self.read("--delta", finding, main=tip)
+        self.assertIsNone(self.covered(head, tip))  # the finding is settled; what main changed is still to be read
+        self.read("--full", main=tip)
+        self.assertEqual(self.covered(head, tip), "reviewed")
+
     def test_a_reread_on_another_base_shows_the_findings_own_trees(self):
         self.read()
         finding = self.read("--full", "--commit", self.head, verdict="NEEDS_FIX")

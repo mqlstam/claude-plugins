@@ -203,7 +203,7 @@ there is yours to weigh and buys no round.
   of the same paths: give the reviewer your reason for each rejected finding, and its
   verdict decides. Nothing else clears a NEEDS_FIX on an unchanged change: not an earlier
   READY, not a fresh full review, not a rebase. `publish` refuses until the re-read ends
-  READY, and names it.
+  READY, and names it. It knows only the reviews of the clone it runs in.
 - **Style, naming, structure or speculation:** do not act on it. Hold or block only
   for a failing run at this head or a fault a user would hit.
 

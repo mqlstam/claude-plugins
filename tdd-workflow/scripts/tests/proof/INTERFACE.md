@@ -115,9 +115,11 @@ Terms the sentence rests on (the product's, not the rule's):
   withdrawn, the re-read covers nothing either, whichever withdrawal marked that review
   and whether or not the re-read was marked itself.
   An **open finding** closes its change: while a full or delta review that ended NEEDS_FIX has
-  no READY re-read, no commit with that change (the same two trees, or two that differ blob for
-  blob as the commit's and its base's do) is covered in the clone that holds the review, by any
-  way and whatever another review of the change ended, nor is a clean merge on top of it. The
+  no READY re-read, no commit with the contents that review was shown is covered in the clone that
+  holds the review, by any way and whatever another review ended, nor is a clean merge on top of
+  it, nor a commit whose change over its base is, blob for blob, the one the review's course was
+  shown (from a tree from which reviews lead to it, each starting where the one before ended, to
+  its own: a delta is shown only the last step). No read chain passes through its tree on a READY. The
   fixed commit is another change, covered by the delta that continues the finding. An
   integration review is settled by one that ended after it. Reviews of other clones are not known.
 - *Withdrawn*: `withdraw <commit>` is a reader saying that commit's verdict is wrong. Two
@@ -325,7 +327,9 @@ Terms the sentence rests on (the product's, not the rule's):
   no step before it: a full or an integration review names the base the server gave as
   `--main <B>`, so no fetch that moves a ref every worktree of the clone shares is part of
   it) names one that, made in that clone on that machine as named and ended READY, with
-  nothing else changed, makes the same `publish` publish.
+  nothing else changed, makes the same `publish` publish; or it is the re-read of an open
+  finding (*Ended*), which settles that one, and the same `publish` then publishes or names the
+  next review, never that one again.
   (`review-start` names its cure with the same routine, the design's §4; the harness
   does not call `review-start`, and the plugin's unit tests hold that its refusal names
   the review `publish` would.) It always names the commit to review (`--commit <H>`), and
@@ -760,6 +764,7 @@ which delta answers a NEEDS_FIX; whether two links join is decided by their tree
 
 | Name | The earlier form |
 |---|---|
+| `finding-on-its-step` | A NEEDS_FIX closes only the diff it was shown itself: that of a delta closes the last step of a change and not the change, so a fresh full READY covers it. (The first form of 1.31.0, its delta read, finding 1.) |
 | `finding-ignored` | A READY review covers its change whatever a later review of the same change found: a NEEDS_FIX that no review re-read closes nothing. (The rule until 1.31.0.) |
 | `tree-binds` | 1.22.1's rule: a commit is covered when a READY receipt whose chain of predecessors reaches a full review has its tree, or it is git's clean merge of main onto such a commit, or a READY integration review names it. No base is compared. |
 | `tracking-ref-base` | The base is taken from the clone's `refs/remotes/origin/<default>` instead of from `compare`. |

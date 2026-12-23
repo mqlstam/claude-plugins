@@ -1696,7 +1696,7 @@ def _reread_lineage(receipts: dict[str, _Receipt], r: _Receipt) -> list[str]:
 
 def _find_read_chain(
     receipts: dict[str, _Receipt], start_tree: str, target_tree: str, *, every: bool = False,
-    closed: frozenset[tuple[str, str]] = frozenset(),
+    closed: frozenset[str] = frozenset(),
 ) -> list[str] | None:
     """Shortest valid read chain of receipt IDs from start_tree to target_tree, or None.
     With `every`, every link of any such chain: each receipt reached from start_tree that
@@ -1705,25 +1705,22 @@ def _find_read_chain(
     Each node is a receipt; a re-read joins where the link it re-reads joins, and the
     chain names both (`_reread_lineage`). The lineages are read over every receipt, the
     withdrawn ones included, and one that holds a withdrawn receipt joins no chain. Nor does a
-    READY read of, or a chain through, a diff in `closed`: an open finding's (`_open_findings`).
+    READY review that ends on a tree in `closed`: an open finding's (`_open_findings`).
     """
     if start_tree == target_tree:
         return []
     lineages: dict[str, list[str]] = {}
     for rid, r in receipts.items():
         lineage = _reread_lineage(receipts, r)
-        if not any(receipts[link].withdrawn for link in lineage):
+        is_closed = r.verdict == "READY" and r.tree in closed
+        if not is_closed and not any(receipts[link].withdrawn for link in lineage):
             lineages[rid] = lineage
-
-    def is_closed(r: _Receipt) -> bool:
-        return r.verdict == "READY" and ((r.base, r.tree) in closed or (start_tree, r.tree) in closed)
-
     queue: deque[tuple[str, list[str]]] = deque()
     visited: set[str] = set()
     follows: dict[str, list[str]] = {}  # each receipt reached, and those it follows (read with `every`)
     for rid in lineages:
         r = receipts[rid]
-        if r.kind in ("full", "delta") and r.base == start_tree and not is_closed(r):
+        if r.kind in ("full", "delta") and r.base == start_tree:
             visited.add(rid)
             queue.append((rid, lineages[rid]))
     while queue:
@@ -1732,7 +1729,7 @@ def _find_read_chain(
         if prev.verdict == "READY" and prev.tree == target_tree and not every:
             return path
         for rid in lineages:
-            if (rid in visited and not every) or is_closed(receipts[rid]):
+            if rid in visited and not every:
                 continue
             if any(_can_follow(prev, receipts[link]) for link in lineages[rid]):
                 follows.setdefault(rid, []).append(prev_id)
@@ -1774,25 +1771,61 @@ def _open_findings(receipts: dict[str, _Receipt]) -> list[_Receipt]:
     )
 
 
-def _finding_on(
+def _leads_to(links: list[_Receipt]):
+    """A question: every tree from which reviews lead to a tree, each shown a diff that starts where
+    the one before it ended, and that tree itself."""
+    read_from: dict[str, set[str]] = {}
+    for r in links:
+        read_from.setdefault(r.tree, set()).add(str(r.base))
+
+    def leads_to(end: str) -> set[str]:
+        leads, back = {end}, [end]
+        while back:
+            back.extend(new := read_from.get(back.pop(), set()) - leads)
+            leads |= new
+        return leads
+
+    return leads_to
+
+
+def _links(receipts: dict[str, _Receipt]) -> list[_Receipt]:
+    return [r for r in receipts.values() if r.kind in ("full", "delta") and r.base is not None and not r.withdrawn]
+
+
+def _findings_on(
     sandbox: _Sandbox, receipts: dict[str, _Receipt], base_tree: str, commit_tree: str
-) -> _Receipt | None:
-    """The newest open finding on the change from `base_tree` to `commit_tree`: shown those two
-    trees, or two others that differ exactly as they do (rule 4's comparison)."""
+) -> list[_Receipt]:
+    """The open findings on the change from `base_tree` to `commit_tree`, newest first: those on the
+    very contents of `commit_tree`, else those whose course was shown the same change (rule 4's
+    comparison). A delta is shown only the last step of its change, so its course counts."""
     if base_tree == commit_tree:
-        return None
+        return []
     findings = _open_findings(receipts)
-    for r in findings:
-        if (r.base, r.tree) == (base_tree, commit_tree):
-            return r
-    if not findings:
-        return None
+    on = [r for r in findings if r.tree == commit_tree]
+    if on or not findings:
+        return on
+    links = _links(receipts)
     change = sandbox.changes(base_tree, commit_tree)
-    starts, ends = _trees_with(sandbox, change, [str(r.base) for r in findings], [r.tree for r in findings])
-    for r in findings:
-        if r.base in starts and r.tree in ends and sandbox.changes(str(r.base), r.tree) == change:
-            return r
-    return None
+    starts, ends = _trees_with(sandbox, change, [str(r.base) for r in links], [r.tree for r in findings])
+    leads_to = _leads_to(links)
+    same = {
+        end for end in ends
+        if any(sandbox.changes(start, end) == change for start in leads_to(end).intersection(starts))
+    }
+    return [r for r in findings if r.tree in same]
+
+
+def _findings_under(sandbox: _Sandbox, receipts: dict[str, _Receipt], head: str, base: str):
+    """Each open finding on head's change, or on the change of the commit that head, a merge of
+    main, was made from, with that commit: no other review is accepted while one is open."""
+    at: str | None = head
+    while at is not None:
+        at_base = sandbox.unique_merge_base(at, base)
+        if at_base is not None:
+            for finding in _findings_on(sandbox, receipts, sandbox.tree_of(at_base), sandbox.tree_of(at)):
+                yield at, finding
+        parents = sandbox.parents_of(at)
+        at = parents[0] if len(parents) == 2 else None
 
 
 def _finding_reason(finding: _Receipt) -> str:
@@ -1860,7 +1893,7 @@ def _trees_with(
 
 def _same_change_chains(
     sandbox: _Sandbox, receipts: dict[str, _Receipt], base_tree: str, commit_tree: str, find_chain, every: bool,
-    closed: frozenset[tuple[str, str]] = frozenset(),
+    closed: frozenset[str] = frozenset(),
 ) -> list[list[str]]:
     """Rule 4: the read chains of the same change on another base (the owner, 2026-12-23): after a
     rebase, a squash or a new base no chain starts at this base's tree. One is the same change where
@@ -1872,19 +1905,14 @@ def _same_change_chains(
     chains: list[list[str]] = []
     if not change:
         return chains
-    links = [r for r in receipts.values() if r.kind in ("full", "delta") and r.base is not None and not r.withdrawn]
+    links = _links(receipts)
     starts, ends = _trees_with(
         sandbox, change, [str(r.base) for r in links], [r.tree for r in links if r.verdict == "READY"]
     )
-    read_from: dict[str, set[str]] = {}
-    for r in links:
-        read_from.setdefault(r.tree, set()).add(str(r.base))
+    leads_to = _leads_to(links)
     for end in ends:
         # Only a tree some links lead from to this end can start a chain: thousands of pairs else.
-        leads, back = {end}, [end]
-        while back:
-            back.extend(new := read_from.get(back.pop(), set()) - leads)
-            leads |= new
+        leads = leads_to(end)
         for start in starts:
             if start not in leads or (start, end) == (base_tree, commit_tree) or not find_chain(start, end):
                 continue
@@ -1943,7 +1971,7 @@ def _covers_at(
         return _not_covered("cycle in coverage recursion")
 
     findings = findings and not every
-    closed = frozenset((str(r.base), r.tree) for r in _open_findings(receipts)) if findings else frozenset()
+    closed = frozenset(r.tree for r in _open_findings(receipts)) if findings else frozenset()
 
     def find_chain(start_t: str, target_t: str) -> list[str] | None:
         ckey = (start_t, target_t)
@@ -1987,8 +2015,7 @@ def _covers_at(
         base_tree = sandbox.tree_of(base)
         if not sandbox.is_ancestor(base, commit):
             return no_further_way(_not_covered(f"base {base} is not an ancestor of {commit}"))
-        finding = _finding_on(sandbox, receipts, base_tree, commit_tree) if findings else None
-        if finding is not None:
+        for finding in _findings_on(sandbox, receipts, base_tree, commit_tree) if findings else []:
             return no_further_way(_not_covered(_finding_reason(finding)))
 
         # Rule 1a: X = B itself (includes empty chain when commit_tree == base_tree).
@@ -2163,7 +2190,11 @@ def _covered_if_ready(
 ) -> _Coverage:
     """The rule asked about a review not yet read (§4): is `commit` covered at `base` if the
     review `request` describes, in review-start's shape, ended READY? review-start asks it of
-    its own review, and a refusal of each review it could name."""
+    its own review, and a refusal of each review it could name. The re-read of an open finding is
+    accepted for settling it: what the commit needs after that, `publish` names next."""
+    for _at, finding in _findings_under(sandbox, receipts, commit, base) if request.get("predecessor") else ():
+        if (request["predecessor"], request.get("base"), request.get("tree")) == (finding.id, finding.base, finding.tree):
+            return _Coverage(covered=True, rule=None, how="settles a finding", receipts=[finding.id], reason=None)
     # Named so, not by an id: no receipt of it exists, and the reason may name it.
     this_review = _receipt_of("(this review)", request, {"tree": request.get("tree"), "verdict": "READY"})
     if this_review is None:
@@ -2181,21 +2212,14 @@ def _cure_candidates(
     base_tree = sandbox.tree_of(base)
     line = sandbox.ancestors_between(base, head)
 
-    # A re-read of the open finding on head's change, or on the change of the commit that head, a
-    # merge of main, was made from: no other review is accepted while it is open.
-    at: str | None = head
-    while at is not None:
-        at_base = sandbox.unique_merge_base(at, base)
-        finding = _finding_on(sandbox, receipts, sandbox.tree_of(at_base), sandbox.tree_of(at)) if at_base else None
-        if finding is not None:
-            yield (
-                {"kind": "delta", "tree": finding.tree, "base": finding.base, "predecessor": finding.id},
-                f"review-start --delta {finding.id}" + (flag if at == head else f" --commit {at}"),
-                f"it re-reads review {finding.id}, which ended NEEDS_FIX on this change, with the author's "
-                "answer to each finding",
-            )
-        parents = sandbox.parents_of(at)
-        at = parents[0] if len(parents) == 2 else None
+    # A re-read of an open finding: no other review is accepted while it is open.
+    for at, finding in _findings_under(sandbox, receipts, head, base):
+        yield (
+            {"kind": "delta", "tree": finding.tree, "base": finding.base, "predecessor": finding.id},
+            f"review-start --delta {finding.id}" + (flag if at == head else f" --commit {at}"),
+            f"it re-reads review {finding.id}, which ended NEEDS_FIX on this change, with the author's "
+            "answer to each finding",
+        )
 
     # A delta continuing the newest NEEDS_FIX on head's line, when no review continues it. A
     # NEEDS_FIX that a review continues as the read chain reads it (a delta from its tree, or

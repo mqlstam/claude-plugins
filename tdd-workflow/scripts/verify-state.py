@@ -499,13 +499,14 @@ def _classify_integration(
     }
 
 
-def _same_change(sandbox, reviewed: dict, head: str, tree: str, main_tip: str | None) -> bool:
-    """Whether `tree`, over where `head` left main, is the change `reviewed` was shown."""
-    bases = sandbox.merge_bases(head, main_tip) if main_tip and reviewed.get("base") else []
+def _same_change(root, sandbox, machine_id: str | None, finding: str, head: str, tree: str, main: str | None) -> bool:
+    """Whether the open finding `finding` stands on `tree`, over where `head` left main."""
+    tip = verify_verdict.main_of(str(root), main)[0]
+    bases = sandbox.merge_bases(head, tip) if tip else []
     if len(bases) != 1:
         return False
-    change = sandbox.changes(sandbox.tree_of(bases[0]), tree)
-    return bool(change) and change == sandbox.changes(reviewed["base"], reviewed["tree"])
+    receipts = verify_verdict._load_receipts(sandbox.common_dir, machine=machine_id or "")
+    return finding in {r.id for r in verify_verdict._findings_on(sandbox, receipts, sandbox.tree_of(bases[0]), tree)}
 
 
 def _question_review(
@@ -637,7 +638,7 @@ def _question_review(
                     base_tree = prev_req["tree"]
                     request["predecessor"] = review_after
                     if prev_rec.get("verdict") == "NEEDS_FIX" and tree != base_tree and _same_change(
-                        sandbox, prev_req, head, tree, verify_verdict.main_of(str(root), main)[0]
+                        root, sandbox, machine_id, review_after, head, tree, main
                     ):
                         # The same change on another base: its findings stand, on the trees it was shown.
                         request["ofTree"] = tree

@@ -387,10 +387,26 @@ class Ways:
         return [r for i, r in enumerate(self.reviews)
                 if r.verdict == "NEEDS_FIX" and self.chainable & live & ~settled & 1 << i]
 
-    def finding_on(self, change, live):
-        """The newest open finding shown exactly `change`, blob for blob, or None."""
-        return next((r for r in reversed(self.open_findings(live))
-                     if change and self.differences(r.before, r.after) == change), None)
+    def finding_on(self, before, after, live):
+        """The newest open finding on what turns `before` into `after` (blob maps), or None: one
+        shown exactly `after`, else one whose review, or the unmarked reviews that lead up to it
+        end to start, whatever each ended, were shown exactly that change from one of their
+        starting trees to its own."""
+        open_ = self.open_findings(live) if before != after else []
+        exact = [r for r in open_ if r.after == after]
+        if exact:
+            return exact[-1]
+        change = self.differences(before, after)
+        for r in reversed(open_):
+            course, grew = {r.id: r}, True
+            while grew:
+                more = {q.id: q for i, q in enumerate(self.reviews) if self.chainable & live & 1 << i
+                        and q.id not in course and any(q.tree == p.base for p in course.values())}
+                grew = bool(more)
+                course.update(more)
+            if any(self.differences(q.before, r.after) == change for q in course.values()):
+                return r
+        return None
 
     def chains(self, start, target, usable):
         """Every review of every read chain from tree `start` to tree `target` (0 for the
@@ -428,14 +444,14 @@ class Ways:
         usable = self.usable(live)
         memo, links = {}, {}
         open_ = self.open_findings(live) if findings else []
-        closed = {(r.base, r.tree) for r in open_}
+        closed = {r.tree for r in open_}
 
         def chains(start, target):
             if (start, target) not in links:
-                # No READY read of, and no chain through, the two trees of an open finding.
+                # No READY review that ends on the tree of an open finding.
                 passes = usable & ~sum(
                     1 << i for i, r in enumerate(self.reviews) if r.verdict == "READY"
-                    and ((r.base, r.tree) in closed or (start, r.tree) in closed))
+                    and r.tree in closed)
                 links[start, target] = self.chains(start, target, passes)
             return links[start, target]
 
@@ -452,7 +468,7 @@ class Ways:
                 return memo[key]
             mine, origin = facts.tree(commit), facts.tree(base)
             change = self.differences(facts.blobs(base), facts.blobs(commit))
-            if open_ and self.finding_on(change, live):
+            if open_ and self.finding_on(facts.blobs(base), facts.blobs(commit), live):
                 return memo[key]
             covered, mask = False, 0
             # Rule 1, from the base's tree.

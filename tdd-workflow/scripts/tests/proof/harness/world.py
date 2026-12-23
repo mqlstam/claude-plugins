@@ -1302,8 +1302,7 @@ class World:
         if base is None:
             return None
         ways = self.ways_of(self.place(repo))
-        change = ways.differences(self.facts.blobs(base), self.facts.blobs(head))
-        return ways.finding_on(change, ways.mask(self.markers(repo) | self.held(repo)))
+        return ways.finding_on(self.facts.blobs(base), self.facts.blobs(head), ways.mask(self.markers(repo) | self.held(repo)))
 
     def based_and_governed(self, repo, head, answer, events, actor, observed):
         """Section 1, Names a base and Governed, for one call of `publish`: every success it
@@ -1437,6 +1436,7 @@ class World:
                    if o not in ("--commit", "--main") and command[i] not in ("--commit", "--main")]
         main = command[command.index("--main") + 1] if "--main" in command[:-1] else None
         named = " ".join(command)
+        settles = False
         unknown = [step for step in steps if step not in STEPS]
         if unknown:
             self.red(f"the refusal of {head[:10]} names steps the page does not: {unknown}",
@@ -1458,7 +1458,8 @@ class World:
         elif options[:1] == ["--delta"] and len(options) == 2 and options[1] in self.reviews:
             link = self.reviews[options[1]]
             finding = self.finding(repo, head)
-            if finding and finding.id == link.id and link.tree != tree(clone, head):
+            settles = bool(finding and finding.id == link.id)
+            if settles and link.tree != tree(clone, head):
                 # The same change on another base: review-start shows the finding's own trees.
                 shown = json.loads((review_dir(self.home[repo]) / f"{link.id}.json").read_text())
                 self.review(shown["head"], after=link.id, reread=True, repo=repo)
@@ -1478,6 +1479,11 @@ class World:
         server.before_post = server.after_post = server.after_compare = None
         self.curing = True
         again = self.publish(head, repo=repo, pull=False)
+        if settles and again["outcome"] == "refused":
+            # Section 1, The cure holds: a re-read settles one finding; what is still open is named.
+            following = self.cure_named(repo, head, again, True)
+            if following:
+                self.make_cure(repo, head, *following)
         if again["outcome"] != ("published" if self.server.governed else "ungoverned"):
             self.red(f"the refusal of {head[:10]} named {' then '.join([*steps, named])}; made "
                      f"so and READY, the same publish answered {again['outcome']}: "

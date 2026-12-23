@@ -189,7 +189,7 @@ MUTATIONS = {
          '\n'
          '\n'
          'def _evaluate_covers(\n'),
-        ('    return _covers_at(sandbox, receipts, commit, base, {}, set(), {})\n',
+        ('    return _covers_at(sandbox, receipts, commit, base, {}, set(), {}, findings=findings)\n',
          '    return _covers_tree_binds(sandbox, receipts, commit, base, MERGE_DEPTH, set())\n'),
     ],
     "tracking-ref-base": [
@@ -234,11 +234,9 @@ MUTATIONS = {
          '            or (len(nxt.parents) == 2 and sandbox.tree_of(nxt.parents[0]) == prev.tree)\n'
          '        )\n'),
         ('    receipts: dict[str, _Receipt], start_tree: str, target_tree: str, *, every: bool = '
-         'False\n'
-         ') -> list[str] | None:\n',
+         'False,\n',
          '    receipts: dict[str, _Receipt], start_tree: str, target_tree: str, sandbox=None, *, '
-         'every: bool = False\n'
-         ') -> list[str] | None:\n'),
+         'every: bool = False,\n'),
         ('        if r.kind in ("full", "delta") and r.base == start_tree:\n',
          '        if (r.kind in ("full", "delta") and r.base == start_tree) or (\n'
          '            r.kind == "integration"\n'
@@ -248,9 +246,9 @@ MUTATIONS = {
         ("            if any(_can_follow(prev, receipts[link]) for link in lineages[rid]):\n",
          "            if any(_can_follow(prev, receipts[link], sandbox) for link in lineages[rid]):\n"),
         ('            chain_cache[ckey] = _find_read_chain(receipts, start_t, target_t, '
-         'every=every)\n',
+         'every=every, closed=closed)\n',
          '            chain_cache[ckey] = _find_read_chain(receipts, start_t, target_t, sandbox, '
-         'every=every)\n'),
+         'every=every, closed=closed)\n'),
     ],
     # Rule 3's match is one helper since e160075, used by `covers` and by `withdraw`: it is
     # handed the merge and its parents, and compares those instead of the tree.
@@ -258,8 +256,8 @@ MUTATIONS = {
         ("def _integration_reviews(receipts: dict[str, _Receipt], merged_tree: str, "
          "commit_tree: str) -> list[str]:\n",
          "def _integration_reviews(receipts, merged_tree, commit_tree, merge, parents):\n"),
-        ("        and r.base == merged_tree\n",
-         "        and r.merge == merge\n        and list(r.parents) == list(parents)\n"),
+        (" and r.base == merged_tree and r.tree == commit_tree\n",
+         " and r.merge == merge and list(r.parents) == list(parents)\n        and r.tree == commit_tree\n"),
         ("                            for rid in _integration_reviews(receipts, merged_tree, "
          "commit_tree):\n",
          "                            for rid in _integration_reviews(receipts, merged_tree, "
@@ -536,10 +534,12 @@ MUTATIONS.update({
         ("    lineages: dict[str, list[str]] = {}\n"
          "    for rid, r in receipts.items():\n"
          "        lineage = _reread_lineage(receipts, r)\n"
-         "        if not any(receipts[link].withdrawn for link in lineage):\n"
+         "        is_closed = r.verdict == \"READY\" and r.tree in closed\n"
+         "        if not is_closed and not any(receipts[link].withdrawn for link in lineage):\n"
          "            lineages[rid] = lineage\n",
          "    unmarked = {rid: r for rid, r in receipts.items() if not r.withdrawn}\n"
-         "    lineages = {rid: _reread_lineage(unmarked, r) for rid, r in unmarked.items()}\n"),
+         "    lineages = {rid: _reread_lineage(unmarked, r) for rid, r in unmarked.items()\n"
+         "                if r.verdict != \"READY\" or r.tree not in closed}\n"),
     ],
     "cure-reviews-head": [
         ('    flag = f" --commit {named_commit}" if named_commit else ""\n', '    flag = ""\n'),
@@ -850,11 +850,11 @@ MUTATIONS.update({
     # is judged to its first way only.
     "withdraw-keeps-one-of-two": [
         ('_covers_at(sandbox, receipts, anc_commit, anc_mb, memo, in_progress, chain_cache, '
-         'every=every)',
+         'every=every, findings=findings)',
          '_covers_at(sandbox, receipts, anc_commit, anc_mb, memo, in_progress, chain_cache, '
-         'every=False)'),
+         'every=False, findings=findings)'),
         ('_covers_at(sandbox, receipts, p1, p1_mb, memo, in_progress, chain_cache, every=every, findings=findings)',
-         '_covers_at(sandbox, receipts, p1, p1_mb, memo, in_progress, chain_cache, every=False)'),
+         '_covers_at(sandbox, receipts, p1, p1_mb, memo, in_progress, chain_cache, every=False, findings=findings)'),
     ],
     # The read of 01973fa (R1, S1): a link of a way follows only the review it names; the
     # walk back from the READY ends goes by pointers, never by trees.
@@ -1093,7 +1093,8 @@ MUTATIONS.update({
          'this clone")\n',
          '                tree = self._graph[oid][0]\n'),
         # Rule 4 reads the tree as well and would stop there itself.
-        ('    change = sandbox.changes(base_tree, commit_tree)\n', '    return []\n'),
+        ('    change = sandbox.changes(base_tree, commit_tree)\n    chains: list[list[str]] = []\n',
+         '    return []\n'),
     ],
     # A refusal on a judgement that stopped names the review the cure finds, as an answered
     # "no" does (INTERFACE section 1, *The cure holds*).
@@ -1347,7 +1348,20 @@ MUTATIONS.update({
 })
 
 
+MUTATIONS.update({
+    # The first form of the rule in 1.31.0: a delta's finding closed only the step it was shown.
+    "finding-on-its-step": [
+        ('    on = [r for r in findings if r.tree == commit_tree]\n',
+         '    on = [r for r in findings if (r.base, r.tree) == (base_tree, commit_tree)]\n'),
+        ('for start in leads_to(end).intersection(starts))',
+         'for start in {str(r.base) for r in findings if r.tree == end}.intersection(starts))'),
+        ('is_closed = r.verdict == "READY" and r.tree in closed', 'is_closed = False'),
+    ],
+})
+
+
 WITNESSES = {
+    "finding-on-its-step": (("found-by-a-delta", "finding"), ("found-by-a-delta-rebased", "finding")),
     "finding-ignored": (("found-after-ready", "finding"), ("found-after-ready-same", "finding"),
                         ("found-after-ready-merge", "finding")),
     "tree-binds": ((0, "claim"),),
