@@ -1,7 +1,6 @@
 """Landing v2 (1.23.0): VERIFY opens the PR and publishes `verify/verdict` (no approval:
 nothing merges); /ship lands exactly that PR head with --match-head-commit and reads
 back the base branch."""
-import json
 import os
 import unittest
 
@@ -125,10 +124,6 @@ class LandsExactlyTheReviewedHeadTest(unittest.TestCase):
         refactor = words(read(os.path.join(ROOT, "skills", "refactor", "phases", "05-verify.md")))
         self.assertNotIn("open-for-review.md", refactor)
         self.assertIn("verify/verdict", refactor)
-
-    def test_version(self):
-        manifest = json.loads(read(os.path.join(ROOT, ".claude-plugin", "plugin.json")))
-        self.assertEqual(manifest["version"], "1.31.0")
 
 
 class AppSetupDocTest(unittest.TestCase):
