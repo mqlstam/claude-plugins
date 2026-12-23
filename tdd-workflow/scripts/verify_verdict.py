@@ -134,6 +134,10 @@ QUESTION_COMMIT_ENV = {
     "GIT_COMMITTER_DATE": "@4102444800 +0000",
 }
 
+# git's modes for a path that is not there and for a submodule, whose id is no object here.
+NO_MODE = "000000"
+GITLINK_MODE = "160000"
+
 _OID_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 # The ids a `target_url` names: GitHub's (SHA-1, lowercase), and nothing else (§5 step 5).
 _SHA1_RE = re.compile(r"[0-9a-f]{40}")
@@ -672,6 +676,51 @@ class _Sandbox:
         if res.returncode != 0:
             raise self._unanswered(f"the paths between trees {tree_a[:12]} and {tree_b[:12]}", res)
         return sorted(p for p in res.stdout.split("\0") if p)
+
+    def changes(self, tree_a: str, tree_b: str) -> dict[str, tuple[str, str, str, str]]:
+        """{path: (mode in a, mode in b, oid in a, oid in b)} for every path that differs, zeros
+        where it is absent. A rename is the path that went and the path that came."""
+        res = self.git(
+            "diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=none", "-z",
+            tree_a, tree_b,
+        )
+        parts = res.stdout.split("\0")
+        if res.returncode != 0 or len(parts) % 2 == 0:
+            raise self._unanswered(f"the changes between trees {tree_a[:12]} and {tree_b[:12]}", res)
+        found: dict[str, tuple[str, str, str, str]] = {}
+        for meta, path in zip(parts[::2], parts[1::2]):
+            words = meta.lstrip(":").split(" ")
+            if len(words) != 5:
+                raise Unanswered(f"git answered an unreadable diff-tree line {meta!r}")
+            found[path] = (words[0], words[1], words[2], words[3])
+        return found
+
+    def entry(self, tree_oid: str, path: str) -> str | None:
+        """The mode, type and id of `path` in the tree, or None where the tree has none."""
+        res = self.git("ls-tree", "-z", "--full-tree", tree_oid, "--", path)
+        if res.returncode != 0:
+            raise self._unanswered(f"{path} in tree {tree_oid[:12]}", res)
+        return next((rec.split("\t", 1)[0] for rec in res.stdout.split("\0") if rec.endswith("\t" + path)), None)
+
+    def holding(self, trees: list[str], wanted: list[tuple[str, str | None]]) -> list[str]:
+        """The trees this clone holds in which every (path, blob id) of `wanted` is so (None: no
+        such path), asked in one call: a quick "no" for most, never the judgement."""
+        if not trees:
+            return []
+        lines = [line for tree in trees for line in (tree, *(f"{tree}:{path}" for path, _oid in wanted))]
+        res = self.git("cat-file", "--batch-check=%(objectname)", stdin="".join(f"{line}\n" for line in lines))
+        answers = res.stdout.splitlines()
+        if res.returncode != 0 or len(answers) != len(lines):
+            raise self._unanswered("which reviewed trees hold the changed files", res)
+        step = len(wanted) + 1
+        return [
+            tree for k, tree in enumerate(trees)
+            if answers[k * step] == tree
+            and all(
+                answer.endswith(" missing") if oid is None else answer == oid
+                for (_path, oid), answer in zip(wanted, answers[k * step + 1:(k + 1) * step])
+            )
+        ]
 
     def ls_tree_entries(self, tree_oid: str) -> dict[str, tuple[str, str]]:
         """{path: (mode, oid)} for every entry in tree_oid."""
@@ -1257,6 +1306,10 @@ class _Receipt:
     marked: bool = False
     # The commits whose standing holds list it (§8, "When it stops: a hold").
     held_by: tuple[str, ...] = ()
+    # The commit the review was made on: where that left main, the whole change under review starts.
+    head: str = ""
+    # Files the reader read beyond the change and named at `review-end --read-list` (rule 4).
+    read: tuple[str, ...] = ()
 
     @property
     def withdrawn(self) -> bool:
@@ -1375,6 +1428,9 @@ def _receipt_of(rid: str, request: dict, receipt: dict) -> _Receipt | None:
         parents = tuple(raw_parents)
     reviewer = receipt.get("reviewer")
     ended = receipt.get("ended")
+    read = receipt.get("read", [])
+    if not isinstance(read, list) or not all(isinstance(path, str) for path in read):
+        return None
     return _Receipt(
         id=rid,
         kind=kind,
@@ -1386,6 +1442,8 @@ def _receipt_of(rid: str, request: dict, receipt: dict) -> _Receipt | None:
         verdict=verdict,
         reviewer=reviewer if isinstance(reviewer, str) else "",
         ended=ended if isinstance(ended, str) else "",
+        head=str(request.get("commitSnapshot") or request.get("head") or ""),
+        read=tuple(read),
     )
 
 
@@ -1640,7 +1698,8 @@ def _reread_lineage(receipts: dict[str, _Receipt], r: _Receipt) -> list[str]:
 
 
 def _find_read_chain(
-    receipts: dict[str, _Receipt], start_tree: str, target_tree: str, *, every: bool = False
+    receipts: dict[str, _Receipt], start_tree: str, target_tree: str, *, every: bool = False,
+    closed: frozenset[str] = frozenset(),
 ) -> list[str] | None:
     """Shortest valid read chain of receipt IDs from start_tree to target_tree, or None.
     With `every`, every link of any such chain: each receipt reached from start_tree that
@@ -1648,14 +1707,16 @@ def _find_read_chain(
 
     Each node is a receipt; a re-read joins where the link it re-reads joins, and the
     chain names both (`_reread_lineage`). The lineages are read over every receipt, the
-    withdrawn ones included, and one that holds a withdrawn receipt joins no chain.
+    withdrawn ones included, and one that holds a withdrawn receipt joins no chain. Nor does a
+    READY review that ends on a tree in `closed`: an open finding's (`_open_findings`).
     """
     if start_tree == target_tree:
         return []
     lineages: dict[str, list[str]] = {}
     for rid, r in receipts.items():
         lineage = _reread_lineage(receipts, r)
-        if not any(receipts[link].withdrawn for link in lineage):
+        is_closed = r.verdict == "READY" and r.tree in closed
+        if not is_closed and not any(receipts[link].withdrawn for link in lineage):
             lineages[rid] = lineage
     queue: deque[tuple[str, list[str]]] = deque()
     visited: set[str] = set()
@@ -1692,6 +1753,76 @@ def _find_read_chain(
     return _dedup_preserve([link for rid in lineages if rid in on_a_chain for link in lineages[rid]])
 
 
+def _open_findings(receipts: dict[str, _Receipt]) -> list[_Receipt]:
+    """The reviews that ended NEEDS_FIX and that no READY re-read settled, newest first. Each
+    closes the change it was shown to every way of coverage, whatever another review of that
+    change ended (the orchestrator, 2026-12-23: a commit whose own later review found a fault
+    was still covered by the earlier READY). Only this clone's reviews are known."""
+    settled = {
+        link
+        for r in receipts.values() if r.verdict == "READY"
+        for lineage in [_reread_lineage(receipts, r)] if not any(receipts[link].withdrawn for link in lineage)
+        for link in lineage
+    }
+    return sorted(
+        (
+            r for r in receipts.values()
+            if r.verdict == "NEEDS_FIX" and r.kind in ("full", "delta") and r.base is not None
+            and not r.withdrawn and r.id not in settled
+        ),
+        key=lambda r: (r.ended, r.id), reverse=True,
+    )
+
+
+def _findings_on(
+    sandbox: _Sandbox, receipts: dict[str, _Receipt], base: str, commit_tree: str
+) -> list[_Receipt]:
+    """The open findings on what `commit_tree` changes over `base`, newest first: those on the very
+    contents of `commit_tree`, else those shown the same change (rule 4's comparison), or the last
+    step of it: what the reviewed commit changed over where it left main is the whole change."""
+    base_tree = sandbox.tree_of(base)
+    if base_tree == commit_tree:
+        return []
+    findings = _open_findings(receipts)
+    on = [r for r in findings if r.tree == commit_tree]
+    if on or not findings:
+        return on
+    change = sandbox.changes(base_tree, commit_tree)
+    _starts, ends = _trees_with(sandbox, change, [], [r.tree for r in findings])
+    shown: list[tuple[_Receipt, str]] = []
+    for r in findings:
+        if r.tree in ends:
+            shown.append((r, str(r.base)))
+            try:
+                left_main = sandbox.unique_merge_base(r.head, base)
+                shown += [(r, sandbox.tree_of(left_main))] if left_main else []
+            except Unanswered:
+                pass  # the reviewed commit is gone from this clone: only the trees it was shown are left
+    starts, _ends = _trees_with(sandbox, change, [start for _r, start in shown], ends)
+    same = {r.id for r, start in shown if start in starts and sandbox.changes(start, r.tree) == change}
+    return [r for r in findings if r.id in same]
+
+
+def _findings_under(sandbox: _Sandbox, receipts: dict[str, _Receipt], head: str, base: str):
+    """Each open finding on head's change, or on the change of the commit that head, a merge of
+    main, was made from, with that commit: no other review is accepted while one is open."""
+    at: str | None = head
+    while at is not None:
+        at_base = sandbox.unique_merge_base(at, base)
+        if at_base is not None:
+            for finding in _findings_on(sandbox, receipts, at_base, sandbox.tree_of(at)):
+                yield at, finding
+        parents = sandbox.parents_of(at)
+        at = parents[0] if len(parents) == 2 else None
+
+
+def _finding_reason(finding: _Receipt) -> str:
+    return (
+        f"review {finding.id} ended NEEDS_FIX on this change and no READY re-read settled it, so no "
+        "other review of the change covers it"
+    )
+
+
 @dataclass(frozen=True)
 class _Coverage:
     covered: bool
@@ -1716,16 +1847,90 @@ def _not_covered(reason: str) -> _Coverage:
 
 def _integration_reviews(receipts: dict[str, _Receipt], merged_tree: str, commit_tree: str) -> list[str]:
     """The READY integration reviews, not withdrawn, of a merge whose tree is `commit_tree`,
-    each shown git's merge of its parents (`merged_tree`) against it (§4, rule 3)."""
-    return [
-        rid
-        for rid, r in receipts.items()
-        if r.kind == "integration"
-        and not r.withdrawn
-        and r.verdict == "READY"
-        and r.base == merged_tree
-        and r.tree == commit_tree
+    each shown git's merge of its parents (`merged_tree`) against it (§4, rule 3). An integration
+    review has no re-read: only one that ended after the last NEEDS_FIX on the merge settles it."""
+    shown = [
+        r for r in receipts.values()
+        if r.kind == "integration" and not r.withdrawn and r.base == merged_tree and r.tree == commit_tree
     ]
+    rejected = [r.ended for r in shown if r.verdict == "NEEDS_FIX"]
+    return [r.id for r in shown if r.verdict == "READY" and all(_is_after(r.ended, at) for at in rejected)]
+
+
+def _is_after(ended: str, other: str) -> bool:
+    """Whether `ended` is later than `other`; a time that cannot be read is never later."""
+    try:
+        return datetime.fromisoformat(ended) > datetime.fromisoformat(other)
+    except (ValueError, TypeError):
+        return False
+
+
+def _trees_with(
+    sandbox: _Sandbox, change: dict[str, tuple[str, str, str, str]], starts: list[str], ends: list[str]
+) -> tuple[list[str], list[str]]:
+    """Which of `starts` and `ends` can be the two trees of `change`: a few of its files, each
+    asked by its blob in one call, rule out most."""
+    blobs = [(path, e) for path, e in change.items() if "\n" not in path and GITLINK_MODE not in e[:2]][:8]
+    came = sandbox.holding(_dedup_preserve(ends), [(path, e[3] if e[1] != NO_MODE else None) for path, e in blobs])
+    if not came:
+        return [], []
+    return sandbox.holding(
+        _dedup_preserve(starts), [(path, e[2] if e[0] != NO_MODE else None) for path, e in blobs]
+    ), came
+
+
+def _same_change_chains(
+    sandbox: _Sandbox, receipts: dict[str, _Receipt], base_tree: str, commit_tree: str, find_chain, every: bool,
+    closed: frozenset[str] = frozenset(),
+) -> list[list[str]]:
+    """Rule 4: the read chains of the same change on another base (the owner, 2026-12-23): after a
+    rebase, a squash or a new base no chain starts at this base's tree. One is the same change where
+    it changed exactly the files this commit changes over its base, each with the same contents and
+    the same mode before and after. So a file main changed, moved or removed since, a generated one
+    too, is another change. Every other file a review of the chain recorded as read (`read`) must be
+    in this commit as it was where the chain ended. What this clone cannot show is not the same."""
+    change = sandbox.changes(base_tree, commit_tree)
+    chains: list[list[str]] = []
+    if not change:
+        return chains
+    links = [r for r in receipts.values() if r.kind in ("full", "delta") and r.base is not None and not r.withdrawn]
+    starts, ends = _trees_with(
+        sandbox, change, [str(r.base) for r in links], [r.tree for r in links if r.verdict == "READY"]
+    )
+    read_from: dict[str, set[str]] = {}
+    for r in links:
+        read_from.setdefault(r.tree, set()).add(str(r.base))
+    for end in ends:
+        # Only a tree some links lead from to this end can start a chain: thousands of pairs else.
+        leads, back = {end}, [end]
+        while back:
+            back.extend(new := read_from.get(back.pop(), set()) - leads)
+            leads |= new
+        for start in starts:
+            if start not in leads or (start, end) == (base_tree, commit_tree) or not find_chain(start, end):
+                continue
+            try:
+                if sandbox.changes(start, end) != change:
+                    continue
+                # Only the reviews between the two trees can be in the chain.
+                differs = {
+                    path for path in {p for r in links if r.tree in leads for p in r.read}
+                    if sandbox.entry(end, path) != sandbox.entry(commit_tree, path)
+                }
+            except Unanswered:
+                continue
+            chain = find_chain(start, end)
+            if differs:
+                # A review that read one of them is no link here; its lineage is still read.
+                chain = _find_read_chain(
+                    {rid: replace(r, marked=r.marked or not differs.isdisjoint(r.read)) for rid, r in receipts.items()},
+                    start, end, every=every, closed=closed,
+                )
+            if chain:
+                chains.append(chain)
+                if not every:
+                    return chains
+    return chains
 
 
 def _covers_at(
@@ -1738,11 +1943,15 @@ def _covers_at(
     chain_cache: dict[tuple[str, str], list[str] | None],
     *,
     every: bool = False,
+    findings: bool = True,
 ) -> _Coverage:
-    """Evaluate landing-v2.md §4 rules 1-3 for (commit, base): the first way found answers.
+    """Evaluate landing-v2.md §4 rules 1-3, and rule 4 (`_same_change_chains`), for (commit, base):
+    the first way found answers.
     With `every`, each "there is" is read as "every": the traversal goes on past the first
     way, and the answer holds every review of every way, its every chain and integration
     review (§8, "What it marks"). `publish` stops at the first; `withdraw` takes them all.
+    An open finding on the commit's change closes every way (`_open_findings`). With `every`, or
+    without `findings`, the question is what a cover rests on, and no finding is asked for.
 
     The answer is a function of the commit, the base and the receipts, so it is remembered,
     with what git did not answer (`Unanswered`): the judgement stops at this commit, which in
@@ -1754,10 +1963,13 @@ def _covers_at(
     if key in in_progress:
         return _not_covered("cycle in coverage recursion")
 
+    findings = findings and not every
+    closed = frozenset(r.tree for r in _open_findings(receipts)) if findings else frozenset()
+
     def find_chain(start_t: str, target_t: str) -> list[str] | None:
         ckey = (start_t, target_t)
         if ckey not in chain_cache:
-            chain_cache[ckey] = _find_read_chain(receipts, start_t, target_t, every=every)
+            chain_cache[ckey] = _find_read_chain(receipts, start_t, target_t, every=every, closed=closed)
         return chain_cache[ckey]
 
     # With `every`: the ways found so far, and every review of them. In both modes: what git
@@ -1796,6 +2008,8 @@ def _covers_at(
         base_tree = sandbox.tree_of(base)
         if not sandbox.is_ancestor(base, commit):
             return no_further_way(_not_covered(f"base {base} is not an ancestor of {commit}"))
+        for finding in _findings_on(sandbox, receipts, base, commit_tree) if findings else []:
+            return no_further_way(_not_covered(_finding_reason(finding)))
 
         # Rule 1a: X = B itself (includes empty chain when commit_tree == base_tree).
         direct_chain = find_chain(base_tree, commit_tree)
@@ -1834,7 +2048,7 @@ def _covers_at(
                 unanswered.append(f"at {anc_commit[:12]}: {exc}")
                 continue
             cov_anc = under(
-                _covers_at(sandbox, receipts, anc_commit, anc_mb, memo, in_progress, chain_cache, every=every)
+                _covers_at(sandbox, receipts, anc_commit, anc_mb, memo, in_progress, chain_cache, every=every, findings=findings)
             )
             if cov_anc.covered:
                 if chain:
@@ -1868,21 +2082,21 @@ def _covers_at(
         # Rules 2 and 3: commit is a merge of exactly two parents, second on main, first
         # covered; tried only within the bound, a property of the commit and its base (§4).
         parents = sandbox.parents_of(commit)
+        refusal: str | None = None
         if len(parents) == 2:
             merges = sum(1 for anc_commit, _t in ancestors if len(sandbox.parents_of(anc_commit)) == 2)
             if merges > MERGE_DEPTH:
-                return no_further_way(
-                    _not_covered(
-                        f"{merges} merges between base and commit, more than {MERGE_DEPTH}: "
-                        "only a read chain covers it (rule 1)"
-                    )
+                refusal = (
+                    f"{merges} merges between base and commit, more than {MERGE_DEPTH}: "
+                    "only a read chain covers it (rule 1)"
                 )
+        if refusal is None and len(parents) == 2:
             p1, p2 = parents
             if sandbox.is_ancestor(p2, base):
                 p1_mb = sandbox.unique_merge_base(p1, base)
                 if p1_mb is not None:
                     cov_p1 = under(
-                        _covers_at(sandbox, receipts, p1, p1_mb, memo, in_progress, chain_cache, every=every)
+                        _covers_at(sandbox, receipts, p1, p1_mb, memo, in_progress, chain_cache, every=every, findings=findings)
                     )
                     if cov_p1.covered:
                         clean, merged_tree = sandbox.merge_two_parents(p1, p2)
@@ -1909,12 +2123,25 @@ def _covers_at(
                                 answer = found(cov)
                                 if answer is not None:
                                     return answer
-                            return no_further_way(
-                                _not_covered(
-                                    f"rule 3: merge {commit[:12]} differs from git's clean merge of "
-                                    f"{p1[:12]} and {p2[:12]} and has no READY integration receipt"
-                                )
+                            refusal = (
+                                f"rule 3: merge {commit[:12]} differs from git's clean merge of "
+                                f"{p1[:12]} and {p2[:12]} and has no READY integration receipt"
                             )
+
+        # Rule 4: the same change, read on another base.
+        for chain in _same_change_chains(sandbox, receipts, base_tree, commit_tree, find_chain, every, closed):
+            cov = _Coverage(
+                covered=True,
+                rule=4,
+                how="same change reviewed",
+                receipts=list(chain),
+                reason=f"the same change, read on another base: {', '.join(chain)}",
+            )
+            answer = found(cov)
+            if answer is not None:
+                return answer
+        if refusal is not None:
+            return no_further_way(_not_covered(refusal))
 
         # Helpful diagnostic when a receipt ended on commit_tree from a different base tree.
         for rid, r in receipts.items():
@@ -1928,12 +2155,14 @@ def _covers_at(
                 return no_further_way(
                     _not_covered(
                         f"rule 1: receipt {rid} covers tree {commit_tree[:12]} from base "
-                        f"{(r.base or '-')[:12]}, not base {base[:12]} (tree {base_tree[:12]})"
+                        f"{(r.base or '-')[:12]}, not base {base[:12]} (tree {base_tree[:12]}), "
+                        "and what changed over that base is another change (rule 4)"
                     )
                 )
 
         return no_further_way(
-            _not_covered("rule 1: no read chain, clean merge of main, or reviewed integration covers commit")
+            _not_covered("rule 1: no read chain, clean merge of main, reviewed integration or same change read "
+                         "on another base covers commit")
         )
     except Unanswered as exc:
         stop = f"at {commit[:12]}: {exc}"
@@ -1944,9 +2173,9 @@ def _covers_at(
 
 
 def _evaluate_covers(
-    sandbox: _Sandbox, receipts: dict[str, _Receipt], commit: str, base: str
+    sandbox: _Sandbox, receipts: dict[str, _Receipt], commit: str, base: str, *, findings: bool = True
 ) -> _Coverage:
-    return _covers_at(sandbox, receipts, commit, base, {}, set(), {})
+    return _covers_at(sandbox, receipts, commit, base, {}, set(), {}, findings=findings)
 
 
 def _covered_if_ready(
@@ -1954,7 +2183,11 @@ def _covered_if_ready(
 ) -> _Coverage:
     """The rule asked about a review not yet read (§4): is `commit` covered at `base` if the
     review `request` describes, in review-start's shape, ended READY? review-start asks it of
-    its own review, and a refusal of each review it could name."""
+    its own review, and a refusal of each review it could name. The re-read of an open finding is
+    accepted for settling it: what the commit needs after that, `publish` names next."""
+    for _at, finding in _findings_under(sandbox, receipts, commit, base) if request.get("predecessor") else ():
+        if (request["predecessor"], request.get("base"), request.get("tree")) == (finding.id, finding.base, finding.tree):
+            return _Coverage(covered=True, rule=None, how="settles a finding", receipts=[finding.id], reason=None)
     # Named so, not by an id: no receipt of it exists, and the reason may name it.
     this_review = _receipt_of("(this review)", request, {"tree": request.get("tree"), "verdict": "READY"})
     if this_review is None:
@@ -1971,6 +2204,15 @@ def _cure_candidates(
     tree = sandbox.tree_of(head)
     base_tree = sandbox.tree_of(base)
     line = sandbox.ancestors_between(base, head)
+
+    # A re-read of an open finding: no other review is accepted while it is open.
+    for at, finding in _findings_under(sandbox, receipts, head, base):
+        yield (
+            {"kind": "delta", "tree": finding.tree, "base": finding.base, "predecessor": finding.id},
+            f"review-start --delta {finding.id}" + (flag if at == head else f" --commit {at}"),
+            f"it re-reads review {finding.id}, which ended NEEDS_FIX on this change, with the author's "
+            "answer to each finding",
+        )
 
     # A delta continuing the newest NEEDS_FIX on head's line, when no review continues it. A
     # NEEDS_FIX that a review continues as the read chain reads it (a delta from its tree, or
@@ -2114,7 +2356,8 @@ def refusal_before_review(
             "origin's default branch could not be read and this clone tracks no main (`origin/HEAD` "
             f"or `origin/main`), so the rule cannot be asked about this review at the base `publish` takes: {NO_MAIN_CURE}"
         )
-    tree = request.get("tree")
+    # A re-read shows the finding's own trees; the commit asked about is head's.
+    tree = request.get("ofTree") or request.get("tree")
     commit = head if sandbox.tree_of(head) == tree else sandbox.make_commit(str(tree), [head])
     bases = sandbox.merge_bases(commit, tip)
     if not bases:
@@ -2546,7 +2789,16 @@ def _judge_claim(
         return _Claim("shown", live)
     if not holds and not any(r.marked for r in receipts.values()):
         return _Claim("unshown", live, unanswered=live.unanswered)
-    with_marks = _evaluate_covers(sandbox, _without_holds(receipts), commit, base)
+    # What a mark or a hold took is asked of the evidence alone: an open finding is neither.
+    if _evaluate_covers(sandbox, receipts, commit, base, findings=False).covered:
+        # A finding is in the way, or git answered this evaluation and not the first: ask again.
+        again = _evaluate_covers(sandbox, receipts, commit, base) if live.unanswered else live
+        if again.covered:
+            return _Claim("shown", again)
+        if again.unanswered:
+            return _Claim("cannot", again, holds[0]["commit"] if holds else None, again.unanswered)
+        return _Claim("unshown", again)
+    with_marks = _evaluate_covers(sandbox, _without_holds(receipts), commit, base, findings=False)
     if with_marks.covered:
         holding = _holding(receipts, with_marks.receipts)
         if not holding:
@@ -2554,7 +2806,7 @@ def _judge_claim(
         # What the live walk did not get answered stays a question beside `held` (*An answer
         # keeps its stop*).
         return _Claim("held", with_marks, holding[0], live.unanswered)
-    free = _evaluate_covers(sandbox, _as_if_unmarked(receipts), commit, base)
+    free = _evaluate_covers(sandbox, _as_if_unmarked(receipts), commit, base, findings=False)
     if free.covered and not with_marks.unanswered:
         return _Claim("false", free)
     unanswered = tuple(_dedup_preserve([*live.unanswered, *with_marks.unanswered, *free.unanswered]))

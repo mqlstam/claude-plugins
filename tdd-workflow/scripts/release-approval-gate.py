@@ -3443,7 +3443,7 @@ def review_end_problem(cmd: str, payload: dict) -> str | None:
     except ValueError:
         return "Refused before running: `verify-state.py review-end` could not be read. Nothing was used."
     if "--reviewer" not in words or words.index("--reviewer") + 1 >= len(words):
-        return None  # the script itself refuses it and names --reviewer
+        return None  # the script itself names the reader, or refuses and says how to
     reviewer = words[words.index("--reviewer") + 1]
     agent_id = str(payload.get("agent_id") or "")
     if agent_id:

@@ -28,7 +28,17 @@ description, the rule's chosen receipts, ancestry of H, or text matching.
   unchanged paths, without approving a superseded intermediate.
 * A copied receipt is the same review in both clones. Remove withdrawn IDs
   globally and recompute. A later reviewer still saw their own diff. An
-  independent READY review can still supply the missing evidence.
+  independent READY review of another diff can still supply the missing evidence.
+* An open finding closes its change: no success on a commit with the contents a full or
+  delta review of the publishing place ended NEEDS_FIX on, or whose change over its base is,
+  blob for blob, the one that review was shown or the one its reviewed commit makes over where
+  it left the history of that base, unless
+  a READY re-read of that review settled it. No other READY of that change does, made
+  before it or after it. (Until 1.31.0 an independent READY did; a commit whose later
+  review found a fault then published on the earlier one.) Reviews made in other clones
+  do not close it: that clone cannot know them. `Ways.at` judges it, red as `finding`; a
+  refusal for it is the kind `open-finding`. What a withdrawal takes is asked of the
+  evidence alone (`findings` off).
 
 Immediately after every withdrawal, if the server holds the named commit
 and the call could read and write, its newest verify/verdict must be failure.
@@ -324,6 +334,8 @@ Counted as the shape `several-bases-told`.
 **The cure, as named.** A refusal that names a review names it with `--commit <H>`, H the
 refused commit; it names none for a commit that is no branch's head (a commit under a
 branch head, a fork's head). A `--delta <id>` continuing a NEEDS_FIX is named only when
+it is the re-read of an open finding on H's change (followed, it may leave another review to
+make: the harness follows each cure in turn until `publish` publishes), or when
 the newest NEEDS_FIX on H's line (reviews of this place, not withdrawn, not integration
 reviews, whose tree is on the line from the merge base to H) is one no review of the
 place continues, and `<id>` is that one.
@@ -564,7 +576,8 @@ base and the commit whose merge base with the base has the base's tree, with eve
 that commit is covered there; rule 2, a merge whose second parent is under the base and
 whose tree is git's clean merge, with every way its first parent is covered at its merge
 base with the base; rule 3, the same with a READY integration review from the merge's
-tree (conflict markers and all) to the commit's. Rules 2 and 3 count at most 128 two-parent
+tree (conflict markers and all) to the commit's; rule 4, every chain between two other
+trees whose files differ blob for blob as the base's and the commit's do. Rules 2 and 3 count at most 128 two-parent
 commits in the difference from the base, including the merge itself. `oracle.Facts` asks git each fact of the remote's
 commits once. `World.covering` is the one judgment: with no marks, what a withdrawal takes
 (`World.takes`, the union over the judged bases, including only re-reads in the lineage of an actual way);

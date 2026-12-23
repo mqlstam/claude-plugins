@@ -430,6 +430,9 @@ class Recovery(unittest.TestCase):
             def tree(self, c):
                 return str(c)
 
+            def blobs(self, c):
+                return {}
+
             def parents(self, c):
                 return [("M", c[1]-1), ("B", c[1])] if c[0] == "M" and c[1] else []
 
@@ -1538,8 +1541,8 @@ class ObjectBackWithinCall(unittest.TestCase):
                     self.assertEqual(w.server.verdict(g), "pending")
                 original, first = vv._evaluate_covers, []
 
-                def evaluate(sandbox, receipts, commit, base):
-                    cov = original(sandbox, receipts, commit, base)
+                def evaluate(sandbox, receipts, commit, base, **asked):
+                    cov = original(sandbox, receipts, commit, base, **asked)
                     if commit == g and not first:
                         first.append(cov.covered)
                         w.put_back(w.dev, cut)  # back before the next evaluation of G

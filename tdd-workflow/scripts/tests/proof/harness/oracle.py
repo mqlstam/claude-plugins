@@ -20,6 +20,8 @@ class Review:
     continued: Optional[str] = None
     markers: dict = field(default_factory=dict)
     reread: bool = False
+    # The reviewed commit and all under it, newest first, as they were when it was read.
+    trail: tuple = ()
 
     def rereads(self, earlier):
         """Section 1, Ended: a re-read only by its trees, the same diff shown again."""
@@ -45,6 +47,7 @@ PROPERTIES = {
     "names-a-base",     # section 1, Names a base: a success names the base of its call
     "governed",         # section 1, Governed: no success where R is not governed
     "gate-never-takes", # section 1, No success the gate can never take: several bases refused
+    "finding",          # section 1, Ended: no success over an open NEEDS_FIX on the change
     "ended",            # section 1, Ended: a re-read is named with the NEEDS_FIX it settled
     "withdrawn-a",      # section 1, Withdrawn (a): the named commit has no success after
     "withdrawn-b",      # section 1, Withdrawn (b): no open head green on a withdrawn review
@@ -98,6 +101,7 @@ KINDS = {
     "several-bases",   # several merge bases whose count the clone and the server disagree on
     "delta-across-merge",  # a delta continuing a review from before a merge of main into the work
     "held",            # a cover that needs a review a standing hold lists (section 1, Held)
+    "open-finding",    # a NEEDS_FIX of this place on the change, which no READY re-read settled
 }
 
 
@@ -258,6 +262,9 @@ class Facts:
     def tree(self, commit):
         return self.ask(("tree", commit), lambda: tree(self.repo, commit))
 
+    def blobs(self, commit):
+        return self.ask(("blobs", commit), lambda: blobs(self.repo, commit))
+
     def parents(self, commit):
         return self.ask(("parents", commit), lambda: git(
             self.repo, "rev-list", "--parents", "-1", commit).split()[1:])
@@ -276,6 +283,13 @@ class Facts:
             bases = git(self.repo, "merge-base", "--all", a, b).split()
             return bases[0] if len(bases) == 1 else None
         return self.ask(("merge-base", a, b), compute)
+
+    def left(self, trail, base):
+        """The one newest commit of `trail` in the history of `base`, else None."""
+        under = self.ask(("under", base), lambda: set(git(self.repo, "rev-list", base).split()))
+        shared = [c for c in trail if c in under]
+        whole = shared and set(git(self.repo, "rev-list", shared[0]).split()) >= set(shared)
+        return shared[0] if whole else None
 
     def merged(self, left, right):
         """The tree of git's own merge of two parents, and whether it was clean."""
@@ -301,7 +315,9 @@ class Ways:
     is covered there; by rule 2, a merge of two parents, the second under the base, whose
     tree is git's own clean merge of them, with one way its first parent is covered at its
     merge base with the base; by rule 3, as 2 where the tree is not that merge, with one
-    READY integration review from that merge's tree to the commit's. The reviews of a way
+    READY integration review from that merge's tree to the commit's; by rule 4, one chain
+    between two other trees that differ exactly as the base's tree and the commit's do: the
+    same files, each with the same contents before and after. The reviews of a way
     are the lineages of its chains' links and its integration reviews.
 
     Built once for a pool of reviews (in the order made) and asked with a set of marks as
@@ -370,6 +386,34 @@ class Ways:
             frontier |= new
         return reached
 
+    def open_findings(self, live):
+        """Section 1, Ended: the unmarked full and delta reviews that ended NEEDS_FIX and that no
+        READY re-read, itself with an unmarked lineage, settled."""
+        settled, usable = 0, self.usable(live)
+        for i, r in enumerate(self.reviews):
+            if r.verdict == "READY" and usable & 1 << i:
+                settled |= self.lineage[i]
+        return [r for i, r in enumerate(self.reviews)
+                if r.verdict == "NEEDS_FIX" and self.chainable & live & ~settled & 1 << i]
+
+    def finding_on(self, base, commit, live):
+        """The newest open finding on what `commit` changes over `base`, or None: one shown exactly
+        the contents of `commit`, else one shown exactly that change, or whose reviewed commit
+        makes it over where that commit left the history of `base`."""
+        facts = self.facts
+        before, after = facts.blobs(base), facts.blobs(commit)
+        open_ = self.open_findings(live) if before != after else []
+        exact = [r for r in open_ if r.after == after]
+        if exact:
+            return exact[-1]
+        change = self.differences(before, after)
+        for r in reversed(open_):
+            left = facts.left(r.trail, base)
+            if change in [self.differences(r.before, r.after)] + (
+                    [self.differences(facts.blobs(left), r.after)] if left else []):
+                return r
+        return None
+
     def chains(self, start, target, usable):
         """Every review of every read chain from tree `start` to tree `target` (0 for the
         empty chain between equal trees), or None when there is none."""
@@ -399,15 +443,22 @@ class Ways:
         mask = self.chains(start, target, self.usable(self.mask(marks)))
         return None if mask is None else self.ids(mask)
 
-    def at(self, commit, base, live, *, can_merge=None, can_visit=None):
+    def at(self, commit, base, live, *, can_merge=None, can_visit=None, findings=True):
         """(covered, the reviews of every way) of `commit` at `base` with the reviews of
-        `live` unmarked."""
+        `live` unmarked. An open finding on the change of a commit closes it; with `findings`
+        off, only the evidence is asked for."""
         usable = self.usable(live)
         memo, links = {}, {}
+        open_ = self.open_findings(live) if findings else []
+        closed = {r.tree for r in open_}
 
         def chains(start, target):
             if (start, target) not in links:
-                links[start, target] = self.chains(start, target, usable)
+                # No READY review that ends on the tree of an open finding.
+                passes = usable & ~sum(
+                    1 << i for i, r in enumerate(self.reviews) if r.verdict == "READY"
+                    and r.tree in closed)
+                links[start, target] = self.chains(start, target, passes)
             return links[start, target]
 
         facts = self.facts
@@ -422,6 +473,9 @@ class Ways:
             if not facts.is_ancestor(base, commit):
                 return memo[key]
             mine, origin = facts.tree(commit), facts.tree(base)
+            change = self.differences(facts.blobs(base), facts.blobs(commit))
+            if open_ and self.finding_on(base, commit, live):
+                return memo[key]
             covered, mask = False, 0
             # Rule 1, from the base's tree.
             direct = chains(origin, mine)
@@ -456,10 +510,31 @@ class Ways:
                                    if bit & live and start == merged and end == mine)
                         if read:
                             covered, mask = True, mask | below | read
+            # Rule 4: the same change, blob for blob, read on another base.
+            for start, end in self.pairs(change):
+                read = chains(start, end)
+                if read:
+                    covered, mask = True, mask | read
             memo[key] = (covered, mask)
             return memo[key]
 
         return ways(commit, base)
+
+    @staticmethod
+    def differences(before, after):
+        return {p: (before.get(p), after.get(p)) for p in before.keys() | after.keys()
+                if before.get(p) != after.get(p)}
+
+    def pairs(self, change):
+        """Every tree a review starts from with every tree one ends READY on, whose files differ
+        as `change` says and nowhere else."""
+        if not change:
+            return []
+        starts = {r.base: r.before for i, r in enumerate(self.reviews) if self.chainable & 1 << i}
+        ends = {r.tree: r.after for i, r in enumerate(self.reviews)
+                if self.chainable & 1 << i and r.verdict == "READY"}
+        return [(start, end) for start, before in starts.items() for end, after in ends.items()
+                if self.differences(before, after) == change]
 
 
 def explain(missing):

@@ -1746,7 +1746,7 @@ class CureTest(unittest.TestCase):
             started = self._state(w, *argv)
             self.assertEqual(started.returncode, 0, started.stdout)
             rid = re.search(r"^review ([0-9a-f]{16}) ", started.stdout, re.M).group(1)
-            ended = self._state(w, "review-end", rid, "READY", "--reviewer", "native")
+            ended = self._state(w, "review-end", rid, "READY", "--reviewer", "native", "--read-list", "none")
             self.assertEqual(ended.returncode, 0, ended.stdout)
         code, lines = self._publish(w, head)
         self.assertEqual(code, 0, lines)
@@ -2091,7 +2091,7 @@ class LinkedWorktreeTest(unittest.TestCase):
 
         def reviewed(cwd, *args):
             rid = re.search(r"^review ([0-9a-f]{16}) ", cli(cwd, "review-start", *args), re.M).group(1)
-            cli(w.dev, "review-end", rid, "READY", "--reviewer", "native")  # ended through the main checkout
+            cli(w.dev, "review-end", rid, "READY", "--reviewer", "native", "--read-list", "none")  # ended through the main checkout
             return rid
 
         def flow(world: World):

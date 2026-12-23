@@ -80,7 +80,15 @@ command in the project's runtime rule. **Make every changed service run the curr
 working tree** with the project's rebuild or reload procedure: starting a stack reuses
 an image built before the change. Do it again after every fix, and record how
 freshness was established. An answering URL, or a HEAD that matches while changes are
-uncommitted, does not establish it. Never override the stack cap or stop another
+uncommitted, does not establish it. **A small visible change may be proven on staging instead** (owner, 2026-12-23). Small is
+all of these: it changes how something that already exists looks, reads or responds; the
+diff holds code of the interface only, and no route, job, prompt or stored data; and
+reverting the commit undoes it whole. A change with a migration, or one that touches
+billing, sign-in or the removal of data, is never small. When in doubt it is not small.
+Such a change starts no stack: each flow is a line `- [ ] staging: <flow, and what it should
+show>` under `## After release` in the PR body, the summary says "proven on staging", and
+whoever lands it uses each flow on staging and reports it before it goes to production.
+Never override the stack cap or stop another
 session's stack; at the cap, runtime verification is NOT RUN and the rest of VERIFY
 carries on, and the summary names each flow NOT RUN with that reason.
 
@@ -88,7 +96,9 @@ carries on, and the summary names each flow NOT RUN with that reason.
 
 **a. Correctness review.**
 
-- **First start the review:** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-start --full`.
+- **First start the review:** `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-start --full`,
+  with `--reader attested:<providerInstanceId>:<model>` when a delegated thread will read:
+  `review-end` then names that reader itself.
   It fixes the contents under review as a git tree (untracked files included) and
   prints its id, the tree, the base and the `review-end` command with the script's
   absolute path. Put that whole output in the brief. It and `review-end` answer `busy`
@@ -127,9 +137,10 @@ carries on, and the summary names each flow NOT RUN with that reason.
   same round gets a new one) and a title such as
   `VERIFY review <slice> r1`. The task text is the body of
   `${CLAUDE_PLUGIN_ROOT}/agents/correctness-reviewer.md` without its frontmatter,
-  followed by the review request, the review context, and its identity for
-  `review-end`: `attested:<providerInstanceId>:<model>:<clientRequestId>`, the
-  provider and model that really read. Ask every reader the same thing: a correctness
+  followed by the review request and the review context. The provider and model given to
+  `review-start --reader` are the ones that really read: a reader on another one gets its
+  identity in the brief, `--reviewer attested:<providerInstanceId>:<model>:<clientRequestId>`.
+  The conversation that started a review cannot end it. Ask every reader the same thing: a correctness
   question about the change, defects with a concrete failure scenario on a path a real
   caller reaches; never ask it to break, attack or exploit the change. Keep the
   returned `taskId`.
@@ -190,7 +201,9 @@ there is yours to weigh and buys no round.
   ...). Keep the reason for the summary and for the next round. When the review
   ended NEEDS_FIX and you change nothing, `review-start --delta` starts a re-reading
   of the same paths: give the reviewer your reason for each rejected finding, and its
-  verdict decides.
+  verdict decides. Nothing else clears a NEEDS_FIX on an unchanged change: not an earlier
+  READY, not a fresh full review, not a rebase. `publish` refuses until the re-read ends
+  READY, and names it. It knows only the reviews of the clone it runs in.
 - **Style, naming, structure or speculation:** do not act on it. Hold or block only
   for a failing run at this head or a fault a user would hit.
 
@@ -213,9 +226,16 @@ production-code change.
   in Endoxia, `.md` files are prompts and rules. What counts is what the change can
   reach, not its length: one line in authorization, persistence order, concurrency or
   workflow history is production code, and so is one line of a prompt.
-- **Across a merge of main the verdict carries** when the reviewed diff is unchanged:
-  `git diff $(git merge-base HEAD <M>) HEAD | git patch-id --stable` (`<M>` from `origin-commit.py`) gives the
-  same id before and after.
+- **When main moved on the verdict carries by two routes** (owner, 2026-12-23). `publish`
+  judges both and names the review it needs where neither holds.
+  - **A clean merge of main** into the reviewed commit keeps it, also where main changed a
+    file that was read: the merge queue judges the merged result.
+  - **A rebase, a squash or a new base** keeps it when the commit changes exactly the files
+    that were reviewed, each with the same contents and the same mode before and after,
+    and every other file the reader named as read (`review-end --read-list`) still has
+    the contents the reader saw. It is judged by content, never by commit. A file main
+    changed, renamed or removed, a changed mode, a generated file made again, or contents
+    that cannot be read here end the verdict.
 - **Re-run the runtime criteria** whose implementation or prerequisites a fix
   changed, on a stack running the fixed code. A criterion's result is the newest
   round's that ran it.
@@ -226,7 +246,8 @@ production-code change.
 
 - **READY**: the review has no open blocker or major finding. For an observable
   change, runtime verification is READY for every user flow, or names each flow it
-  could not run NOT RUN with its reason; for a change with nothing to
+  could not run NOT RUN with its reason, or the change is small and each flow is owed on
+  staging (step 1); for a change with nothing to
   observe, the reason it is out of scope is stated. Local validation exited `0` on the
   final tree.
 - **NEEDS_FIX**: a real blocker or major finding is open, or validation failed (exit

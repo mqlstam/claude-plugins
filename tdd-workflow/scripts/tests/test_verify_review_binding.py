@@ -54,7 +54,9 @@ class Binding(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_(self, *args):
-        return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.root, capture_output=True, text=True)
+        # Without the ids of the conversation the tests run in: it would be author and reader at once.
+        env = {k: v for k, v in os.environ.items() if k not in ("T3CODE_THREAD_ID", "CLAUDE_CODE_SESSION_ID")}
+        return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.root, capture_output=True, text=True, env=env)
 
     def code(self, *args):
         return self.run_(*args).returncode
@@ -83,12 +85,12 @@ class Binding(unittest.TestCase):
     def test_a_receipt_is_written_once(self):
         review_id, _ = start(self.run_)
         end(self.run_, review_id, "NEEDS_FIX")
-        self.refused("review-end", review_id, "READY", "--reviewer", "native", says=("already ended",))
+        self.refused("review-end", review_id, "READY", "--reviewer", "native", "--read-list", "none", says=("already ended",))
 
     def test_review_end_accepts_reader_on_full_and_delta_but_refuses_on_integration(self):
         rid, _ = start(self.run_)
         self.assertEqual(
-            self.code("review-end", rid, "READY", "--reviewer", "reader:claude:opus-4.6:session-42"), 0
+            self.code("review-end", rid, "READY", "--reviewer", "reader:claude:opus-4.6:session-42", "--read-list", "none"), 0
         )
         head = self.commit("feat: read by merging session")
         cov = vs.covers(str(self.root), head, self.base)
@@ -97,9 +99,9 @@ class Binding(unittest.TestCase):
         # Now create a conflict merge and verify `reader:` is refused on integration review (§4.2).
         self.conflict_merge()
         int_id, _ = start(self.run_, "--integration")
-        self.refused("review-end", int_id, "READY", "--reviewer", "reader:claude:opus-4.6:session-42",
+        self.refused("review-end", int_id, "READY", "--reviewer", "reader:claude:opus-4.6:session-42", "--read-list", "none",
                      says=("integration review cannot be ended as `reader`",))
-        self.assertEqual(self.code("review-end", int_id, "READY", "--reviewer", "native"), 0)
+        self.assertEqual(self.code("review-end", int_id, "READY", "--reviewer", "native", "--read-list", "none"), 0)
 
     def test_review_start_full_commit_snapshots_a_commit_without_touching_working_tree(self):
         head = self.commit("feat: committed work")
@@ -282,7 +284,7 @@ class Binding(unittest.TestCase):
             with self.subTest(reader=reader):
                 (self.root / "app.py").write_text(f"reader = {reader!r}\n")  # contents of its own
                 review_id, _ = start(self.run_)
-                self.assertEqual(self.code("review-end", review_id, "READY", "--reviewer", reader), 0)
+                self.assertEqual(self.code("review-end", review_id, "READY", "--reviewer", reader, "--read-list", "none"), 0)
                 receipt = json.loads((common / "verify-reviews" / f"{review_id}.receipt.json").read_text())
                 self.assertEqual(receipt["reviewer"], reader)
 
@@ -292,7 +294,7 @@ class Binding(unittest.TestCase):
                        "attested:codex:gemini-4-neon.verify-r1"):
             with self.subTest(reader=reader):
                 review_id, _ = start(self.run_)
-                self.assertEqual(self.code("review-end", review_id, "READY", "--reviewer", reader), 0)
+                self.assertEqual(self.code("review-end", review_id, "READY", "--reviewer", reader, "--read-list", "none"), 0)
 
     def test_an_identity_without_its_parts_is_refused(self):
         for reader in ("attested:", "attested:codex", "attested::verify-r1", "attested:codex:a b", "nativex",
@@ -300,7 +302,7 @@ class Binding(unittest.TestCase):
                        "attested:openrouter:deepseek/r1:free:", "reader:", "reader:codex"):
             with self.subTest(reader=reader):
                 review_id, _ = start(self.run_)
-                self.refused("review-end", review_id, "READY", "--reviewer", reader,
+                self.refused("review-end", review_id, "READY", "--reviewer", reader, "--read-list", "none",
                              says=("attested:<provider>:<model>:<clientRequestId>",))
 
     # --- integration of main ---------------------------------------------------------
