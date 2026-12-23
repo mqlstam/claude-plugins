@@ -26,6 +26,7 @@ class OwnerQuestion(unittest.TestCase):
         os.makedirs(cache)
         self.link = os.path.join(cache, "sweep-checkout")
         os.symlink(self.new, self.link)
+        os.symlink(self.home, os.path.join(self.home, "linked"))
         self.write("q.json", QUESTION)
         self.write("info.json", INFO)
         self.write("own.json", INFO)
@@ -61,6 +62,7 @@ class OwnerQuestion(unittest.TestCase):
             (heredoc + "timeout 60 node scripts/owner-dm.mjs --file ~/dm/q1.json; echo rc=$?", None, "dm/q1.json"),
             (f"W={self.old}; S=~/dm\ncat > q1.json <<EOF\n{QUESTION}\nEOF\ncd $W && node scripts/owner-dm.mjs --file $S/q1.json",
              os.path.join(self.home, "dm"), "dm/q1.json"),
+            ('N="$(date)"; echo "$(jq -r .kind ~/q.json)"; pnpm owner:dm --file ~/q.json', None, "q.json"),
             ("F=~/q.json; jq . $F && pnpm owner:dm --file $F", None, "q.json"),
             # pnpm runs the script in the checkout, whatever folder the shell is in.
             (f"pnpm -C {self.old} owner:dm --file own.json", self.home, "old/own.json"),
@@ -83,6 +85,11 @@ class OwnerQuestion(unittest.TestCase):
             "sed -i s/question/info/ ~/q.json; pnpm owner:dm --file ~/q.json",
             "python3 gen.py && pnpm owner:dm --file ~/q.json",
             "X=$(python3 gen.py); pnpm owner:dm --file ~/q.json",
+            'OUT="$(python3 gen.py)" && pnpm owner:dm --file ~/q.json',
+            "OUT=`python3 gen.py`; pnpm owner:dm --file ~/q.json",
+            'echo "made $(cat ~/info.json | tee ~/q.json)"; pnpm owner:dm --file ~/q.json',
+            f"D=\"${{X:-$HOME}}\"\ncat > \"$D/q.json\" <<'EOF'\n{INFO}\nEOF\npnpm owner:dm --file ~/q.json",
+            f"cat > ~/linked/q.json <<'EOF'\n{INFO}\nEOF\npnpm owner:dm --file ~/q.json",
             "node scripts/owner-dm.mjs --file ../own.json",
             "cat > ~/note.md <<'END-X'\npnpm owner:dm --file ~/q.json\nEND-X",
             "ssh box <<\\EOF\npnpm owner:dm --file ~/q.json\nEOF",

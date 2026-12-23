@@ -135,6 +135,21 @@ def _is_question(text: str | None) -> bool:
     return isinstance(message, dict) and message.get("kind") == "question"
 
 
+def _only_reads(cmd: str) -> bool:
+    """Whether nothing in this text, a command substitution's, can write a file."""
+    masked = mask_inert(cmd)
+    if _WRITES_TO.search(masked):
+        return False
+    for start, end, _ in simple_commands(masked):
+        try:
+            words = read_words(cmd[start:end].strip(), 0)[0]
+        except Unreadable:
+            return False
+        if words and (words[0].text not in _READS or not all(_only_reads(c) for w in words for c in w.commands)):
+            return False
+    return True
+
+
 def _keeps_the_list(checkout: str) -> bool | None:
     """None when its command cannot be read."""
     source = None
@@ -155,7 +170,7 @@ def _unlisted(cmd: str, cwd: str, home: str) -> tuple[str, dict[str, str]] | Non
         if not _HEREDOC.match(cmd, m.start()):
             return None
     closing = {r.end for r in regions if r.kind == "heredoc"}  # where the line that ends one starts
-    files: dict[str, str | None] = {}  # what a heredoc of this command writes
+    files: dict[str, str] = {}  # what a heredoc of this command writes
     on_disk = True  # whether a file still says what it does now
     depth, before = 0, ""
     for start, end, after in simple_commands(masked):
@@ -170,15 +185,21 @@ def _unlisted(cmd: str, cwd: str, home: str) -> tuple[str, dict[str, str]] | Non
         written = None if opened else next((m for m in (p.match(text) for p in _HEREDOC_FILE) if m), None)
         if written:
             body = next((r for r in regions if r.kind == "heredoc" and start <= r.anchor < end), None)
-            file = os.path.normpath(os.path.join(cwd, written["file"].strip("'\"")))
+            file = os.path.realpath(os.path.join(cwd, written["file"].strip("'\"")))
             literal = body is not None and COMPUTED not in file and "$" not in file and (
                 "'" in written["rest"] or '"' in written["rest"] or not re.search(r"[$`\\]", cmd[body.start:body.end]))
-            files[file] = cmd[body.start:body.end] if literal and not after_or else None
+            if literal and not after_or:
+                files[file] = cmd[body.start:body.end]
+            else:  # which file, or what it says, is not known
+                files, on_disk = {}, False
             continue
         try:
-            words = [w.text for w in read_words(text.lstrip("\n"), 0)[0]]
+            read = read_words(text.lstrip("\n"), 0)[0]
         except Unreadable:
-            words = [COMPUTED]
+            read = None
+        words = [COMPUTED] if read is None else [w.text for w in read]
+        if not all(_only_reads(c) for w in read or () for c in w.commands):
+            files, on_disk = {}, False
         if not words or (words[0] in _READS and not _WRITES_TO.search(masked[start:end])):
             continue
         if opened or words == [COMPUTED]:  # a subshell or a substitution changes files, never this shell
@@ -210,7 +231,7 @@ def _unlisted(cmd: str, cwd: str, home: str) -> tuple[str, dict[str, str]] | Non
                 or any(COMPUTED in w for w in (checkout, *arguments))):
             continue  # a dry run, or what is not read here
         options = {k: os.path.normpath(os.path.join(directory, v)) for k, v in options.items()}
-        file = options["--file"]
+        file = os.path.realpath(options["--file"])
         message = files[file] if file in files else _read(file) if on_disk else None
         if _is_question(message) and _keeps_the_list(checkout) is False:
             return checkout, options
