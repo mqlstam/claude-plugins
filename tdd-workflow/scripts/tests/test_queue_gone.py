@@ -68,7 +68,10 @@ def decide(cmd, rules, origin="https://github.com/EndoxiaBV/Endoxia.git"):
 
 class QueueGoneTest(unittest.TestCase):
     def test_a_merge_is_refused_when_the_queue_is_gone_whatever_approves_it(self):
-        for cmd in (MERGE, f"gh api -X PUT repos/EndoxiaBV/Endoxia/pulls/5101/merge -f sha={SHA}", "git push origin HEAD:main"):
+        for cmd in (MERGE, f"gh api -X PUT repos/EndoxiaBV/Endoxia/pulls/5101/merge -f sha={SHA}", "git push origin HEAD:main",
+                    "gh api -X PATCH repos/EndoxiaBV/Endoxia/git/refs/heads/main -f sha=" + SHA,
+                    "gh api -X PUT repos/EndoxiaBV/Endoxia/contents/a.md -f message=x -f content=eA== -f branch=main",
+                    "gh api -X PUT repos/EndoxiaBV/Endoxia/contents/a.md -f message=x -f content=eA=="):
             reason, _ = decide(cmd, [])
             self.assertIn("names none on main now: STOP", reason or "", cmd)
             self.assertIsNone(decide(cmd, QUEUE)[0], cmd)
@@ -81,6 +84,17 @@ class QueueGoneTest(unittest.TestCase):
         reason, asked = decide("gh pr merge 34 -R mqlstam/claude-plugins --squash", [])
         self.assertIsNone(reason)
         self.assertEqual(asked, [])
+
+    def test_a_push_is_placed_by_its_path_when_the_host_is_not_githubs_name(self):
+        for remote, lands in (("git@github-work:mqlstam/claude-plugins.git", True),
+                              ("https://gitlab.com/someone/thing.git", True), ("/srv/git/thing.git", True),
+                              ("git@github-work:EndoxiaBV/Endoxia.git", False), ("work:Endoxia", False)):
+            world = gate.World(run=lambda argv, **_k: subprocess.CompletedProcess(
+                argv, 0, "[]" if argv[0] == "gh" else remote + "\n", ""))
+            why = world.queue_problem(None, HERE, "origin")
+            self.assertEqual(why is None, lands, (remote, why))
+        self.assertIn("push to its URL", why)
+        self.assertIn("`-R owner/name`", world.queue_problem(None, gate.UNRESOLVED_DIR, None))
 
     def test_mode_and_publish_name_no_direct_route(self):
         def gh(args, *_a):

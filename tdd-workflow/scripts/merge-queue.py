@@ -80,13 +80,15 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import subprocess
 import sys
 import time
 from datetime import datetime
 
-import queued_repos
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import queued_repos  # noqa: E402
 
 # One slice of a background queue wait: 28 min fits under the harness's 30-min default
 # background command timeout and above the 23.7-min measured queue median (landing-v2 §12).
