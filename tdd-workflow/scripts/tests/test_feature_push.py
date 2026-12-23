@@ -76,7 +76,7 @@ class FeaturePushTest(unittest.TestCase):
 
     def test_a_push_of_head_after_a_move_names_its_branch(self):
         """Each of these once passed while real git pushed main."""
-        for moves in ("git switch main", "git checkout main -q", "git checkout main 2>/dev/null", "git -C . switch main", "git \\\n switch main",
+        for moves in ("git switch -c t3/n", "git switch main", "git checkout main -q", "git checkout main 2>/dev/null", "git -C . switch main", "git \\\n switch main",
                       "git switch $B", "git switch -", "git checkout HEAD", "git checkout -f HEAD", "git checkout docs", "git checkout Dockerfile",
                       "git checkout '*'", "git checkout --conflict merge main", "git switch -c t3/n && git switch -", "git switch -c t3/n || true",
                       "! git switch -c t3/n", "git rebase t3/x main", "git branch -m a b", "git symbolic-ref HEAD refs/heads/main",
@@ -86,10 +86,11 @@ class FeaturePushTest(unittest.TestCase):
                     self.assertIsNotNone(verdict(f"{moves} && {push}", branch=branch), moves)
         for stays in ("echo $A $B", "git add -A -- . ':!x'", "git checkout -- f", "git checkout t3/x -- f", "git rebase origin/main", "git branch -d t3/x", "git commit -m 'git switch main'"):
             self.assertIsNone(verdict(f"{stays} && git push origin HEAD > ~/p.log 2>&1"), stays)
-        for makes in ("git switch main && git pull -q && git switch -c t3/n", "git checkout -qb t3/n origin/main && git commit -qam x",
-                      'cd /w && git switch -c "$B" origin/main'):
-            self.assertIsNone(verdict(f"{makes} && git push -u origin HEAD > ~/p.log 2>&1", branch="main"), makes)
         self.assertIsNone(verdict("git push -u origin HEAD && git checkout main"))
+        self.assertIsNone(verdict("git switch -c t3/n origin/main && git push -u origin t3/n > ~/p.log 2>&1"))
+        said = gate.decide_bash({"tool_input": {"command": "git switch -c t3/n && git push -u origin HEAD"}, "cwd": "/repo"}, None,
+                                branch_of=lambda _d: "t3/x", scope=gate.GUARD_ALL)
+        self.assertTrue(said.startswith("Refused before running: name the branch: `git push -u origin <branch>`"), said)
         self.assertIsNone(verdict("git switch main && git push origin t3/x > ~/p.log 2>&1"))
 
 

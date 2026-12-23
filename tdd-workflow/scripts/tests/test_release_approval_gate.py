@@ -1795,9 +1795,9 @@ class GitConfigOnPushTest(unittest.TestCase):
     def test_a_push_without_an_explicit_refspec_is_refused(self):
         for cmd in ("git push", "git push origin", "git push -u", "git push -q origin",
                     "git -C /repo push origin"):
-            refused_before_running(self, self.decide(cmd), "no explicit refspec", cmd)
+            refused_before_running(self, self.decide(cmd), "name the branch: `git push -u origin <branch>`", cmd)
             refused_before_running(self, self.decide(cmd, ALL_APPROVALS, branch="main"),
-                                   "no explicit refspec", cmd)
+                                   "name the branch: `git push -u origin <branch>`", cmd)
 
     def test_a_push_without_configuration_and_other_git_configuration_are_allowed(self):
         self.assertIsNone(self.decide("git push origin main", "quickship", branch="main"))

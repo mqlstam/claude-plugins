@@ -1939,11 +1939,9 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
             if _help_only(view.args) or not (host_unknown or scope.guards(
                     repo_dirs, also_dirs=(*walked, *passed, *dirs), remotes=remotes)):
                 continue
-            def head(d: str, start=start) -> str | None:
-                return _head_after(cmd, commands, masked, start, None if _unresolved(d) else branch_of(d))
-
+            moved = _branch_may_move(cmd, commands, masked, start)
             if not (git_elsewhere or host_unknown) and _feature_push(
-                    cmd, start, {e for _, e, _ in commands}, repo_dirs, head, nested,
+                    cmd, start, {e for _, e, _ in commands}, repo_dirs, branch_of, moved, nested,
                     lambda text: _releases(text, run_dirs[0], branch_of, scope, view_env)):
                 continue
             judged()  # every other push: a ref through `$X` could be main
@@ -1961,11 +1959,10 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
                 # Round-6 review: without a refspec git pushes what its configuration
                 # says (push.default, remote.<name>.push, the upstream), so the
                 # destination is not known here.
-                problem("no explicit refspec (a bare `git push` or `git push origin` pushes what git's "
-                        "configuration says; name the branch: `git push origin <branch>`)")
+                problem(UNNAMED_PUSH.format(why="git's configuration decides what a push without a branch updates"))
             repo_dir = repo_dirs[0] if len(repo_dirs) == 1 else tuple(repo_dirs)
             before = set(classes)
-            _classify_push(view.args, repo_dir, dest, branch_of, classes, details, add, effect, cmd, head, problem)
+            _classify_push(view.args, repo_dir, dest, branch_of, classes, details, add, effect, cmd, moved, problem)
             if view.via_app and classes - before:
                 problem(f"a release push run through {APP_WRAPPER}, which pushes only a feature branch")
             continue
@@ -2124,65 +2121,49 @@ def _releases(text: str, cwd: str, branch_of, scope: RepoScope, env: dict[str, s
 _SHORT_PUSH_OPTIONS = re.compile(r"-[quvn]+")
 
 
-MOVED = "\0"  # `HEAD` may stand on another branch than the one read before the call
 _GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
-_MAKES_BRANCH = re.compile(r"-[a-zA-Z]*[cCbB]|--create|--force-create|--orphan")
 
 
-def _made_branch(sub: str, args: list[str]) -> str | None:
-    """The branch `git switch -c <name>` or `git checkout -b <name>` makes and stands on. MOVED for any
-    other command that may change the branch, None for one that does not."""
-    if sub == "checkout" and "--" in args and args[args.index("--") + 1:]:
-        return None  # it restores the paths after `--`
+# The whole refusal, the form that passes first: the agent gets on at once.
+UNNAMED_PUSH = "name the branch: `git push -u origin <branch>`; {why}, so what this push updates cannot be read here"
+
+
+def _may_move_branch(sub: str, args: list[str]) -> bool:
+    """Whether `git <sub> <args>` may leave another branch checked out."""
     if sub in ("checkout", "switch"):
-        at = next((k for k, a in enumerate(args) if _MAKES_BRANCH.fullmatch(a)), None)
-        name = args[at + 1] if at is not None and at + 1 < len(args) else COMPUTED
-        if COMPUTED not in name and not name.startswith("-"):
-            return name
-        # git makes no branch `main` where one exists, unless told to move it (`-B`, `-C`).
-        return "a-new-branch" if at is not None and at + 1 < len(args) and args[at] in ("-b", "-c", "--create") and name != "-" else MOVED
+        return not (sub == "checkout" and "--" in args and args[args.index("--") + 1:])  # paths after `--`
     if sub == "rebase":
-        return MOVED if sum(not a.startswith("-") for a in args) > 1 else None  # `git rebase <upstream> <branch>`
+        return sum(not a.startswith("-") for a in args) > 1  # `git rebase <upstream> <branch>`
     if sub == "branch":
-        return MOVED if any(re.match(r"-[a-zA-Z]*[mM]|--move", a) for a in args) else None
-    return MOVED if sub == "symbolic-ref" or COMPUTED in sub else None
+        return any(re.match(r"-[a-zA-Z]*[mM]|--move", a) for a in args)
+    return sub == "symbolic-ref" or COMPUTED in sub
 
 
-def _head_after(cmd: str, commands: list[tuple[int, int, str]], masked: str, start: int, now: str | None) -> str | None:
-    """The branch `HEAD` stands on at the push at `start`: `now`, unless the call moves it. Followed is only a
-    branch the call makes by name with nothing but `&&` between it and the push; after any other move it is
-    MOVED, and the push names its branch. Telling where every other move lands takes git itself: four
-    reviews of 2026-12-23 each found one more that was read wrong and let a push reach main."""
-    earlier = [c for c in commands if c[0] < start]
-    for k, (s, e, _) in enumerate(earlier):
+def _branch_may_move(cmd: str, commands: list[tuple[int, int, str]], masked: str, start: int) -> bool:
+    """Whether a command of the call before the push at `start` may change the branch `HEAD` names. Where to
+    is not followed: five reads of 2026-12-23 each found one more switch read wrong, and a push of main
+    let through. Such a push names its branch."""
+    for s, e, _ in commands:
         text = masked[s:e]
-        if not re.search(r"\bgit\b|\$", text):
+        if s >= start or not re.search(r"\bgit\b|\$", text):
             continue
         try:
             words = [w.text for w in read_words(cmd, s)[0]]
         except Unreadable:
             if re.search(r"\b(?:checkout|switch|symbolic-ref)\b", text):
-                now = MOVED
+                return True
             continue
         # `git`, or `$G` where a command stands: `echo $A $B` names none.
-        at = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] == "git" or (
-            w == COMPUTED and all(b in _SHELL_KEYWORDS or _ASSIGNMENT.match(b) for b in words[:i]))), None)
-        if at is None:
-            continue
-        i = at + 1
+        i = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] == "git" or (
+            w == COMPUTED and all(b in _SHELL_KEYWORDS or _ASSIGNMENT.match(b) for b in words[:i]))), len(words)) + 1
         while i < len(words) and words[i].startswith("-"):
             i += 2 if words[i] in _GIT_VALUE_OPTIONS else 1
-        made = _made_branch(words[i], words[i + 1:]) if i < len(words) else None
-        if made is None:
-            continue
-        certain = (words[at] == "git" and i == at + 1 and all(w in _SHELL_KEYWORDS and w != "!" for w in words[:at])
-                   and (k == 0 or earlier[k - 1][2] in ("&&", ";", "\n")) and all(sep == "&&" for _, _, sep in earlier[k:])
-                   and not any(re.match(r"\s*(?:cd|pushd|popd)\b", masked[a:b]) for a, b, _ in earlier[k + 1:]))
-        now = made if certain else MOVED
-    return now
+        if i < len(words) and _may_move_branch(words[i], words[i + 1:]):
+            return True
+    return False
 
 
-def _feature_push(cmd: str, start: int, ends: set[int], repo_dirs: list[str], head, nested: bool, releases) -> bool:
+def _feature_push(cmd: str, start: int, ends: set[int], repo_dirs: list[str], branch_of, moved: bool, nested: bool, releases) -> bool:
     """Whether the `git push` at `start` is shown to update branches other than main and nothing
     else, whatever its quotes, variables, pipe or log file: every destination is written out.
     650 of the 764 calls the gate refused for their form in the 16 days to 2026-12-23 were such
@@ -2227,7 +2208,7 @@ def _feature_push(cmd: str, start: int, ends: set[int], repo_dirs: list[str], he
             return False
         kind, name = push_refs.destination(f"x:{target}")
         if kind == "head":
-            names = [None if head(d) == MOVED else head(d) for d in repo_dirs]
+            names = [None if moved or _unresolved(d) else branch_of(d) for d in repo_dirs]
         else:
             names = [name]
         if kind not in ("branch", "head") or any(
@@ -2237,7 +2218,7 @@ def _feature_push(cmd: str, start: int, ends: set[int], repo_dirs: list[str], he
 
 
 def _classify_push(args: list[str], repo_dir: str, remote: str | None, branch_of, classes: set[str],
-                   details: dict | None, add, effect, cmd: str, head, problem) -> None:
+                   details: dict | None, add, effect, cmd: str, moved: bool, problem) -> None:
     """The release classes of `git push <args>` run in `repo_dir` to `remote`."""
     positional: list[str] = []
     skip = False
@@ -2301,11 +2282,10 @@ def _classify_push(args: list[str], repo_dir: str, remote: str | None, branch_of
                 current_branch_needed = True
         # A repository named only when the command runs may be on main.
         if current_branch_needed and any(
-                _unresolved(d) or head(d) in _MAIN_BRANCHES for d in _dirs_of(repo_dir)):
+                _unresolved(d) or branch_of(d) in _MAIN_BRANCHES for d in _dirs_of(repo_dir)):
             mine.add("push-main")
-        elif current_branch_needed and any(head(d) == MOVED for d in _dirs_of(repo_dir)):
-            problem("a push of the current branch after a command that may have changed it; name the branch: "
-                    "`git push origin <branch>`")
+        if current_branch_needed and moved:
+            problem(UNNAMED_PUSH.format(why="a command before it may switch the branch"))
     if "push-main" in mine:
         effect()
     if "push-main" in mine and details is not None:
@@ -3475,13 +3455,14 @@ def decide_bash(payload: dict, resolver: SkillResolver, read=build_ledger,
                        scope=scope, piped=piped, details=details, env=inherited_env())
     problem = release_shape_problem(cmd, details.get("shape_at", []), details.get("strict_at", [])) or next(
         iter(details.get("problems", [])), None)
+    if problem and not payload.get("agent_id") and problem.startswith("name the branch: "):
+        return f"Refused before running: {problem}. Nothing was used."
     if problem and not payload.get("agent_id"):
         return (f"Refused before running: write the release command as plain words, one release "
                 f"per command, e.g. {RELEASE_SHAPE_EXAMPLE}, `gh pr merge <PR> --squash "
                 f"--match-head-commit <SHA>` or `gh workflow run promote.yml -f sha=<SHA>`; its output "
-                f"may go to a file. This one has {problem}, so what it releases cannot be read here. A "
-                f"push to a feature branch is no release: quotes, a variable, a pipe or a log file are fine "
-                f"once its remote and destination are written out and nothing is set before `git`: `git push origin \"$SHA\":refs/heads/<branch>`. Nothing was used.")
+                f"may go to a file. This one has {problem}. A push to a feature branch passes as "
+                f"`git push origin <commit>:refs/heads/<branch>`, with nothing set before `git`. Nothing was used.")
     if not classes:
         return None
     if "review" in classes:
