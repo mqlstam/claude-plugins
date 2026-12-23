@@ -24,7 +24,7 @@ import re
 import shlex
 
 from shell_text import inert_regions, mask_inert, simple_commands
-from shell_words import COMPUTED, Unreadable, read_words
+from shell_words import COMPUTED, Unreadable, Word, read_words
 
 SCRIPT = os.path.join("scripts", "owner-dm.mjs")
 # The module through which the command keeps the list: one that does not load it cannot.
@@ -135,17 +135,21 @@ def _is_question(text: str | None) -> bool:
     return isinstance(message, dict) and message.get("kind") == "question"
 
 
+def _words(text: str) -> list[Word] | None:
+    try:
+        return read_words(text, 0)[0]
+    except Unreadable:
+        return None
+
+
 def _only_reads(cmd: str) -> bool:
     """Whether nothing in this text, a command substitution's, can write a file."""
     masked = mask_inert(cmd)
     if _WRITES_TO.search(masked):
         return False
     for start, end, _ in simple_commands(masked):
-        try:
-            words = read_words(cmd[start:end].strip(), 0)[0]
-        except Unreadable:
-            return False
-        if words and (words[0].text not in _READS or not all(_only_reads(c) for w in words for c in w.commands)):
+        words = _words(cmd[start:end].strip())
+        if words is None or words and (words[0].text not in _READS or not all(_only_reads(c) for w in words for c in w.commands)):
             return False
     return True
 
@@ -185,18 +189,15 @@ def _unlisted(cmd: str, cwd: str, home: str) -> tuple[str, dict[str, str]] | Non
         written = None if opened else next((m for m in (p.match(text) for p in _HEREDOC_FILE) if m), None)
         if written:
             body = next((r for r in regions if r.kind == "heredoc" and start <= r.anchor < end), None)
-            file = os.path.realpath(os.path.join(cwd, written["file"].strip("'\"")))
-            literal = body is not None and COMPUTED not in file and "$" not in file and (
+            target = _words(written["file"])
+            literal = body is not None and target and COMPUTED not in target[0].text and (
                 "'" in written["rest"] or '"' in written["rest"] or not re.search(r"[$`\\]", cmd[body.start:body.end]))
             if literal and not after_or:
-                files[file] = cmd[body.start:body.end]
+                files[os.path.realpath(os.path.join(cwd, target[0].text))] = cmd[body.start:body.end]
             else:  # which file, or what it says, is not known
                 files, on_disk = {}, False
             continue
-        try:
-            read = read_words(text.lstrip("\n"), 0)[0]
-        except Unreadable:
-            read = None
+        read = _words(text.lstrip("\n"))
         words = [COMPUTED] if read is None else [w.text for w in read]
         if not all(_only_reads(c) for w in read or () for c in w.commands):
             files, on_disk = {}, False

@@ -63,6 +63,7 @@ class OwnerQuestion(unittest.TestCase):
             (f"W={self.old}; S=~/dm\ncat > q1.json <<EOF\n{QUESTION}\nEOF\ncd $W && node scripts/owner-dm.mjs --file $S/q1.json",
              os.path.join(self.home, "dm"), "dm/q1.json"),
             ('N="$(date)"; echo "$(jq -r .kind ~/q.json)"; pnpm owner:dm --file ~/q.json', None, "q.json"),
+            (f"D={self.home}/dm\ncat > \"$D\"/n.json <<'EOF'\n{QUESTION}\nEOF\npnpm owner:dm --file \"$D\"/n.json", None, "dm/n.json"),
             ("F=~/q.json; jq . $F && pnpm owner:dm --file $F", None, "q.json"),
             # pnpm runs the script in the checkout, whatever folder the shell is in.
             (f"pnpm -C {self.old} owner:dm --file own.json", self.home, "old/own.json"),
@@ -89,6 +90,8 @@ class OwnerQuestion(unittest.TestCase):
             "OUT=`python3 gen.py`; pnpm owner:dm --file ~/q.json",
             'echo "made $(cat ~/info.json | tee ~/q.json)"; pnpm owner:dm --file ~/q.json',
             f"D=\"${{X:-$HOME}}\"\ncat > \"$D/q.json\" <<'EOF'\n{INFO}\nEOF\npnpm owner:dm --file ~/q.json",
+            f"cat > \"$HOME\"/q.json <<'EOF'\n{INFO}\nEOF\npnpm owner:dm --file \"$HOME\"/q.json",
+            f"cat > ~/q.jso? <<'EOF'\n{INFO}\nEOF\npnpm owner:dm --file ~/q.json",
             f"cat > ~/linked/q.json <<'EOF'\n{INFO}\nEOF\npnpm owner:dm --file ~/q.json",
             "node scripts/owner-dm.mjs --file ../own.json",
             "cat > ~/note.md <<'END-X'\npnpm owner:dm --file ~/q.json\nEND-X",
