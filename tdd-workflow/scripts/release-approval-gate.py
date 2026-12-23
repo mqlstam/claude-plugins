@@ -1939,12 +1939,11 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
             if _help_only(view.args) or not (host_unknown or scope.guards(
                     repo_dirs, also_dirs=(*walked, *passed, *dirs), remotes=remotes)):
                 continue
-            def heads(d: str, start=start) -> set[str]:
-                now = {UNKNOWN_BRANCH if _unresolved(d) else branch_of(d) or UNKNOWN_BRANCH}
-                return _head_branches(cmd, commands, masked, start, d, now)
+            def head(d: str, start=start) -> str | None:
+                return _head_after(cmd, commands, masked, start, None if _unresolved(d) else branch_of(d))
 
             if not (git_elsewhere or host_unknown) and _feature_push(
-                    cmd, start, {e for _, e, _ in commands}, repo_dirs, heads, nested,
+                    cmd, start, {e for _, e, _ in commands}, repo_dirs, head, nested,
                     lambda text: _releases(text, run_dirs[0], branch_of, scope, view_env)):
                 continue
             judged()  # every other push: a ref through `$X` could be main
@@ -1966,7 +1965,7 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
                         "configuration says; name the branch: `git push origin <branch>`)")
             repo_dir = repo_dirs[0] if len(repo_dirs) == 1 else tuple(repo_dirs)
             before = set(classes)
-            _classify_push(view.args, repo_dir, dest, branch_of, classes, details, add, effect, cmd, heads, problem)
+            _classify_push(view.args, repo_dir, dest, branch_of, classes, details, add, effect, cmd, head, problem)
             if view.via_app and classes - before:
                 problem(f"a release push run through {APP_WRAPPER}, which pushes only a feature branch")
             continue
@@ -2125,69 +2124,36 @@ def _releases(text: str, cwd: str, branch_of, scope: RepoScope, env: dict[str, s
 _SHORT_PUSH_OPTIONS = re.compile(r"-[quvn]+")
 
 
-_MAIN_SET = frozenset(_MAIN_BRANCHES)
-UNKNOWN_BRANCH = "\0"  # a branch only the shell or git knows
+MOVED = "\0"  # `HEAD` may stand on another branch than the one read before the call
 _GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
-_REBASE_VALUE_OPTIONS = {"--onto", "-X", "--strategy-option", "-s", "--strategy", "-x", "--exec"}
-_MAKE_BRANCH = {"-c", "-C", "-b", "-B", "--create", "--force-create", "--orphan"}
+_MAKES_BRANCH = re.compile(r"-[a-zA-Z]*[cCbB]|--create|--force-create|--orphan")
 
 
-def _lands_on(sub: str, args: list[str]) -> str | None:
-    """The branch `git <sub> <args>` leaves checked out; None when it leaves the one that was."""
-    if any(a in ("-h", "--help") for a in args):
-        return None
-    names = [a for a in args if not a.startswith("-") or a == "-"]
+def _made_branch(sub: str, args: list[str]) -> str | None:
+    """The branch `git switch -c <name>` or `git checkout -b <name>` makes and stands on. MOVED for any
+    other command that may change the branch, None for one that does not."""
+    if sub == "checkout" and "--" in args and args[args.index("--") + 1:]:
+        return None  # it restores the paths after `--`
     if sub in ("checkout", "switch"):
-        for k, a in enumerate(args):
-            make = next((m for m in _MAKE_BRANCH if a == m or a.startswith(m + "=" if m[1] == "-" else m)), None)
-            if make or (re.match(r"-[a-zA-Z]+$", a) and a[-1] in "cCbB"):  # `-qb <name>`
-                value = a[len(make):].lstrip("=") if make and a != make else (args[k + 1:k + 2] or [UNKNOWN_BRANCH])[0]
-                if COMPUTED not in value:
-                    return value
-                # git makes no branch `main` where one exists, unless told to move it (`-B`, `-C`).
-                return UNKNOWN_BRANCH if make in ("-B", "-C", "--force-create") or a[-1] in "CB" else "a-new-branch"
-        if "--" in args and args[args.index("--") + 1:]:
-            return None  # paths
-        if sub == "checkout" and (len(names) > 1 or not names or "." in names):
-            return None  # paths, of one commit or of the index
-        name = names[0] if len(names) == 1 else UNKNOWN_BRANCH
-        if name in ("HEAD", "@"):
-            return None
-        if any(a in ("-t", "--track", "--track=direct") for a in args):
-            name = name.partition("/")[2] or UNKNOWN_BRANCH  # `-t origin/x` makes `x`
-        return UNKNOWN_BRANCH if COMPUTED in name or name.startswith(("-", "@")) else name.removeprefix("refs/heads/")
-    if sub == "symbolic-ref":
-        return names[1].removeprefix("refs/heads/") if len(names) == 2 and COMPUTED not in names[1] else (
-            UNKNOWN_BRANCH if len(names) > 1 else None)
-    if sub == "branch" and any(re.match(r"-[mM]|--move", a) for a in args):
-        return names[-1] if names and COMPUTED not in names[-1] else UNKNOWN_BRANCH
+        at = next((k for k, a in enumerate(args) if _MAKES_BRANCH.fullmatch(a)), None)
+        name = args[at + 1] if at is not None and at + 1 < len(args) else COMPUTED
+        if COMPUTED not in name and not name.startswith("-"):
+            return name
+        # git makes no branch `main` where one exists, unless told to move it (`-B`, `-C`).
+        return "a-new-branch" if at is not None and at + 1 < len(args) and args[at] in ("-b", "-c", "--create") and name != "-" else MOVED
     if sub == "rebase":
-        names = [a for k, a in enumerate(args) if not a.startswith("-") and args[max(k - 1, 0)] not in _REBASE_VALUE_OPTIONS]
-    if sub == "rebase" and len(names) > 1:
-        return names[-1] if COMPUTED not in names[-1] else UNKNOWN_BRANCH
-    return None
+        return MOVED if sum(not a.startswith("-") for a in args) > 1 else None  # `git rebase <upstream> <branch>`
+    if sub == "branch":
+        return MOVED if any(re.match(r"-[a-zA-Z]*[mM]|--move", a) for a in args) else None
+    return MOVED if sub == "symbolic-ref" or COMPUTED in sub else None
 
 
-def _is_branch(directory: str, name: str) -> bool:
-    """Whether the checkout has a branch `name`, its own or one of a remote that git would follow."""
-    return not _unresolved(directory) and bool(_git_out(
-        ["git", "-C", directory, "for-each-ref", "--count=1", f"refs/heads/{name}", f"refs/remotes/*/{name}"]))
-
-
-def _head_branches(cmd: str, commands: list[tuple[int, int, str]], masked: str, start: int, here: str,
-                   now: set[str]) -> set[str]:
-    """The branches HEAD can stand on at the push at `start`, run in `here`: `now`, moved by each `git` command of the
-    call before it. A move replaces what was only where nothing but `&&` joins it to the push, so the
-    push runs only after it; every other move adds one."""
-    earlier, stood = [c for c in commands if c[0] < start], set(now)
-    sure = [False] * len(earlier)
-    for k in range(len(earlier) - 1, -1, -1):
-        moved_dir = re.match(r"\s*(?:cd|pushd|popd)\b", masked[earlier[k][0]:earlier[k][1]])
-        if earlier[k][2] != "&&":
-            break
-        sure[k] = (k == 0 or earlier[k - 1][2] in ("&&", ";", "\n"))
-        if moved_dir:
-            break  # a branch made before it may be another checkout's
+def _head_after(cmd: str, commands: list[tuple[int, int, str]], masked: str, start: int, now: str | None) -> str | None:
+    """The branch `HEAD` stands on at the push at `start`: `now`, unless the call moves it. Followed is only a
+    branch the call makes by name with nothing but `&&` between it and the push; after any other move it is
+    MOVED, and the push names its branch. Telling where every other move lands takes git itself: four
+    reviews of 2026-12-23 each found one more that was read wrong and let a push reach main."""
+    earlier = [c for c in commands if c[0] < start]
     for k, (s, e, _) in enumerate(earlier):
         text = masked[s:e]
         if not re.search(r"\bgit\b|\$", text):
@@ -2195,33 +2161,28 @@ def _head_branches(cmd: str, commands: list[tuple[int, int, str]], masked: str, 
         try:
             words = [w.text for w in read_words(cmd, s)[0]]
         except Unreadable:
-            if re.search(r"\b(?:checkout|switch)\b", text):
-                now = now | {UNKNOWN_BRANCH} | set(re.findall(r"\b(?:main|master)\b", cmd[s:e]))
+            if re.search(r"\b(?:checkout|switch|symbolic-ref)\b", text):
+                now = MOVED
             continue
-        at = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] in ("git", COMPUTED)), None)
+        # `git`, or `$G` where a command stands: `echo $A $B` names none.
+        at = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] == "git" or (
+            w == COMPUTED and all(b in _SHELL_KEYWORDS or _ASSIGNMENT.match(b) for b in words[:i]))), None)
         if at is None:
             continue
-        plain = words[at] == "git" and all(w in _SHELL_KEYWORDS and w != "!" for w in words[:at])
         i = at + 1
         while i < len(words) and words[i].startswith("-"):
-            plain = plain and words[i] not in ("-C", "--git-dir", "--work-tree") and "=" not in words[i]
             i += 2 if words[i] in _GIT_VALUE_OPTIONS else 1
-        if i >= len(words):
+        made = _made_branch(words[i], words[i + 1:]) if i < len(words) else None
+        if made is None:
             continue
-        lands = _lands_on(words[i], words[i + 1:])
-        if lands is None:
-            continue
-        # `git checkout <name>` restores a file of that name where no branch has it, and stays.
-        named = words[i] == "checkout" and lands in words[i + 1:] and not _MAKE_BRANCH & {w[:2] for w in words[i + 1:]}
-        moves = words[i] in ("checkout", "switch") and lands != UNKNOWN_BRANCH and not (named and not _is_branch(here, lands))
-        now = {lands} if moves and plain and sure[k] else now | {lands}
-        stood |= now
-        if lands == UNKNOWN_BRANCH:
-            now = now | stood  # `git switch -`: one it stood on before
+        certain = (words[at] == "git" and i == at + 1 and all(w in _SHELL_KEYWORDS and w != "!" for w in words[:at])
+                   and (k == 0 or earlier[k - 1][2] in ("&&", ";", "\n")) and all(sep == "&&" for _, _, sep in earlier[k:])
+                   and not any(re.match(r"\s*(?:cd|pushd|popd)\b", masked[a:b]) for a, b, _ in earlier[k + 1:]))
+        now = made if certain else MOVED
     return now
 
 
-def _feature_push(cmd: str, start: int, ends: set[int], repo_dirs: list[str], heads, nested: bool, releases) -> bool:
+def _feature_push(cmd: str, start: int, ends: set[int], repo_dirs: list[str], head, nested: bool, releases) -> bool:
     """Whether the `git push` at `start` is shown to update branches other than main and nothing
     else, whatever its quotes, variables, pipe or log file: every destination is written out.
     650 of the 764 calls the gate refused for their form in the 16 days to 2026-12-23 were such
@@ -2266,7 +2227,7 @@ def _feature_push(cmd: str, start: int, ends: set[int], repo_dirs: list[str], he
             return False
         kind, name = push_refs.destination(f"x:{target}")
         if kind == "head":
-            names = [None if n == UNKNOWN_BRANCH else n for d in repo_dirs for n in heads(d)]
+            names = [None if head(d) == MOVED else head(d) for d in repo_dirs]
         else:
             names = [name]
         if kind not in ("branch", "head") or any(
@@ -2276,7 +2237,7 @@ def _feature_push(cmd: str, start: int, ends: set[int], repo_dirs: list[str], he
 
 
 def _classify_push(args: list[str], repo_dir: str, remote: str | None, branch_of, classes: set[str],
-                   details: dict | None, add, effect, cmd: str, heads, problem) -> None:
+                   details: dict | None, add, effect, cmd: str, head, problem) -> None:
     """The release classes of `git push <args>` run in `repo_dir` to `remote`."""
     positional: list[str] = []
     skip = False
@@ -2340,10 +2301,11 @@ def _classify_push(args: list[str], repo_dir: str, remote: str | None, branch_of
                 current_branch_needed = True
         # A repository named only when the command runs may be on main.
         if current_branch_needed and any(
-                _unresolved(d) or heads(d) & _MAIN_SET for d in _dirs_of(repo_dir)):
+                _unresolved(d) or head(d) in _MAIN_BRANCHES for d in _dirs_of(repo_dir)):
             mine.add("push-main")
-        elif current_branch_needed and any(UNKNOWN_BRANCH in heads(d) and branch_of(d) for d in _dirs_of(repo_dir)):
-            problem("`HEAD` after a move to a branch only the shell or git knows")
+        elif current_branch_needed and any(head(d) == MOVED for d in _dirs_of(repo_dir)):
+            problem("a push of the current branch after a command that may have changed it; name the branch: "
+                    "`git push origin <branch>`")
     if "push-main" in mine:
         effect()
     if "push-main" in mine and details is not None:
