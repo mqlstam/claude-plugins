@@ -85,8 +85,10 @@ class PrimaryCheckoutTest(Checkouts):
     the primary checkout's HEAD and files, and a forced worktree removal, are refused."""
 
     def test_a_fetch_that_can_delete_a_shared_reference_names_the_whole_source(self):
-        for command in ("git fetch origin main:refs/remotes/origin/main", "git fetch -q origin +main:refs/remotes/origin/main t3/x"):
-            self.refused(command, word="refs/heads/main:refs/remotes/origin/main")
+        for command in ("git fetch origin main:refs/remotes/origin/main", "git fetch -q origin +main:refs/remotes/origin/main t3/x",
+                        "git fetch origin pull/4391/head:refs/remotes/pr/4391", "git fetch origin $B:refs/remotes/origin/$B"):
+            self.refused(command, word="`git fetch --no-prune …`")
+            self.allowed(command.replace("git fetch", "git fetch --no-prune"))
         for command in ("git fetch origin main", "git fetch origin refs/heads/main:refs/remotes/origin/main",
                         "git fetch origin +refs/heads/*:refs/remotes/origin/*", "git fetch --no-prune origin main:refs/remotes/origin/main",
                         "git fetch origin main:refs/lane/main"):
