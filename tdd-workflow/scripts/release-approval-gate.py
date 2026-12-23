@@ -331,6 +331,7 @@ from shell_text import inert_regions, mask_inert, simple_commands  # noqa: E402
 import agent_app  # noqa: E402
 import push_refs  # noqa: E402
 import queued_repos  # noqa: E402
+from shell_words import COMPUTED, Unreadable, read_words  # noqa: E402
 
 ACTION_CLASSES = ("merge", "push-main", "deploy-tag", "dispatch", "dispatch-staging")
 
@@ -966,24 +967,28 @@ def _stops_at_pipe(masked: str, start: int) -> bool:
     return False
 
 
-# The plain release shape (owner decision 2026-10-20, after four reviews found
-# shell constructs that parsing misread: `2>&1 --tags`, `>/tmp/log\\> --tags`, an
-# escaped `;`). A release command is judged only when every word of it is a plain
-# word or one of a closed list of plainly written redirections; anything else is
-# refused, so the gate never has to interpret shell to count a release.
-_PLAIN_WORD = re.compile(r"[A-Za-z0-9._/:@+=,-]+")
-_PLAIN_REDIRECT = re.compile(r"(?:>>?|2>|&>)[A-Za-z0-9._/:@+=,-]+|2>&1")
-_REDIRECT_OPERATORS = {">", ">>", "2>", "&>"}
+# The shape of a release command (owner decisions 2026-10-20 and 2026-12-23). Four reviews of
+# 2026-10 found shell constructs that parsing misread (`2>&1 --tags`, `>/tmp/log\\> --tags`, an
+# escaped `;`), so what is released is read only from words written out: plain or in quotes, with
+# nothing in them bash computes or an escape changes. What does not say what is released is free:
+# the file the output goes to, and every other command of the call. A push that is shown to go to
+# a feature branch is no release and is not held to this at all (`_feature_push`).
+_PLAIN = r"[A-Za-z0-9._/:@+=,-]"
+_PLAIN_WORD = re.compile(rf"{_PLAIN}+(?=\s|$)")
+_WRITTEN_WORD = re.compile(rf"""(?:{_PLAIN}|'[^']*'|"[^"$`\\!]*")+(?=\s|$)""")
+_WRITTEN_REDIRECT = re.compile(
+    rf"""2>&1(?=\s|$)|(?:[12]?>>?|&>>?)[ \t]*(?:{_PLAIN}|~|\$\w+|\$\{{\w+\}}|'[^']*'|"(?:[^"$`\\]|\$(?!\())*")+(?=\s|$)""")
+_PROGRAM_WORDS = 3  # `gh pr merge`, `git push origin`: what runs is never in quotes
 RELEASE_SHAPE_EXAMPLE = "`gh workflow run deploy.yml --ref main -f target=staging`"
 
 
-def release_shape_problem(cmd: str, starts: list[int]) -> str | None:
-    """Why the release commands starting at `starts` are not in the plain shape,
-    or None. Commands are split at `;`, `&&`, `||`, `|`, a lone `&` and newlines."""
+def release_shape_problem(cmd: str, starts: list[int], strict: list[int] | tuple = ()) -> str | None:
+    """Why the release commands starting at `starts` do not say what they release in words
+    written out, or None. Commands are split at `;`, `&&`, `||`, `|`, a lone `&` and newlines.
+    Those in `strict` (a write through `gh api`, whose payload can release whatever its quotes
+    hold) take plain words only."""
     if not starts:
         return None
-    if "\\" in cmd:
-        return "a backslash (an escape or a line continuation)"
     masked = mask_inert(cmd)
     commands = simple_commands(masked)
     for k, (s, e, sep) in enumerate(commands):
@@ -992,18 +997,21 @@ def release_shape_problem(cmd: str, starts: list[int]) -> str | None:
         before = commands[k - 1][2] if k else ""
         if before in ("(", ")") or sep in ("(", ")"):
             return "a subshell or command substitution around it"
-        words = cmd[s:e].split()
-        i = 0
-        while i < len(words):
-            word = words[i]
-            if word in _REDIRECT_OPERATORS:
-                if i + 1 >= len(words) or not _PLAIN_WORD.fullmatch(words[i + 1]):
-                    return f"the redirection `{word}` without a plain file after it"
-                i += 2
+        text = cmd[s:e]
+        if "\\" in text:
+            return "a backslash in it (an escape or a line continuation)"
+        plain_only = any(s <= p < e for p in strict)
+        i = count = 0
+        while i < len(text):
+            if text[i].isspace():
+                i += 1
                 continue
-            if not (_PLAIN_WORD.fullmatch(word) or _PLAIN_REDIRECT.fullmatch(word)):
-                return f"`{word}`"
-            i += 1
+            word = _WRITTEN_REDIRECT.match(text, i) or \
+                (_PLAIN_WORD if plain_only or count < _PROGRAM_WORDS else _WRITTEN_WORD).match(text, i)
+            if not word:
+                return f"`{text[i:].split()[0]}`"
+            count += 1
+            i = word.end()
     return None
 
 
@@ -1734,6 +1742,7 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
         details.setdefault("unbounded", False)
         details.setdefault("unbounded_why", [])
         details.setdefault("shape_at", [])
+        details.setdefault("strict_at", [])
         details.setdefault("problems", [])
     if not RELEASE_VERB_HINT.search(re.sub(r"[\\'\"]", "", cmd)):
         return classes
@@ -1787,7 +1796,7 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
             plain = re.sub(r"[\\'\"]", "", raw)
             if re.match(r"\s*(?:cd|pushd|popd)\b", plain) and not subshell:
                 moved = [UNRESOLVED_DIR]
-            if re.search(r"\bgit\b|\bgh\b", plain) and re.search(r"\b(?:push|merge|run|rerun|api)\b", plain):
+            if re.search(r"\bgit\b|\bgh\b|^\s*[$`]", plain) and re.search(r"\b(?:push|merge|run|rerun|api)\b", plain):
                 # Unreadable words around git/gh: judge nothing, refuse; the replay
                 # charges what it might have pushed.
                 problem("words that cannot be split (unbalanced quotes or a stray redirection)")
@@ -1848,9 +1857,11 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
         def guarded(where, *slugs: str | None, remotes=()) -> bool:
             return host_unknown or scope.guards(where, *slugs, also_dirs=(*passed, *dirs), remotes=remotes)
 
-        def judged() -> None:
+        def judged(strict: bool = False) -> None:
             if details is not None:
                 details["shape_at"].append(start)
+                if strict:
+                    details["strict_at"].append(start)
 
         def add(cls: str) -> None:
             classes.add(cls)
@@ -1871,7 +1882,7 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
                 # it cannot be shown literal and stays judged.
                 inner_classes = classify(text, run_dirs[0], branch_of, scope, None, inner, env=view_env, nested=True,
                                          also_dirs=tuple(_unique([*passed, *run_dirs])))
-                inner_problem = release_shape_problem(text, inner["shape_at"]) or next(
+                inner_problem = release_shape_problem(text, inner["shape_at"], inner["strict_at"]) or next(
                     iter(inner["problems"]), None)
                 if not (inner_classes or inner_problem):
                     continue
@@ -1901,7 +1912,11 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
             if _help_only(view.args) or not (host_unknown or scope.guards(
                     repo_dirs, also_dirs=(*walked, *passed, *dirs), remotes=remotes)):
                 continue
-            judged()  # every push here: a ref through `$X` could be main
+            if not (git_elsewhere or host_unknown) and _feature_push(
+                    cmd, start, repo_dirs, branch_of, nested,
+                    lambda text: _releases(text, run_dirs[0], branch_of, scope, view_env)):
+                continue
+            judged()  # every other push: a ref through `$X` could be main
             if view.problem:
                 problem(view.problem)
             if any(name.startswith("GIT_CONFIG") for name in view_env):
@@ -1958,7 +1973,7 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
             if method == "GET" or (not nested and _graphql_read(view.args, endpoint, _has_input)
                                    and not _expands(cmd, start, end)):
                 continue
-            judged()
+            judged(strict=True)
             found = _api_effect(endpoint or "", fields, _has_input) if endpoint else ("deploy-tag", None)
             if not found:
                 continue
@@ -2069,6 +2084,72 @@ def _push_destination(args: list[str]) -> str | None:
     return None
 
 
+def _releases(text: str, cwd: str, branch_of, scope: RepoScope, env: dict[str, str]) -> bool:
+    """Whether the command text of a substitution releases, or holds what may."""
+    inner: dict = {}
+    return bool(classify(text, cwd, branch_of, scope, None, inner, env=env, nested=True)
+                or inner.get("shape_at") or inner.get("problems"))
+
+
+# A `git` command that may leave another branch checked out than the one read before the call.
+_MOVES_BRANCH = re.compile(r"\bgit\b[^;&|\n]*\b(?:checkout|switch|symbolic-ref|branch|rebase|worktree)\b")
+# One that leaves main checked out: `HEAD` is main after it, whatever branch was read before the call.
+_MOVES_TO_MAIN = re.compile(r"\bgit\b[^;&|\n]*\b(?:checkout|switch)\s+(?:-\S+\s+)*['\"]?(?:main|master)['\"]?\s*(?:[;&|\n)]|$)")
+_SHORT_PUSH_OPTIONS = re.compile(r"-[quvn]+")
+
+
+def _feature_push(cmd: str, start: int, repo_dirs: list[str], branch_of, nested: bool, releases) -> bool:
+    """Whether the `git push` at `start` is shown to update branches other than main and nothing
+    else, whatever its quotes, variables, pipe or log file: every destination is written out.
+    650 of the 764 calls the gate refused for their form in the 16 days to 2026-12-23 were such
+    pushes. False is not "it releases": the push is then judged as a release is."""
+    try:
+        words = read_words(cmd, start)
+    except Unreadable:
+        return False
+    texts = [w.text for w in words]
+    if any(releases(inner) for w in words for inner in w.commands):
+        return False
+    app = next((k for k, t in enumerate(texts) if t.rsplit("/", 1)[-1] == APP_WRAPPER), None)
+    if app is not None:
+        # The App's wrapper, wherever its path comes from: what follows `run` is what it runs.
+        lead = [t for t in texts[:app] if not (_ASSIGNMENT.match(t) or t in _SHELL_KEYWORDS)]
+        if not re.fullmatch(r"python3?(?: -[A-Za-z]+)*|", " ".join(lead)) or texts[app + 1:app + 2] != ["run"]:
+            return False
+        texts = texts[app + 2:]
+    view = command_view([t.replace(COMPUTED, "$") for t in texts])
+    if view.kind != "git-push" or view.problem or view.env:
+        return False
+    args = texts[len(texts) - len(view.args):] if view.args else []
+    refs = []
+    for arg in args:
+        if not arg.startswith("-"):
+            refs.append(arg)
+        elif COMPUTED in arg or not (arg.split("=", 1)[0] in _PUSH_OPTIONS_ALLOWED
+                                     or _SHORT_PUSH_OPTIONS.fullmatch(arg)):
+            return False
+    if len(refs) < 2 or COMPUTED in refs[0] or (nested and any(COMPUTED in t for t in texts)):
+        return False
+    if _push_option_problem([a for a in args if a.startswith("--force-with-lease") or not a.startswith("-")]):
+        return False
+    for ref in refs[1:]:
+        source, colon, target = ref.lstrip("+").rpartition(":")
+        # One name git takes as it stands: a quoted `*` is a wildcard to git, which can match main.
+        if not re.fullmatch(r"@|[\w./+=-]+", target) or (colon and not source):
+            return False
+        kind, name = push_refs.destination(f"x:{target}")
+        if kind == "head":
+            if _MOVES_BRANCH.search(cmd[:start]):
+                return False
+            names = [None if _unresolved(d) else branch_of(d) for d in repo_dirs]
+        else:
+            names = [name]
+        if kind not in ("branch", "head") or any(
+                not n or n in _MAIN_BRANCHES or n.startswith("deploy-") for n in names):
+            return False
+    return True
+
+
 def _classify_push(args: list[str], repo_dir: str, remote: str | None, branch_of, classes: set[str],
                    details: dict | None, add, effect, cmd: str) -> None:
     """The release classes of `git push <args>` run in `repo_dir` to `remote`."""
@@ -2133,8 +2214,8 @@ def _classify_push(args: list[str], repo_dir: str, remote: str | None, branch_of
             elif kind == "head" or ("$" in ref and "deploy-tag" not in classes | mine):
                 current_branch_needed = True
         # A repository named only when the command runs may be on main.
-        if current_branch_needed and any(_unresolved(d) or branch_of(d) in _MAIN_BRANCHES
-                                         for d in _dirs_of(repo_dir)):
+        if current_branch_needed and (_MOVES_TO_MAIN.search(cmd) or any(
+                _unresolved(d) or branch_of(d) in _MAIN_BRANCHES for d in _dirs_of(repo_dir))):
             mine.add("push-main")
     if "push-main" in mine:
         effect()
@@ -3303,14 +3384,15 @@ def decide_bash(payload: dict, resolver: SkillResolver, read=build_ledger,
     cwd = payload.get("cwd") or os.getcwd()
     classes = classify(cmd, cwd, branch_of=branch_of or branch_reader(cwd),
                        scope=scope, piped=piped, details=details, env=inherited_env())
-    problem = release_shape_problem(cmd, details.get("shape_at", [])) or next(
+    problem = release_shape_problem(cmd, details.get("shape_at", []), details.get("strict_at", [])) or next(
         iter(details.get("problems", [])), None)
     if problem and not payload.get("agent_id"):
         return (f"Refused before running: write the release command as plain words, one release "
                 f"per command, e.g. {RELEASE_SHAPE_EXAMPLE}, `gh pr merge <PR> --squash "
-                f"--match-head-commit <SHA>` or `gh workflow run promote.yml -f sha=<SHA>`, with at "
-                f"most `> /tmp/x 2>&1` after it. This one has {problem}. No quotes, variables, "
-                f"`$(...)`, globs, escapes or other redirections in a release command. Nothing was used.")
+                f"--match-head-commit <SHA>` or `gh workflow run promote.yml -f sha=<SHA>`; its output "
+                f"may go to a file. This one has {problem}, so what it releases cannot be read here. A "
+                f"push to a feature branch is no release and passes in any form that writes its "
+                f"destination out: `git push origin \"$SHA\":refs/heads/<branch>`. Nothing was used.")
     if not classes:
         return None
     if "review" in classes:

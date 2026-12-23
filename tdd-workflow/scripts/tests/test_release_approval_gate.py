@@ -559,8 +559,6 @@ class BashArmTest(unittest.TestCase):
         self.assertIsNone(bash_decision(t, "git push origin deploy-20261007-1 > /tmp/out 2>&1"))
         t = Transcript().typed("claude-tdd-workflow:ship")
         self.assertIsNone(bash_decision(t, "gh pr merge 12 --squash || echo 'merge failed'"))
-        # A quoted argument in the release command itself is outside the plain shape.
-        self.assertIn("write the release command as plain words", bash_decision(t, "gh pr merge 12 --squash --body 'a | b'"))
 
     def test_stops_at_pipe_reads_redirects_and_operators(self):
         cases = {
@@ -1213,12 +1211,12 @@ class OneEffectPerCallTest(unittest.TestCase):
         return reason
 
     def test_a_wildcard_refspec_is_refused(self):
-        # Round-2 review: one deploy approval let this push every matching tag. A glob is
-        # outside the plain shape (round 4); the replay still reads it as bulk and as main.
-        for cmd in ("git push origin 'refs/tags/deploy-*:refs/tags/deploy-*'",
-                    "git push origin refs/heads/*:refs/heads/*"):
+        # Round-2 review: one deploy approval let this push every matching tag. In quotes it is
+        # read for what it is; without them the shell may change it first.
+        for cmd, why in (("git push origin 'refs/tags/deploy-*:refs/tags/deploy-*'", "a wildcard refspec"),
+                         ("git push origin refs/heads/*:refs/heads/*", "write the release command as plain words")):
             reason = bash_decision(Transcript().typed("approve", "deploy quickship"), cmd)
-            self.assertIn("write the release command as plain words", reason, cmd)
+            self.assertIn(why, reason, cmd)
         details = {}
         classes = gate.classify("git push origin 'refs/heads/*:refs/heads/*'", "/repo",
                                 branch_of=on_branch("feature"), details=details)
@@ -1313,16 +1311,27 @@ class ReleaseShapeTest(unittest.TestCase):
         for cmd in ("git push origin deploy-1 >/tmp/log\\> --tags",
                     "git push origin main >/tmp/log\\> master",
                     "git push origin deploy-1 >/tmp/a\\;b --tags",
-                    "echo done\\; && git push origin main",
                     "git push origin \\\nmain"):
             reason = self.decide(cmd)
             self.assertIn("write the release command as plain words", reason, cmd)
             self.assertIn("backslash", reason, cmd)
 
+    def test_what_does_not_say_what_is_released_may_be_written_any_way(self):
+        # As refused in the 16 days to 2026-12-23: the log's path, and a backslash in another command.
+        merge = "gh pr merge 4748 -R EndoxiaBV/Endoxia --squash --match-head-commit 2ad6c97518c3bcb2ee4c2bce89b5707eca55cedb"
+        for cmd in (f"{merge} > ~/scratch/estate-lane/merge.log 2>&1; echo exit=$?; cat ~/scratch/estate-lane/merge.log",
+                    f'{merge} > "$B/merge.log" 2>&1; echo merge=$?', f"{merge} > $B/merge.log",
+                    f"{merge}; gh pr view 4748 --json state -q '\"\\(.state)\"'", f"{merge} --body 'a | b'",
+                    "echo done\\; && git push origin main", 'git push origin "deploy-1"', "git push origin 'deploy-1'"):
+            self.assertIsNone(self.decide(cmd), cmd)
+            self.assertTrue(bash_decision(Transcript().prose("go"), cmd, branch="main").startswith("Blocked: "), cmd)
+
     def test_shell_constructs_in_a_release_command_are_refused(self):
-        for cmd, why in (('git push origin "deploy-1"', '`"deploy-1"`'),
-                         ("git push origin 'deploy-1'", "`'deploy-1'`"),
-                         ("git push origin $TAG", "`$TAG`"),
+        for cmd, why in (("git push origin $TAG", "`$TAG`"),
+                         ('git push origin "$TAG"', '`"$TAG"`'),
+                         ("gh pr merge 5079 --squash --match-head-commit $H", "`$H`"),
+                         ("gh pr merge 1 --squash > $(gh pr merge 2 --squash)", "subshell"),
+                         ('gh pr merge 1 --squash > "$(gh pr merge 2 --squash)"', "`>`"),
                          ("git push origin `git describe`", "`"),
                          ("git push origin deploy-*", "`deploy-*`"),
                          ("git push origin deploy-[12]", "`deploy-[12]`"),
@@ -1332,7 +1341,7 @@ class ReleaseShapeTest(unittest.TestCase):
                          ("gh pr merge 1 --squash < /dev/null", "`<`"),
                          ("gh workflow run deploy.yml <<EOF\nx\nEOF", "`<<EOF`"),
                          ("gh pr merge 1 --squash >| /tmp/o", "`>|`"),
-                         ("gh pr merge 1 --squash 2>", "without a plain file"),
+                         ("gh pr merge 1 --squash 2>", "`2>`"),
                          ("gh api -X DELETE repos/o/r/git/refs/heads/$B", "`repos/o/r/git/refs/heads/$B`")):
             reason = self.decide(cmd)
             self.assertIsNotNone(reason, cmd)
