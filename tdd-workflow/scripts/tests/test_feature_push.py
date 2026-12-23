@@ -42,6 +42,8 @@ class FeaturePushTest(unittest.TestCase):
                 'if test -f x; then git push -q origin t3/1966-document-session-admission; fi',
                 "(cd /w && git push -u origin t3/slice-1866-traffic-by-health > ~/push1.log 2>&1); tail -3 ~/push1.log",
                 "git push -qu origin t3/document-stale-base-guard 2>&1 | tail -2",
+                "git push -u origin \\\n  t3/x 2>&1",
+                'git push origin "$SHA":refs/heads/t3/x # the lane',
                 'git -C "$WT" push origin "+$SHA:refs/heads/t3/x" t3/y'):
             self.assertIsNone(verdict(cmd), cmd)
 
@@ -55,6 +57,14 @@ class FeaturePushTest(unittest.TestCase):
                     'bash -c "git push origin $X:refs/heads/x"', "$G push origin \\\nmain"):
             self.assertIsNotNone(verdict(cmd), cmd)
 
+    def test_a_release_behind_a_push_is_read_as_bash_runs_it(self):
+        nested = 'git push origin "$(git log -1 --format=%H --grep "fix #12")":refs/heads/t3/y'
+        for cmd in (nested + "; git push origin t3/x:main", nested + " && gh pr merge 5 --squash",
+                    "git push origin t3/x; git \\\n push origin t3/x:main", "git push origin t3/x; gh pr \\\n merge 5 --squash",
+                    "git \\\n push origin main"):
+            self.assertIsNotNone(verdict(cmd), cmd)
+        self.assertIsNone(verdict("git status # done \\\ngit push origin t3/x"))
+
     def test_main_and_tags_are_releases_in_any_form(self):
         for cmd in ("git push origin main > ~/x.log", "git push origin 'main'", f'git push origin "{SHA}:refs/heads/main"',
                     "git push origin t3/x HEAD:main > ~/x.log", "git push origin deploy-20261223-1 > ~/x.log",
@@ -64,6 +74,9 @@ class FeaturePushTest(unittest.TestCase):
         self.assertEqual(verdict("git push origin @ > ~/x.log", branch="master"), "push-main")
         # The branch is read before the call: one the call leaves is not where HEAD is.
         self.assertEqual(verdict("git switch main; git push origin HEAD"), "push-main")
+        self.assertEqual(verdict("git switch main; git switch -c t3/n; git push origin HEAD"), "push-main")
+        self.assertIsNone(verdict("git switch main && git pull && git switch -c t3/n && git push -u origin HEAD"))
+        self.assertIsNone(verdict("git checkout -b t3/n && git push -u origin HEAD && git checkout main"))
         self.assertIsNone(verdict("git switch -c t3/new origin/main && git push -u origin HEAD"))
 
 

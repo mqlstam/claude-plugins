@@ -577,6 +577,33 @@ _REDIR_WORD = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s;&|<>()"']+)+""")
 _REDIR_FD = re.compile(r"\d+-?|-")
 
 
+def _commands(masked: str) -> list[tuple[int, int, str]]:
+    """`simple_commands`, a line that ends in a backslash read on with the next: to bash
+    `git \\` and `push origin main` below it are one command."""
+    out: list[tuple[int, int, str]] = []
+    for start, end, sep in simple_commands(masked):
+        if out and out[-1][2] == "\n" and _continued(masked, out[-1][1]):
+            out[-1] = (out[-1][0], end, sep)
+        else:
+            out.append((start, end, sep))
+    return out
+
+
+def _continued(masked: str, newline: int) -> bool:
+    """Whether the newline at `newline` is escaped: an odd number of backslashes before it."""
+    if not newline or masked[newline - 1] != "\\":
+        return False
+    text = masked[:newline]
+    return (len(text) - len(text.rstrip("\\"))) % 2 == 1
+
+
+def _joined(text: str) -> str:
+    """`text` with each escaped newline taken out, as bash does before it reads words."""
+    masked = mask_inert(text)
+    return "".join(c for k, c in enumerate(text) if not (
+        (c == "\n" and _continued(masked, k)) or (text[k + 1:k + 2] == "\n" and _continued(masked, k + 1) and c == "\\")))
+
+
 def _strip_redirects(raw: str) -> str:
     """`raw` with every redirection and its target blanked, wherever it stands:
     `git push origin a 2>&1 b` passes `a b` to git, and so must this. Read on the
@@ -990,7 +1017,7 @@ def release_shape_problem(cmd: str, starts: list[int], strict: list[int] | tuple
     if not starts:
         return None
     masked = mask_inert(cmd)
-    commands = simple_commands(masked)
+    commands = _commands(masked)
     for k, (s, e, sep) in enumerate(commands):
         if not any(s <= p < e for p in starts):
             continue
@@ -1758,7 +1785,7 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
 
     # Comments and heredoc bodies are no commands; quoted words are kept for shlex.
     code = mask_inert(cmd, keep=lambda _c, region: region.kind in ("single", "double"))
-    commands = simple_commands(masked)
+    commands = _commands(masked)
     compound_call = False
     # Where each command can run (round 11). `cd` / `pushd` / `popd` are read from the
     # unquoted words (round 6). A `cd` that fails leaves the shell where it was, and a
@@ -1790,7 +1817,7 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
         subshell = sep in ("|", "|&", "&") or before in ("|", "|&")
         moved: list[str] | None = None  # where a `cd` here leads from each directory
         try:
-            words = shlex.split(_strip_redirects(raw), posix=True)
+            words = shlex.split(_strip_redirects(_joined(raw)), posix=True)
         except (ValueError, Ambiguous):
             words = None
             plain = re.sub(r"[\\'\"]", "", raw)
@@ -1913,7 +1940,7 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
                     repo_dirs, also_dirs=(*walked, *passed, *dirs), remotes=remotes)):
                 continue
             if not (git_elsewhere or host_unknown) and _feature_push(
-                    cmd, start, repo_dirs, branch_of, nested,
+                    cmd, start, {e for _, e, _ in commands}, repo_dirs, branch_of, nested,
                     lambda text: _releases(text, run_dirs[0], branch_of, scope, view_env)):
                 continue
             judged()  # every other push: a ref through `$X` could be main
@@ -1935,7 +1962,8 @@ def classify(cmd: str, cwd: str, branch_of=_current_branch, scope: RepoScope = G
                         "configuration says; name the branch: `git push origin <branch>`)")
             repo_dir = repo_dirs[0] if len(repo_dirs) == 1 else tuple(repo_dirs)
             before = set(classes)
-            _classify_push(view.args, repo_dir, dest, branch_of, classes, details, add, effect, cmd)
+            _classify_push(view.args, repo_dir, dest, branch_of, classes, details, add, effect, cmd,
+                           cmd[:start])
             if view.via_app and classes - before:
                 problem(f"a release push run through {APP_WRAPPER}, which pushes only a feature branch")
             continue
@@ -2094,19 +2122,36 @@ def _releases(text: str, cwd: str, branch_of, scope: RepoScope, env: dict[str, s
 # A `git` command that may leave another branch checked out than the one read before the call.
 _MOVES_BRANCH = re.compile(r"\bgit\b[^;&|\n]*\b(?:checkout|switch|symbolic-ref|branch|rebase|worktree)\b")
 # One that leaves main checked out: `HEAD` is main after it, whatever branch was read before the call.
-_MOVES_TO_MAIN = re.compile(r"\bgit\b[^;&|\n]*\b(?:checkout|switch)\s+(?:-\S+\s+)*['\"]?(?:main|master)['\"]?\s*(?:[;&|\n)]|$)")
+_MOVES_TO_MAIN = re.compile(r"\bgit\b[^;&|\n]*\b(?:checkout|switch)\s+(?:-\S+\s+)*(['\"]?(?:main|master)['\"]?)\s*(?:[;&|\n)]|$)")
 _SHORT_PUSH_OPTIONS = re.compile(r"-[quvn]+")
 
 
-def _feature_push(cmd: str, start: int, repo_dirs: list[str], branch_of, nested: bool, releases) -> bool:
+def _head_may_be_main(before: str) -> bool:
+    """Whether what a call does `before` a push may leave main checked out: it goes to main, and no
+    later move, joined by `&&` alone, leaves it again."""
+    last = None
+    for last in _MOVES_TO_MAIN.finditer(before):
+        pass
+    if not last:
+        return False
+    since = before[last.end(1):]
+    left = _MOVES_BRANCH.search(since)
+    return not left or bool(re.search(r"[;&|\n]", since.replace("&&", "")))
+
+
+def _feature_push(cmd: str, start: int, ends: set[int], repo_dirs: list[str], branch_of, nested: bool, releases) -> bool:
     """Whether the `git push` at `start` is shown to update branches other than main and nothing
     else, whatever its quotes, variables, pipe or log file: every destination is written out.
     650 of the 764 calls the gate refused for their form in the 16 days to 2026-12-23 were such
     pushes. False is not "it releases": the push is then judged as a release is."""
     try:
-        words = read_words(cmd, start)
+        words, stop = read_words(cmd, start)
     except Unreadable:
         return False
+    if cmd[stop:stop + 1] == "#":
+        stop = next((k for k in range(stop, len(cmd)) if cmd[k] == "\n"), len(cmd))
+    if stop not in ends:
+        return False  # the call was split elsewhere: what follows was not read as bash runs it
     texts = [w.text for w in words]
     if any(releases(inner) for w in words for inner in w.commands):
         return False
@@ -2151,7 +2196,7 @@ def _feature_push(cmd: str, start: int, repo_dirs: list[str], branch_of, nested:
 
 
 def _classify_push(args: list[str], repo_dir: str, remote: str | None, branch_of, classes: set[str],
-                   details: dict | None, add, effect, cmd: str) -> None:
+                   details: dict | None, add, effect, cmd: str, before: str) -> None:
     """The release classes of `git push <args>` run in `repo_dir` to `remote`."""
     positional: list[str] = []
     skip = False
@@ -2214,7 +2259,7 @@ def _classify_push(args: list[str], repo_dir: str, remote: str | None, branch_of
             elif kind == "head" or ("$" in ref and "deploy-tag" not in classes | mine):
                 current_branch_needed = True
         # A repository named only when the command runs may be on main.
-        if current_branch_needed and (_MOVES_TO_MAIN.search(cmd) or any(
+        if current_branch_needed and (_head_may_be_main(before) or any(
                 _unresolved(d) or branch_of(d) in _MAIN_BRANCHES for d in _dirs_of(repo_dir))):
             mine.add("push-main")
     if "push-main" in mine:
@@ -3391,8 +3436,8 @@ def decide_bash(payload: dict, resolver: SkillResolver, read=build_ledger,
                 f"per command, e.g. {RELEASE_SHAPE_EXAMPLE}, `gh pr merge <PR> --squash "
                 f"--match-head-commit <SHA>` or `gh workflow run promote.yml -f sha=<SHA>`; its output "
                 f"may go to a file. This one has {problem}, so what it releases cannot be read here. A "
-                f"push to a feature branch is no release and passes in any form that writes its "
-                f"destination out: `git push origin \"$SHA\":refs/heads/<branch>`. Nothing was used.")
+                f"push to a feature branch is no release: quotes, a variable, a pipe or a log file are fine "
+                f"once its remote and destination are written out and nothing is set before `git`: `git push origin \"$SHA\":refs/heads/<branch>`. Nothing was used.")
     if not classes:
         return None
     if "review" in classes:

@@ -48,9 +48,10 @@ def _closing(cmd: str, i: int, opener: str, closer: str) -> int:
     raise Unreadable(f"no `{closer}`")
 
 
-def read_words(cmd: str, start: int) -> list[Word]:
-    """The words of the simple command that starts at `start`, its output redirections left out:
-    where the output goes changes nothing it does. Raises Unreadable for what is not read here
+def read_words(cmd: str, start: int) -> tuple[list[Word], int]:
+    """The words of the simple command that starts at `start`, and where it ends: the separator,
+    the comment or the end of the text. Its output redirections are left out: where the output
+    goes changes nothing it does. Raises Unreadable for what is not read here
     (an input redirection, a process substitution, an unbalanced quote)."""
     words: list[Word] = []
     text: str | None = None
@@ -157,4 +158,4 @@ def read_words(cmd: str, start: int) -> list[Word]:
     close()
     if target:
         raise Unreadable("a redirection without a file")
-    return words
+    return words, i
