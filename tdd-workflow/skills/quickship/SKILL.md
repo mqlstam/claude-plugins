@@ -3,7 +3,7 @@ name: quickship
 description: Only for work on main in the repository's primary checkout - in a worktree or on a feature branch, land with /ship instead. Validate, commit, merge origin/main and push directly to main without a review PR (where main requires GitHub's merge queue, through a PR the queue lands). It ends when the commit is on main or its PR is queued: it deploys nothing. Runs when the user types /quickship, after /approve quickship, or under the owner's standing approval (`release-approval-gate.py --status` names it; docs/STANDING-APPROVAL.md).
 release-actions: push-main | merge
 argument-hint: "[commit message]"
-allowed-tools: Bash(git *), Bash(gh *), Bash(npm *), Bash(pnpm *), Bash(node *), Bash(jq *), Bash(date *), Bash(curl *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release-run.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/wait-mergeable.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/origin-commit.py *)
+allowed-tools: Bash(git *), Bash(gh *), Bash(npm *), Bash(pnpm *), Bash(node *), Bash(jq *), Bash(date *), Bash(curl *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release-run.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge-queue.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/queue_hold.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/wait-mergeable.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/origin-commit.py *)
 ---
 
 # Quick Ship
@@ -89,7 +89,9 @@ production (`/promote`, `/release`, `/hotfix`) need their own approval.
      exit 6 means the review holds without a gate. Report that and follow /ship
      using the printed route and merge line. Read other exits as /ship does).
      Take `<PR>` and `<base>` from `publish`'s output. Require the same repo, PR,
-     main base and <C>. On queue=no follow /ship’s direct PR route instead of the queue steps below. Then land it as `/ship` says
+     main base and <C>. On queue=no follow /ship’s direct PR route instead of the queue steps below. On queue=yes run
+     `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/queue_hold.py show --repo <REPO>` first, and where another thread
+     holds the queue (exit 3) end on the hand-over `/ship` describes. Then land it as `/ship` says
      (`${CLAUDE_PLUGIN_ROOT}/skills/ship/SKILL.md`), with `<SHA>` = `<C>`:
      `wait-mergeable.py <PR> --head <C> --base <base> --queue --repo <REPO>`, then
      `gh pr merge <PR> -R <REPO> --squash --match-head-commit <C>`, then
@@ -104,7 +106,7 @@ production (`/promote`, `/release`, `/hotfix`) need their own approval.
      `merge-queue.py dequeue <PR> --repo <REPO>`, landed under this same unspent approval. Local
      main keeps the commits the queue squashed; the next integration merges
      origin's main (step 4's <B>) in without changing a file for them. Never reset or rewrite it.
-8. **Report, and end.** The landed commit `<P>`, or that the PR is queued. Deploy
+8. **Report, and end.** The landed commit `<P>`, that the PR is queued, or the thread it was handed to. Deploy
    nothing, push no tag and watch no release run: staging follows main within the
    hour, and the repository's own workflow does it (it rolls main when main
    moved, and before every promote, watched by one session). **Never create or

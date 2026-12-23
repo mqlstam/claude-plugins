@@ -34,7 +34,7 @@
         ]
       },
       {
-        "matcher": "Skill|Bash",
+        "matcher": "Skill|Bash|mcp__t3-code__pull_request_merge",
         "hooks": [
           {
             "type": "command",

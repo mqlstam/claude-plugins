@@ -68,6 +68,9 @@ class FakeWorld(gate.World):
     def queue_problem(self, slug, directory, remote):
         return None  # the queue is there; one that is gone is test_queue_gone.py's
 
+    def hold_problem(self, slug, directory, pr, head):
+        return None  # nobody holds the queue; one that is held is test_queue_hold.py's
+
     @staticmethod
     def _no_subprocess(*_a, **_k):
         raise AssertionError("FakeWorld ran a subprocess")

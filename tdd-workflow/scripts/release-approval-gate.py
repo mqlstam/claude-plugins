@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse(Skill|Bash) gate: a release happens only when the USER approved it.
+"""PreToolUse(Skill|Bash|T3 merge) gate: a release happens only when the USER approved it.
 
 Two ways for the user to approve, both text the user typed:
 
@@ -221,6 +221,11 @@ with one inline query that has no `mutation` in it, and no `$` or backtick outsi
 single quotes, runs as written (owner's rules review, 2026-12-12). A query in a
 file or on standard input stays judged.
 
+A HELD QUEUE (2026-12-23). One thread can hold a repository's merge queue
+(queue_hold.py). Whatever approves it, a merge into a queue another thread holds is
+refused, by `gh`, by its API or by T3 Code's `pull_request_merge`; the refusal names the
+thread to hand the pull request to. A hold that cannot be read refuses too.
+
 ONE RELEASE EFFECT PER CALL. A call that can have more than one release effect
 (`gh pr merge 12 && gh pr merge 13`, two dispatches) is refused before it runs:
 coverage is decided per call, and one approval is one effect. A release push
@@ -330,6 +335,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from shell_text import inert_regions, mask_inert, simple_commands  # noqa: E402
 import agent_app  # noqa: E402
 import push_refs  # noqa: E402
+import queue_hold  # noqa: E402
 import queued_repos  # noqa: E402
 from shell_words import COMPUTED, Unreadable, read_words  # noqa: E402
 
@@ -2499,6 +2505,17 @@ class World:
             said = None
         return queued_repos.off(slug, "main", queued_repos.is_on(said))
 
+    def hold_problem(self, slug: str | None, directory: str, pr: str | None, head: str | None) -> str | None:
+        """Why this thread may not queue a pull request now: another holds the queue (queue_hold.py)."""
+        slug = _repo_path(slug) or self.repo_slug(directory)
+        if not slug or not queued_repos.requires_queue(slug):
+            return None  # one that cannot be told is refused by `queue_problem`
+        return queue_hold.refusal(slug, (os.environ.get("T3CODE_THREAD_ID") or "").strip(), self._call_gh,
+                                  self.now(), pr, head)
+
+    def _call_gh(self, args: list[str]) -> tuple[int, str] | None:
+        return self._call(["gh", *args])
+
     def pr_state(self, ref: str, repo: str | None) -> PrState | None:
         path = _repo_path(repo)
         if path is None:
@@ -3537,6 +3554,11 @@ def decide_bash(payload: dict, resolver: SkillResolver, read=build_ledger,
         why = world.queue_problem(slug, _first_dir(directory), remote)
         if why:
             return f"Refused before running: {why}. Nothing was used."
+    # Whatever approves it: a held queue takes a merge only from the thread that holds it.
+    for m in details.get("merges", []):
+        why = world.hold_problem(m["slug"], _first_dir(m["dir"]), m["ref"], m["head"])
+        if why:
+            return f"Refused before running: {why}. Nothing was used."
     if classes <= world.standing_actions(resolver):
         return None
     missing: list[str] = []
@@ -3607,6 +3629,23 @@ def decide_bash(payload: dict, resolver: SkillResolver, read=build_ledger,
             f"plain words, or an /approve line inside a longer message, is not an approval. A ref pushed through a variable "
             f"is read as the current branch, so name a pushed ref literally.{notes} Say that you "
             f"were blocked; do not route around this.")
+
+
+T3_MERGE_TOOL = "mcp__t3-code__pull_request_merge"
+
+
+def decide_t3_merge(payload: dict, world: World | None = None) -> str | None:
+    """T3 Code's own merge tool queues a pull request as `gh pr merge` does. Only the hold on the
+    queue is judged here."""
+    said = payload.get("tool_input") or {}
+    slug, pr, head = said.get("repository"), said.get("number"), said.get("expectedHeadSha")
+    world = world or World()
+    directory = payload.get("cwd") or os.getcwd()
+    if not _repo_path(slug) and (said.get("environmentId") or not world.repo_slug(directory)):
+        return ("Refused before running: the repository this merge lands in cannot be told, so neither can a hold "
+                "on its merge queue; give `repository` as owner/name. Nothing was used.")
+    why = world.hold_problem(slug, directory, str(pr) if pr else None, head)
+    return f"Refused before running: {why}. Nothing was used." if why else None
 
 
 # --------------------------------------------------------------------------
@@ -3707,6 +3746,8 @@ def main(argv: list[str]) -> None:
             reason = decide_skill(payload, resolver)
         elif tool == "Bash":
             reason = decide_bash(payload, resolver)
+        elif tool == T3_MERGE_TOOL:
+            reason = decide_t3_merge(payload)
         else:
             return
     except Exception as exc:  # fail closed only for what could be a release
