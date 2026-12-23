@@ -166,13 +166,17 @@ without it. As your last step, after the report, run the command the review requ
 gave, with your verdict and who you are:
 
 ```
-python3 <verify-state.py path from the request> review-end <review id> READY|NEEDS_FIX --reviewer <identity>
+python3 <verify-state.py path from the request> review-end <review id> READY|NEEDS_FIX --read-list <file>
 ```
 
-- As this plugin's subagent: `native`. The release gate lets only the
+- `--read-list` names a file you write outside the checkout, one path per line from the
+  repository's root: each file beyond the paths to read whose contents your verdict rests
+  on (a caller, a contract, a rule). The verdict survives a rebase only while those files
+  are as you saw them. Leave the option out when there is none.
+- As this plugin's subagent, add `--reviewer native`. The release gate lets only the
   correctness-reviewer agent end a review that way.
-- As a delegated task through T3: `attested:<provider>:<model>:<request id>`, the
-  provider instance and model you run on and the request id, as the brief names them.
+- As a delegated task through T3, the command names you itself. Where the request or the
+  brief gives an identity, add `--reviewer <identity>`.
 
 It runs alone: at most a `cd <directory> &&` before it, `> <file> 2>&1` after it and
 `; echo exit=$?` last, no pipe and no other command (read the file in the next call). It writes a receipt once. Exit 9 (`busy`): another

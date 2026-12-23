@@ -258,6 +258,9 @@ class Facts:
     def tree(self, commit):
         return self.ask(("tree", commit), lambda: tree(self.repo, commit))
 
+    def blobs(self, commit):
+        return self.ask(("blobs", commit), lambda: blobs(self.repo, commit))
+
     def parents(self, commit):
         return self.ask(("parents", commit), lambda: git(
             self.repo, "rev-list", "--parents", "-1", commit).split()[1:])
@@ -301,7 +304,9 @@ class Ways:
     is covered there; by rule 2, a merge of two parents, the second under the base, whose
     tree is git's own clean merge of them, with one way its first parent is covered at its
     merge base with the base; by rule 3, as 2 where the tree is not that merge, with one
-    READY integration review from that merge's tree to the commit's. The reviews of a way
+    READY integration review from that merge's tree to the commit's; by rule 4, one chain
+    between two other trees that differ exactly as the base's tree and the commit's do: the
+    same files, each with the same contents before and after. The reviews of a way
     are the lineages of its chains' links and its integration reviews.
 
     Built once for a pool of reviews (in the order made) and asked with a set of marks as
@@ -456,10 +461,32 @@ class Ways:
                                    if bit & live and start == merged and end == mine)
                         if read:
                             covered, mask = True, mask | below | read
+            # Rule 4: the same change, blob for blob, read on another base.
+            change = self.differences(facts.blobs(base), facts.blobs(commit))
+            for start, end in self.pairs(change):
+                read = chains(start, end)
+                if read:
+                    covered, mask = True, mask | read
             memo[key] = (covered, mask)
             return memo[key]
 
         return ways(commit, base)
+
+    @staticmethod
+    def differences(before, after):
+        return {p: (before.get(p), after.get(p)) for p in before.keys() | after.keys()
+                if before.get(p) != after.get(p)}
+
+    def pairs(self, change):
+        """Every tree a review starts from with every tree one ends READY on, whose files differ
+        as `change` says and nowhere else."""
+        if not change:
+            return []
+        starts = {r.base: r.before for i, r in enumerate(self.reviews) if self.chainable & 1 << i}
+        ends = {r.tree: r.after for i, r in enumerate(self.reviews)
+                if self.chainable & 1 << i and r.verdict == "READY"}
+        return [(start, end) for start, before in starts.items() for end, after in ends.items()
+                if self.differences(before, after) == change]
 
 
 def explain(missing):

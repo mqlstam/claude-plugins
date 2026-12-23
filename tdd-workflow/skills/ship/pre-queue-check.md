@@ -46,7 +46,7 @@ body's validation evidence names the command, the commit it ran on and its resul
   group behind it comes from. A head that fails it is fixed, never queued. Skipped when
   the approval is only the owner's GitHub review, which a new head would spend. Any
   other integration of main runs **no new check** when it is
-  - a clean merge (`publish` accepts it under rule 2 without another review), or
+  - a clean merge (`publish` accepts it without another review), or
   - conflict-only: its only change beyond git's merge is a resolution that keeps both
     sides. It still gets an integration review (`verify-state.py review-start
     --integration`) before `publish` accepts it.

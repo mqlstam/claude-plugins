@@ -47,7 +47,7 @@ production (`/promote`, `/release`, `/hotfix`) need their own approval.
    leaving whatever the last fetch brought. No step here reads `origin/main`; each takes <B>.
    Then `git merge --no-edit -m "chore: integrate origin/main before shipping" <B>`.
    Resolve conflicts and finish the merge with that same conventional subject.
-   A clean merge keeps coverage; a conflict resolution, hand edit or hook change needs
+   A clean merge keeps the verdict; a conflict resolution, hand edit or hook change needs
    an integration review (`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify-state.py review-start --integration --main <B>`
    and a correctness reviewer). Keep commit hooks enabled. Never rewrite history or force-push.
 5. Record <C> from `git rev-parse HEAD`; <B> is the id step 4 printed.

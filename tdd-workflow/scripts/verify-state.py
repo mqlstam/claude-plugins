@@ -4,7 +4,7 @@
     verify-state.py review-start --full [--commit <rev>]
     verify-state.py review-start --delta [<review id> | --from <rev>] [--commit <rev>]
     verify-state.py review-start --integration [--commit <rev>]
-    verify-state.py review-end <id> READY|NEEDS_FIX --reviewer <identity>
+    verify-state.py review-end <id> READY|NEEDS_FIX [--reviewer <identity>] [--read-list <file>]
     verify-state.py publish [<commit>]
     verify-state.py withdraw <commit> --reason <text>
     verify-state.py check-direct <commit> <fetched-main>
@@ -17,7 +17,10 @@ Landing v2 (plugin 1.23.0):
   and the commit graph judged against the merge base GitHub computes for the default
   branch. `.claude/.verify-state.json`, `record`, `check`, `integrate`, `review-marker`
   and `review-covers` are gone.
-- `review-end` writes the receipt once. `--reviewer` names the run: `native` for a
+- `review-end` writes the receipt once. Without `--reviewer` it names the run itself: the provider and
+  model `review-start --reader` was given, and the task it runs in. The session that started a
+  review never ends it, except as `reader:`. `--read-list` names a file with one path per line: what
+  the reader read beyond the change and rests the verdict on (rule 4 compares it). `--reviewer` names the run: `native` for a
   correctness-reviewer subagent (the release gate's hook allows it only from that agent
   type; a subagent cannot know its own id), `attested:<provider>:<model>:<clientRequestId>`
   for a reviewer delegated through T3, or `reader:<provider>:<model>:<session>` for a
@@ -69,6 +72,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bounded  # noqa: E402
@@ -641,10 +645,52 @@ def _question_review(
         return verify_verdict.refusal_before_review(str(root), sandbox, machine_id, request, head, main)
 
 
+def caller_id() -> str | None:
+    """The conversation this command runs in: T3's thread, else Claude Code's session. A subagent
+    shares both with the conversation that launched it."""
+    return os.environ.get("T3CODE_THREAD_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID") or None
+
+
+def reviewer_here(request: dict, caller: str | None) -> tuple[str | None, str | None]:
+    """(the identity of the reader that calls `review-end` without naming itself, why there is none).
+    The provider and model come from `review-start --reader`; the last part is the task that really
+    runs, so a reader started again under another request id is named as itself."""
+    author, reader = request.get("startedBy"), request.get("reader")
+    if caller is not None and caller == author:
+        return None, (
+            "this conversation started the review, so it is its author; the reader ends it (a "
+            "correctness-reviewer subagent with `--reviewer native`)"
+        )
+    if not reader or not author or caller is None:
+        return None, "who read is not known here: name the run with `--reviewer <identity>`, as the brief gives it"
+    task = re.sub(r"[^\w.@/+-]", "-", unquote(caller).rsplit(":", 1)[-1])
+    return f"{reader}:{task}", None
+
+
+def read_paths(root: Path, tree: str, listing: str | None) -> list[str]:
+    """The files named in `--read-list`, each one in the tree that was read."""
+    if listing is None:
+        return []
+    try:
+        text = Path(listing).expanduser().read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Refusal(f"--read-list {listing} could not be read ({exc.__class__.__name__})") from exc
+    named = sorted({line.strip() for line in text.splitlines() if line.strip()})
+    files = set(git(root, "ls-tree", "-r", "-z", "--name-only", "--full-tree", tree).decode(errors="replace").split("\0"))
+    unknown = [path for path in named if path not in files]
+    if unknown:
+        raise Refusal(
+            f"--read-list names what is no file of the tree under review: {', '.join(unknown[:5])}; "
+            "one path per line, from the repository's root"
+        )
+    return named
+
+
 def review_start(
     root: Path,
     kind: str,
     *,
+    reader: str | None = None,
     after: str | None = None,
     from_commit: str | None = None,
     target_commit: str | None = None,
@@ -672,9 +718,14 @@ def review_start(
         "checkout": str(root),
         "head": head,
         "started": now(),
-        "startedBy": os.environ.get("CLAUDE_SESSION_ID") or None,
+        "startedBy": caller_id(),
         "predecessor": None,
     }
+    if reader is not None:
+        if not re.fullmatch(r"attested:[A-Za-z0-9][\w.-]*(?::[\w.@/+-]+)+", reader):
+            print("refused: --reader is the reader's provider and model, `attested:<provider>:<model>`")
+            return 1
+        request["reader"] = reader
     if target_commit is not None:
         request["commitSnapshot"] = head
 
@@ -715,7 +766,8 @@ def review_start(
     if request.get("base"):
         print(f"  git diff --ignore-submodules=none {request['base']} {request['tree']}")
     print(f"  git show {request['tree']}:<path>    git grep <pattern> {request['tree']}")
-    print(f"and ends with: python3 {script} review-end {review_id} READY|NEEDS_FIX --reviewer <identity>")
+    print(f"and ends with: python3 {script} review-end {review_id} READY|NEEDS_FIX"
+          + ("" if reader else " --reviewer <identity>"))
     paths = request["paths"]
     print(f"Paths to read ({len(paths)}):")
     for path in paths[:200]:
@@ -731,7 +783,9 @@ def review_start(
     return 0
 
 
-def review_end(root: Path, review_id: str, verdict: str, reviewer: str) -> int:
+def review_end(
+    root: Path, review_id: str, verdict: str, reviewer: str | None = None, read_list: str | None = None
+) -> int:
     request = request_of(root, review_id)
     if request is None:
         print(f"refused: no review {review_id} was started (`review-start` prints the id)")
@@ -739,7 +793,19 @@ def review_end(root: Path, review_id: str, verdict: str, reviewer: str) -> int:
     if verdict not in ("READY", "NEEDS_FIX"):
         print("refused: the verdict is READY or NEEDS_FIX")
         return 1
-    if not REVIEWER_PATTERN.fullmatch(reviewer or ""):
+    caller = caller_id()
+    if reviewer is None:
+        reviewer, why = reviewer_here(request, caller)
+        if reviewer is None:
+            print(f"refused: {why}")
+            return 1
+    if reviewer.startswith("attested:") and caller is not None and caller == request.get("startedBy"):
+        print(
+            "refused: this conversation started the review, so it is its author; the delegated reader "
+            "ends it in its own thread"
+        )
+        return 1
+    if not REVIEWER_PATTERN.fullmatch(reviewer):
         print(
             "refused: --reviewer names the run that read the change: `native` for a "
             "correctness-reviewer subagent, `attested:<provider>:<model>:<clientRequestId>` for "
@@ -772,6 +838,9 @@ def review_end(root: Path, review_id: str, verdict: str, reviewer: str) -> int:
             "git_dir": common_real,
         },
     }
+    read = read_paths(root, request["tree"], read_list)
+    if read:
+        receipt["read"] = read
     try:
         write_json(reviews_dir(root) / f"{review_id}.receipt.json", receipt, exclusive=True)
     except FileExistsError:
@@ -1037,10 +1106,10 @@ def _one_at_a_time(root: Path, command: str, run) -> int:
 def _usage() -> int:
     print(
         "usage: verify-state.py "
-        "review-start --full [--main <commit>] [--commit <rev>] | "
+        "review-start --full [--main <commit>] [--commit <rev>] [--reader <provider and model>] | "
         "review-start --delta [<review id> | --from <rev>] [--main <commit>] [--commit <rev>] | "
         "review-start --integration [--main <commit>] [--commit <rev>] | "
-        "review-end <id> READY|NEEDS_FIX --reviewer <identity> | "
+        "review-end <id> READY|NEEDS_FIX [--reviewer <identity>] [--read-list <file>] | "
         "publish [<commit>] | "
         "withdraw <commit> --reason <text> | "
         "check-direct <commit> <fetched-main> | adopt-squash --repo <owner/name> [--main <commit>] | "
@@ -1062,9 +1131,16 @@ def _parse_review_start(args: list[str]) -> dict | None:
     from_commit: str | None = None
     target_commit: str | None = None
     main: str | None = None
+    reader: str | None = None
     i = 0
     while i < len(rest):
         tok = rest[i]
+        if tok == "--reader":
+            if i + 1 >= len(rest) or reader is not None:
+                return None
+            reader = rest[i + 1]
+            i += 2
+            continue
         if tok == "--main":
             if i + 1 >= len(rest) or main is not None:
                 return None
@@ -1085,7 +1161,19 @@ def _parse_review_start(args: list[str]) -> dict | None:
             i += 1
         else:
             return None
-    return {"kind": kind, "after": after, "from_commit": from_commit, "target_commit": target_commit, "main": main}
+    return {"kind": kind, "after": after, "from_commit": from_commit, "target_commit": target_commit, "main": main,
+            "reader": reader}
+
+
+def _parse_review_end(args: list[str]) -> dict | None:
+    """`<id> <verdict>`, then `--reviewer` and `--read-list`, each at most once."""
+    if len(args) < 2 or len(args) % 2 or args[0].startswith("-"):
+        return None
+    options = dict(zip(args[2::2], args[3::2]))
+    if len(options) * 2 != len(args) - 2 or not options.keys() <= {"--reviewer", "--read-list"}:
+        return None
+    return {"review_id": args[0], "verdict": args[1], "reviewer": options.get("--reviewer"),
+            "read_list": options.get("--read-list")}
 
 
 def main(argv: list[str]) -> int:
@@ -1116,9 +1204,12 @@ def main(argv: list[str]) -> int:
             return _one_at_a_time(
                 root, " ".join(args), lambda: review_start(root, **parsed, main_oid=main_oid)
             )
-        if len(args) == 5 and args[0] == "review-end" and args[3] == "--reviewer":
+        if args[:1] == ["review-end"]:
+            ended = _parse_review_end(args[1:])
+            if ended is None:
+                return _usage()
             root = toplevel()
-            return _one_at_a_time(root, " ".join(args), lambda: review_end(root, args[1], args[2], args[4]))
+            return _one_at_a_time(root, " ".join(args), lambda: review_end(root, **ended))
         if len(args) == 3 and args[0] == "check-direct":
             root = toplevel()
             print_holds(root)
