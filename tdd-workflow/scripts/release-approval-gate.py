@@ -2145,7 +2145,7 @@ def _branch_may_move(cmd: str, commands: list[tuple[int, int, str]], masked: str
     let through. Such a push names its branch."""
     for s, e, _ in commands:
         text = masked[s:e]
-        if s >= start or not re.search(r"\bgit\b|\$", text):
+        if s >= start or not re.search(r"\bgit\b|\bgh\b|\$", text):
             continue
         try:
             words = [w.text for w in read_words(cmd, s)[0]]
@@ -2153,6 +2153,11 @@ def _branch_may_move(cmd: str, commands: list[tuple[int, int, str]], masked: str
             if re.search(r"\b(?:checkout|switch|symbolic-ref)\b", text):
                 return True
             continue
+        # `gh pr checkout <n>` (`gh co`) checks out the pull request's branch.
+        g = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] == "gh"), len(words))
+        plain = [w for w in words[g + 1:] if not w.startswith("-")]
+        if plain[:1] == ["co"] or "checkout" in plain[1:] and plain[0] == "pr":
+            return True
         # `git`, or `$G` where a command stands: `echo $A $B` names none.
         i = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] == "git" or (
             w == COMPUTED and all(b in _SHELL_KEYWORDS or _ASSIGNMENT.match(b) for b in words[:i]))), len(words)) + 1
@@ -2286,6 +2291,9 @@ def _classify_push(args: list[str], repo_dir: str, remote: str | None, branch_of
             mine.add("push-main")
         if current_branch_needed and moved:
             problem(UNNAMED_PUSH.format(why="a command before it may switch the branch"))
+        elif current_branch_needed and any(not _unresolved(d) and branch_of(d) is None for d in _dirs_of(repo_dir)):
+            # `git clone <url> x && cd x && git push origin HEAD`: x does not exist yet.
+            problem(UNNAMED_PUSH.format(why="the checkout it runs in has no branch that can be read now"))
     if "push-main" in mine:
         effect()
     if "push-main" in mine and details is not None:

@@ -102,7 +102,7 @@ class ReviewEndGateTest(unittest.TestCase):
             self.assertIn("runs alone", hook(command) or "", command)
 
     def test_a_line_of_redirects_is_refused_at_once(self):
-        # Review of 1.29.0: with no blank asked before a redirect, 30 of these took over 32 s, and
+        # Review of 1.30.0: with no blank asked before a redirect, 30 of these took over 32 s, and
         # a hook past its 30 s deadline refuses nothing, here not the release tag after it either.
         started = time.monotonic()
         self.assertIn("runs alone", hook(self.ENDS + ">a2" * 40 + "\ngit push origin deploy-x") or "")
