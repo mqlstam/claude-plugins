@@ -2126,17 +2126,24 @@ _MOVES_TO_MAIN = re.compile(r"\bgit\b[^;&|\n]*\b(?:checkout|switch)\s+(?:-\S+\s+
 _SHORT_PUSH_OPTIONS = re.compile(r"-[quvn]+")
 
 
+# One that makes a branch, by a name written out, and stands on it.
+_MAKES_BRANCH = re.compile(r"&&\s*git\s+(?:switch\s+(?:-q\s+)?-[cC]|checkout\s+(?:-q\s+)?-[bB])\s+(?!(?:main|master)\b)[\w./-]+(?=\s)")
+
+
 def _head_may_be_main(before: str) -> bool:
-    """Whether what a call does `before` a push may leave main checked out: it goes to main, and no
-    later move, joined by `&&` alone, leaves it again."""
+    """Whether what a call does `before` a push may leave main checked out: it goes to main, and is
+    not shown to stand on a branch it made after that, in one `&&` chain up to the push."""
+    before = _joined(before)
     last = None
     for last in _MOVES_TO_MAIN.finditer(before):
         pass
     if not last:
         return False
     since = before[last.end(1):]
-    left = _MOVES_BRANCH.search(since)
-    return not left or bool(re.search(r"[;&|\n]", since.replace("&&", "")))
+    made = None
+    for made in _MAKES_BRANCH.finditer(since):
+        pass
+    return not made or bool(re.search(r"[;&|\n]", since.replace("&&", "")) or _MOVES_BRANCH.search(since, made.end()))
 
 
 def _feature_push(cmd: str, start: int, ends: set[int], repo_dirs: list[str], branch_of, nested: bool, releases) -> bool:
@@ -2184,7 +2191,7 @@ def _feature_push(cmd: str, start: int, ends: set[int], repo_dirs: list[str], br
             return False
         kind, name = push_refs.destination(f"x:{target}")
         if kind == "head":
-            if _MOVES_BRANCH.search(cmd[:start]):
+            if _MOVES_BRANCH.search(_joined(cmd[:start])):
                 return False
             names = [None if _unresolved(d) else branch_of(d) for d in repo_dirs]
         else:

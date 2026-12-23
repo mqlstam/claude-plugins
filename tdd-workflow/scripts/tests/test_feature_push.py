@@ -75,6 +75,11 @@ class FeaturePushTest(unittest.TestCase):
         # The branch is read before the call: one the call leaves is not where HEAD is.
         self.assertEqual(verdict("git switch main; git push origin HEAD"), "push-main")
         self.assertEqual(verdict("git switch main; git switch -c t3/n; git push origin HEAD"), "push-main")
+        # What stays on main after a move there, or may go back to it, is no move away.
+        for stays in ("git merge t3/x && git branch -d t3/x", "git branch --show-current", "git checkout t3/x -- f", "git rebase origin/main",
+                      "git worktree remove ../x", "git commit -m 'switch'", "git switch -c t3/n && git switch -", "git switch -c main2 || true"):
+            self.assertEqual(verdict(f"git checkout main && {stays} && git push origin HEAD > ~/p.log 2>&1"), "push-main", stays)
+        self.assertIsNotNone(verdict("git \\\n switch main && git merge t3/x && git push origin HEAD > ~/p.log"))
         self.assertIsNone(verdict("git switch main && git pull && git switch -c t3/n && git push -u origin HEAD"))
         self.assertIsNone(verdict("git checkout -b t3/n && git push -u origin HEAD && git checkout main"))
         self.assertIsNone(verdict("git switch -c t3/new origin/main && git push -u origin HEAD"))
