@@ -45,6 +45,8 @@ class OwnerQuestion(unittest.TestCase):
             ("pnpm -s owner:dm --file ~/m.json > ~/x.log 2>&1", os.path.join(self.old, "scripts")),
             (f"pnpm -C {self.old} owner:dm --file ~/m.json", "/"),
             (f"cd {self.old} && timeout 60 node scripts/owner-dm.mjs --file ~/m.json; echo rc=$?", "/"),
+            ("cd scripts && node ./owner-dm.mjs --file ~/m.json", None),
+            ("git checkout -- a.py; pnpm owner:dm --file ~/m.json", None),
             ("cat >~/m.json <<'EOF'\n{}\nEOF\npnpm owner:dm --file ~/m.json", None),
             ("for f in a b; do pnpm owner:dm --file ~/$f.json; done", None),
         ):
@@ -60,6 +62,10 @@ class OwnerQuestion(unittest.TestCase):
             f"ssh box '{command}'",
             "grep -rn owner:dm docs; sed -n 1,9p scripts/owner-dm.mjs",
             f"git commit -m \"$(cat <<'EOF'\n{command}\nEOF\n)\"",
+            f"git commit -m $'Don\\'t; {command}; it\\'s old'",
+            f"git merge -q origin/main && {command}",
+            f"git worktree add new origin/main && cd new && {command}",
+            f"cd {self.new}; pushd {self.old}; ls; popd; {command}",
             f"cat > ~/note.md <<'END-X'\n{command}\nEND-X",
         ):
             with self.subTest(command=other):
