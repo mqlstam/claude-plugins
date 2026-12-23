@@ -824,6 +824,13 @@ class World:
             return "names no base"
         return None if named == bases[0] else "base moved"
 
+    def trail(self, repo, head):
+        """`head` and every commit under it, from this clone's objects and the server's: the
+        reviewed commit may never have been pushed, and a clone may be shallow."""
+        env = dict(os.environ, GIT_ALTERNATE_OBJECT_DIRECTORIES=str(git_dir(self.home[repo]) / "objects"))
+        listed = invoke(self.remote, "rev-list", "--topo-order", head, codes=(0, 128), env=env)
+        return tuple(listed.stdout.split())
+
     def review(self, head, verdict="READY", *, after=None, start=None,
                integration=None, repo=None, reread=False, old_format=False, label=None,
                own_merge=False, main=None):
@@ -890,7 +897,8 @@ class World:
             request["reread"] = False
         request.update(kind=kind, base=origin)
         self.reviews[rid] = Review(rid, verdict, origin, target, blobs(source, origin),
-                                   blobs(repo, target), after, markers, reread)
+                                   blobs(repo, target), after, markers, reread,
+                                   trail=self.trail(repo, git(repo, "rev-parse", head)))
         self.kinds[rid] = kind
         ended = datetime(2001, 2, 3, tzinfo=timezone.utc) + timedelta(seconds=len(self.reviews))
         reviewer = READERS[(self.seed + len(self.reviews) + self.reader_shift) % len(READERS)]
@@ -1302,7 +1310,7 @@ class World:
         if base is None:
             return None
         ways = self.ways_of(self.place(repo))
-        return ways.finding_on(self.facts.blobs(base), self.facts.blobs(head), ways.mask(self.markers(repo) | self.held(repo)))
+        return ways.finding_on(base, head, ways.mask(self.markers(repo) | self.held(repo)))
 
     def based_and_governed(self, repo, head, answer, events, actor, observed):
         """Section 1, Names a base and Governed, for one call of `publish`: every success it

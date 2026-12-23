@@ -31,8 +31,8 @@ description, the rule's chosen receipts, ancestry of H, or text matching.
   independent READY review of another diff can still supply the missing evidence.
 * An open finding closes its change: no success on a commit with the contents a full or
   delta review of the publishing place ended NEEDS_FIX on, or whose change over its base is,
-  blob for blob, the one that review's course was shown (the reviews that lead up to it end
-  to start, whatever each ended), unless
+  blob for blob, the one that review was shown or the one its reviewed commit makes over where
+  it left the history of that base, unless
   a READY re-read of that review settled it. No other READY of that change does, made
   before it or after it. (Until 1.31.0 an independent READY did; a commit whose later
   review found a fault then published on the earlier one.) Reviews made in other clones

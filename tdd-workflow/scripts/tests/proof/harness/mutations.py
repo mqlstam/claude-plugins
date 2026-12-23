@@ -1353,15 +1353,15 @@ MUTATIONS.update({
     "finding-on-its-step": [
         ('    on = [r for r in findings if r.tree == commit_tree]\n',
          '    on = [r for r in findings if (r.base, r.tree) == (base_tree, commit_tree)]\n'),
-        ('for start in leads_to(end).intersection(starts))',
-         'for start in {str(r.base) for r in findings if r.tree == end}.intersection(starts))'),
+        ('                shown += [(r, sandbox.tree_of(left_main))] if left_main else []\n', ''),
         ('is_closed = r.verdict == "READY" and r.tree in closed', 'is_closed = False'),
     ],
 })
 
 
 WITNESSES = {
-    "finding-on-its-step": (("found-by-a-delta", "finding"), ("found-by-a-delta-rebased", "finding")),
+    "finding-on-its-step": (("found-by-a-delta", "finding"), ("found-by-a-delta-rebased", "finding"),
+                            ("found-by-a-delta-merged-before", "finding")),
     "finding-ignored": (("found-after-ready", "finding"), ("found-after-ready-same", "finding"),
                         ("found-after-ready-merge", "finding")),
     "tree-binds": ((0, "claim"),),

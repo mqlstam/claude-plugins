@@ -117,9 +117,9 @@ Terms the sentence rests on (the product's, not the rule's):
   An **open finding** closes its change: while a full or delta review that ended NEEDS_FIX has
   no READY re-read, no commit with the contents that review was shown is covered in the clone that
   holds the review, by any way and whatever another review ended, nor is a clean merge on top of
-  it, nor a commit whose change over its base is, blob for blob, the one the review's course was
-  shown (from a tree from which reviews lead to it, each starting where the one before ended, to
-  its own: a delta is shown only the last step). No read chain passes through its tree on a READY. The
+  it, nor a commit whose change over its base is, blob for blob, the one the review was shown or
+  the one its reviewed commit makes over where that left the default branch (a delta is shown only
+  the last step). A merge that brought in another version of a changed file is another change. No read chain passes through its tree on a READY. The
   fixed commit is another change, covered by the delta that continues the finding. An
   integration review is settled by one that ended after it. Reviews of other clones are not known.
 - *Withdrawn*: `withdraw <commit>` is a reader saying that commit's verdict is wrong. Two

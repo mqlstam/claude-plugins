@@ -193,6 +193,23 @@ class SameChange(unittest.TestCase):
         self.assertEqual(self.covered(rebased, tip), "same change reviewed")
         self.assertEqual(self.covered(head, self.main0), "reviewed")
 
+    def test_a_deltas_finding_counts_after_a_merge_of_main_before_it(self):
+        self.read()
+        tip = self.on_main({"other.txt": "main's own\n"})
+        self.git("merge", "-q", "--no-edit", tip)  # covered, though no review ended on its tree
+        self.save({"a.txt": "1\n2\n3\n4\n5\n6\nseven\nEIGHT\n"})
+        finding = self.read("--delta", "--from", "HEAD~1", main=tip, verdict="NEEDS_FIX")
+        merged = self.git("rev-parse", "HEAD")
+        tip = self.on_main({"rule.md": "main's new rule\n"})
+        for move in ("merge", "rebase", "squash"):
+            with self.subTest(move):
+                self.git("reset", "-q", "--hard", merged)
+                self.git("merge", "-q", "--no-edit", tip) if move == "merge" else self.rebased(tip)
+                if move == "squash":
+                    self.git("reset", "-q", "--soft", tip)
+                    self.git("commit", "-qm", "squashed")
+                self.assertIn(f"`review-start --delta {finding}", self.refused("--full", main=tip))
+
     def test_a_commit_on_top_does_not_pass_a_finding_over(self):
         self.read()
         seen = self.save({"a.txt": "1\n2\n3\n4\n5\n6\nseven\nEIGHT\n"})

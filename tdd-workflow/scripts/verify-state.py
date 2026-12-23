@@ -506,7 +506,7 @@ def _same_change(root, sandbox, machine_id: str | None, finding: str, head: str,
     if len(bases) != 1:
         return False
     receipts = verify_verdict._load_receipts(sandbox.common_dir, machine=machine_id or "")
-    return finding in {r.id for r in verify_verdict._findings_on(sandbox, receipts, sandbox.tree_of(bases[0]), tree)}
+    return finding in {r.id for r in verify_verdict._findings_on(sandbox, receipts, bases[0], tree)}
 
 
 def _question_review(

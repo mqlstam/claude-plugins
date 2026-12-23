@@ -1306,6 +1306,8 @@ class _Receipt:
     marked: bool = False
     # The commits whose standing holds list it (§8, "When it stops: a hold").
     held_by: tuple[str, ...] = ()
+    # The commit the review was made on: where that left main, the whole change under review starts.
+    head: str = ""
     # Files the reader read beyond the change and named at `review-end --read-list` (rule 4).
     read: tuple[str, ...] = ()
 
@@ -1440,6 +1442,7 @@ def _receipt_of(rid: str, request: dict, receipt: dict) -> _Receipt | None:
         verdict=verdict,
         reviewer=reviewer if isinstance(reviewer, str) else "",
         ended=ended if isinstance(ended, str) else "",
+        head=str(request.get("commitSnapshot") or request.get("head") or ""),
         read=tuple(read),
     )
 
@@ -1771,48 +1774,33 @@ def _open_findings(receipts: dict[str, _Receipt]) -> list[_Receipt]:
     )
 
 
-def _leads_to(links: list[_Receipt]):
-    """A question: every tree from which reviews lead to a tree, each shown a diff that starts where
-    the one before it ended, and that tree itself."""
-    read_from: dict[str, set[str]] = {}
-    for r in links:
-        read_from.setdefault(r.tree, set()).add(str(r.base))
-
-    def leads_to(end: str) -> set[str]:
-        leads, back = {end}, [end]
-        while back:
-            back.extend(new := read_from.get(back.pop(), set()) - leads)
-            leads |= new
-        return leads
-
-    return leads_to
-
-
-def _links(receipts: dict[str, _Receipt]) -> list[_Receipt]:
-    return [r for r in receipts.values() if r.kind in ("full", "delta") and r.base is not None and not r.withdrawn]
-
-
 def _findings_on(
-    sandbox: _Sandbox, receipts: dict[str, _Receipt], base_tree: str, commit_tree: str
+    sandbox: _Sandbox, receipts: dict[str, _Receipt], base: str, commit_tree: str
 ) -> list[_Receipt]:
-    """The open findings on the change from `base_tree` to `commit_tree`, newest first: those on the
-    very contents of `commit_tree`, else those whose course was shown the same change (rule 4's
-    comparison). A delta is shown only the last step of its change, so its course counts."""
+    """The open findings on what `commit_tree` changes over `base`, newest first: those on the very
+    contents of `commit_tree`, else those shown the same change (rule 4's comparison), or the last
+    step of it: what the reviewed commit changed over where it left main is the whole change."""
+    base_tree = sandbox.tree_of(base)
     if base_tree == commit_tree:
         return []
     findings = _open_findings(receipts)
     on = [r for r in findings if r.tree == commit_tree]
     if on or not findings:
         return on
-    links = _links(receipts)
     change = sandbox.changes(base_tree, commit_tree)
-    starts, ends = _trees_with(sandbox, change, [str(r.base) for r in links], [r.tree for r in findings])
-    leads_to = _leads_to(links)
-    same = {
-        end for end in ends
-        if any(sandbox.changes(start, end) == change for start in leads_to(end).intersection(starts))
-    }
-    return [r for r in findings if r.tree in same]
+    _starts, ends = _trees_with(sandbox, change, [], [r.tree for r in findings])
+    shown: list[tuple[_Receipt, str]] = []
+    for r in findings:
+        if r.tree in ends:
+            shown.append((r, str(r.base)))
+            try:
+                left_main = sandbox.unique_merge_base(r.head, base)
+                shown += [(r, sandbox.tree_of(left_main))] if left_main else []
+            except Unanswered:
+                pass  # the reviewed commit is gone from this clone: only the trees it was shown are left
+    starts, _ends = _trees_with(sandbox, change, [start for _r, start in shown], ends)
+    same = {r.id for r, start in shown if start in starts and sandbox.changes(start, r.tree) == change}
+    return [r for r in findings if r.id in same]
 
 
 def _findings_under(sandbox: _Sandbox, receipts: dict[str, _Receipt], head: str, base: str):
@@ -1822,7 +1810,7 @@ def _findings_under(sandbox: _Sandbox, receipts: dict[str, _Receipt], head: str,
     while at is not None:
         at_base = sandbox.unique_merge_base(at, base)
         if at_base is not None:
-            for finding in _findings_on(sandbox, receipts, sandbox.tree_of(at_base), sandbox.tree_of(at)):
+            for finding in _findings_on(sandbox, receipts, at_base, sandbox.tree_of(at)):
                 yield at, finding
         parents = sandbox.parents_of(at)
         at = parents[0] if len(parents) == 2 else None
@@ -1905,14 +1893,19 @@ def _same_change_chains(
     chains: list[list[str]] = []
     if not change:
         return chains
-    links = _links(receipts)
+    links = [r for r in receipts.values() if r.kind in ("full", "delta") and r.base is not None and not r.withdrawn]
     starts, ends = _trees_with(
         sandbox, change, [str(r.base) for r in links], [r.tree for r in links if r.verdict == "READY"]
     )
-    leads_to = _leads_to(links)
+    read_from: dict[str, set[str]] = {}
+    for r in links:
+        read_from.setdefault(r.tree, set()).add(str(r.base))
     for end in ends:
         # Only a tree some links lead from to this end can start a chain: thousands of pairs else.
-        leads = leads_to(end)
+        leads, back = {end}, [end]
+        while back:
+            back.extend(new := read_from.get(back.pop(), set()) - leads)
+            leads |= new
         for start in starts:
             if start not in leads or (start, end) == (base_tree, commit_tree) or not find_chain(start, end):
                 continue
@@ -2015,7 +2008,7 @@ def _covers_at(
         base_tree = sandbox.tree_of(base)
         if not sandbox.is_ancestor(base, commit):
             return no_further_way(_not_covered(f"base {base} is not an ancestor of {commit}"))
-        for finding in _findings_on(sandbox, receipts, base_tree, commit_tree) if findings else []:
+        for finding in _findings_on(sandbox, receipts, base, commit_tree) if findings else []:
             return no_further_way(_not_covered(_finding_reason(finding)))
 
         # Rule 1a: X = B itself (includes empty chain when commit_tree == base_tree).
@@ -2798,7 +2791,13 @@ def _judge_claim(
         return _Claim("unshown", live, unanswered=live.unanswered)
     # What a mark or a hold took is asked of the evidence alone: an open finding is neither.
     if _evaluate_covers(sandbox, receipts, commit, base, findings=False).covered:
-        return _Claim("unshown", live, unanswered=live.unanswered)
+        # A finding is in the way, or git answered this evaluation and not the first: ask again.
+        again = _evaluate_covers(sandbox, receipts, commit, base) if live.unanswered else live
+        if again.covered:
+            return _Claim("shown", again)
+        if again.unanswered:
+            return _Claim("cannot", again, holds[0]["commit"] if holds else None, again.unanswered)
+        return _Claim("unshown", again)
     with_marks = _evaluate_covers(sandbox, _without_holds(receipts), commit, base, findings=False)
     if with_marks.covered:
         holding = _holding(receipts, with_marks.receipts)

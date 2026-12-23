@@ -20,6 +20,8 @@ class Review:
     continued: Optional[str] = None
     markers: dict = field(default_factory=dict)
     reread: bool = False
+    # The reviewed commit and all under it, newest first, as they were when it was read.
+    trail: tuple = ()
 
     def rereads(self, earlier):
         """Section 1, Ended: a re-read only by its trees, the same diff shown again."""
@@ -282,6 +284,13 @@ class Facts:
             return bases[0] if len(bases) == 1 else None
         return self.ask(("merge-base", a, b), compute)
 
+    def left(self, trail, base):
+        """The one newest commit of `trail` in the history of `base`, else None."""
+        under = self.ask(("under", base), lambda: set(git(self.repo, "rev-list", base).split()))
+        shared = [c for c in trail if c in under]
+        whole = shared and set(git(self.repo, "rev-list", shared[0]).split()) >= set(shared)
+        return shared[0] if whole else None
+
     def merged(self, left, right):
         """The tree of git's own merge of two parents, and whether it was clean."""
         def compute():
@@ -387,24 +396,21 @@ class Ways:
         return [r for i, r in enumerate(self.reviews)
                 if r.verdict == "NEEDS_FIX" and self.chainable & live & ~settled & 1 << i]
 
-    def finding_on(self, before, after, live):
-        """The newest open finding on what turns `before` into `after` (blob maps), or None: one
-        shown exactly `after`, else one whose review, or the unmarked reviews that lead up to it
-        end to start, whatever each ended, were shown exactly that change from one of their
-        starting trees to its own."""
+    def finding_on(self, base, commit, live):
+        """The newest open finding on what `commit` changes over `base`, or None: one shown exactly
+        the contents of `commit`, else one shown exactly that change, or whose reviewed commit
+        makes it over where that commit left the history of `base`."""
+        facts = self.facts
+        before, after = facts.blobs(base), facts.blobs(commit)
         open_ = self.open_findings(live) if before != after else []
         exact = [r for r in open_ if r.after == after]
         if exact:
             return exact[-1]
         change = self.differences(before, after)
         for r in reversed(open_):
-            course, grew = {r.id: r}, True
-            while grew:
-                more = {q.id: q for i, q in enumerate(self.reviews) if self.chainable & live & 1 << i
-                        and q.id not in course and any(q.tree == p.base for p in course.values())}
-                grew = bool(more)
-                course.update(more)
-            if any(self.differences(q.before, r.after) == change for q in course.values()):
+            left = facts.left(r.trail, base)
+            if change in [self.differences(r.before, r.after)] + (
+                    [self.differences(facts.blobs(left), r.after)] if left else []):
                 return r
         return None
 
@@ -468,7 +474,7 @@ class Ways:
                 return memo[key]
             mine, origin = facts.tree(commit), facts.tree(base)
             change = self.differences(facts.blobs(base), facts.blobs(commit))
-            if open_ and self.finding_on(facts.blobs(base), facts.blobs(commit), live):
+            if open_ and self.finding_on(base, commit, live):
                 return memo[key]
             covered, mask = False, 0
             # Rule 1, from the base's tree.
