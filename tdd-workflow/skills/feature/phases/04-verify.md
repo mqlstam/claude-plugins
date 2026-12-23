@@ -48,6 +48,9 @@ deterministic check. It does not get its own agent.
 - what you ran: the tests, the failure modes they prove, what you verified yourself;
 - decisions you took on purpose and why.
 
+Where the project's rules record a step owed after the release in the diff, write it now: a
+line added after the review is a change nobody read.
+
 Pass facts, not your reasoning. The review's value is that it does not share your
 view of the code.
 
