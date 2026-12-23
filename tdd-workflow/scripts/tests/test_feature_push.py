@@ -81,7 +81,7 @@ class FeaturePushTest(unittest.TestCase):
                       "git checkout '*'", "git checkout --conflict merge main", "git switch -c t3/n && git switch -", "git switch -c t3/n || true",
                       "! git switch -c t3/n", "git rebase t3/x main", "git branch -m a b", "git symbolic-ref HEAD refs/heads/main",
                       "git switch -c t3/n && cd ../w", "(git switch main)", "$G switch main", 'git switch -C "$B"', "true || git switch -c t3/n",
-                      "gh pr checkout 41", "gh pr checkout 41 -R o/r --force", "gh -R o/r pr checkout 41", "gh co 41"):
+                      "gh pr checkout 41", "gh pr checkout 41 -R o/r --force", "gh -R o/r pr checkout 41", "gh pr --repo o/r checkout 41", "/usr/bin/gh pr checkout 41", "gh co 41"):
             for branch in ("main", "t3/lane"):
                 for push in ("git push origin HEAD", "git push origin HEAD > ~/p.log 2>&1"):
                     self.assertIsNotNone(verdict(f"{moves} && {push}", branch=branch), moves)

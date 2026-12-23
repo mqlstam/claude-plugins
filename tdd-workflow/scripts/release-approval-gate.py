@@ -2155,8 +2155,8 @@ def _branch_may_move(cmd: str, commands: list[tuple[int, int, str]], masked: str
             continue
         # `gh pr checkout <n>` (`gh co`) checks out the pull request's branch.
         g = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] == "gh"), len(words))
-        plain = [w for w in words[g + 1:] if not w.startswith("-")]
-        if plain[:1] == ["co"] or "checkout" in plain[1:] and plain[0] == "pr":
+        plain = [w for before, w in zip(words[g:], words[g + 1:]) if not w.startswith("-") and before not in ("-R", "--repo")]
+        if plain[:1] == ["co"] or plain[:2] == ["pr", "checkout"]:
             return True
         # `git`, or `$G` where a command stands: `echo $A $B` names none.
         i = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] == "git" or (
