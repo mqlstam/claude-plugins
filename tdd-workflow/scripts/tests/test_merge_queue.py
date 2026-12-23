@@ -96,6 +96,8 @@ class FakeGh:
             query = args[3]
             if "mutation" in query:
                 return {"data": {"x": {}}} if self.mutation_ok else {"errors": [{"message": "no"}]}
+            if query == mq.queued_repos.IS_ON_QUERY:
+                return {"data": {"repository": {"pullRequests": {"nodes": [{"isMergeQueueEnabled": True}]}}}}
             if "mergeQueue(branch" in query:
                 return {"data": {"repository": {"mergeQueue": self.queue}}}
             view = self.prs.pop(0) if len(self.prs) > 1 else self.prs[0]

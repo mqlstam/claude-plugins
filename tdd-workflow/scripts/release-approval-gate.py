@@ -2488,9 +2488,16 @@ class World:
         if not isinstance(rules, list):
             return (f"whether {slug} still has its merge queue could not be read from GitHub (its request limit "
                     "may be spent), and without one nothing proves what lands; run it again when GitHub answers")
-        if any(isinstance(r, dict) and r.get("type") == "merge_queue" for r in rules):
-            return None
-        return queued_repos.gone(slug, "main")
+        if not any(isinstance(r, dict) and r.get("type") == "merge_queue" for r in rules):
+            return queued_repos.gone(slug, "main")
+        owner, name = slug.split("/", 1)
+        out = self._call(["gh", "api", "graphql", "-f", f"query={queued_repos.IS_ON_QUERY}", "-f", f"owner={owner}",
+                          "-f", f"name={name}", "-f", "branch=main"])
+        try:
+            said = json.loads(out[1]) if out and out[0] == 0 else None
+        except ValueError:
+            said = None
+        return queued_repos.off(slug, "main", queued_repos.is_on(said))
 
     def pr_state(self, ref: str, repo: str | None) -> PrState | None:
         path = _repo_path(repo)

@@ -1257,6 +1257,16 @@ class GitHubServer:
             for row in rows
         ]
 
+    def queue_on(self, branch: str) -> bool | None:
+        """Whether the branch's merge queue is on (`queued_repos.py`); None where GitHub did not say."""
+        owner, name = self.repo.split("/", 1)
+        asked = {"query": queued_repos.IS_ON_QUERY, "variables": {"owner": owner, "name": name, "branch": branch}}
+        try:
+            answer, _ = self._request_json("POST", f"{API_BASE}/graphql", body=asked)
+        except (NotFound, Unread, Refused):
+            return None
+        return queued_repos.is_on(answer)
+
     def ruleset(self, ruleset_id: int) -> dict:
         """One ruleset; `bypass_actors` only where GitHub returns it (to a token with write
         access to the ruleset), so its absence stays visible to the rule."""
@@ -4135,7 +4145,7 @@ def publish_cli(
         repo = repo or getattr(server, "repo", None) or parse_github_repo(GitPort.origin_url(clone)) or "unknown/repo"
 
     res = _publish_core(clone, commit or "", server, machine=machine)
-    code, lines = _publish_report(res, clone, commit, repo)
+    code, lines = _publish_report(res, clone, commit, repo, getattr(server, "queue_on", None))
     return code, hold_lines(_holds_of(clone)) + lines + unanswered_lines(res.unanswered)
 
 
@@ -4145,10 +4155,13 @@ def unanswered_lines(unanswered) -> list[str]:
     return [f"unanswered: {u['question']}; cure: {u['cure']}" for u in unanswered]
 
 
-def _publish_report(res: _PublishResult, clone: str, commit: str | None, repo: str) -> tuple[int, list[str]]:
-    """Step 7: the exit code and the lines of one `publish` answer."""
+def _publish_report(
+    res: _PublishResult, clone: str, commit: str | None, repo: str, queue_on=None
+) -> tuple[int, list[str]]:
+    """Step 7: the exit code and the lines of one `publish` answer. A merge line for a branch whose
+    rules ask for a queue is printed only when `queue_on` says that queue is on."""
     if res.outcome in ("published", "ungoverned"):
-        # Step 7, reporting only: from step 4's read of the rules; no request is sent.
+        # Step 7, reporting only: from step 4's read of the rules.
         assert res.head is not None and res.governance is not None
         rules = res.governance
         lines = [
@@ -4166,11 +4179,13 @@ def _publish_report(res: _PublishResult, clone: str, commit: str | None, repo: s
             lines.append(f"who may push directly was not read ({rules.read})")
         if not rules.queue and queued_repos.requires_queue(repo):
             return 10, [*lines, f"queue=gone: {queued_repos.gone(repo, str(res.branch))}"]
-        for pr in res.open_head_prs:
-            if pr.get("base") == res.branch and pr.get("number"):
-                lines.append(
-                    f"merge: gh pr merge {pr['number']} -R {repo} --squash --match-head-commit {res.head}"
-                )
+        landing = [pr["number"] for pr in res.open_head_prs if pr.get("base") == res.branch and pr.get("number")]
+        if landing and rules.queue and queue_on is not None:
+            stop = queued_repos.off(repo, str(res.branch), queue_on(str(res.branch)))
+            if stop:
+                return 10, [*lines, f"queue=off: {stop}"]
+        for number in landing:
+            lines.append(f"merge: gh pr merge {number} -R {repo} --squash --match-head-commit {res.head}")
         return (0 if res.outcome == "published" else 6), lines
 
     if res.outcome == "refused":

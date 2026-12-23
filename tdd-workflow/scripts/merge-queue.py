@@ -7,6 +7,7 @@
         by `gh pr merge`, which then adds it to the queue, and a push to it is refused.
         Exit 1, `merge_queue=none branch=<B>`: land directly, as before. Exit 2,
         `merge_queue=gone`: a repository declared to need a queue has none; stop.
+        Exit 2, `merge_queue=off`: the rule is there and the queue is switched off; stop.
         Exit 2: GitHub could not be read. The skills STOP and report: a guess of
         "direct" in a queue repo pushes into a refusal, a guess of "queue" in a direct
         repo waits for a queue that never merges.
@@ -219,6 +220,11 @@ def mode(repo: str, branch: str | None) -> tuple[int, str]:
         return 2, (f"merge_queue=unknown repo={slug} branch={branch}: the branch's rules could not be "
                    "read; STOP and report, never guess the path")
     if any(isinstance(r, dict) and r.get("type") == "merge_queue" for r in rules):
+        owner, name = _split(slug)
+        data = _graphql(queued_repos.IS_ON_QUERY, {"owner": owner, "name": name, "branch": branch})
+        stop = queued_repos.off(slug, branch, queued_repos.is_on({"data": data}))
+        if stop:
+            return 2, f"merge_queue=off branch={branch} repo={slug}: {stop}"
         return 0, f"merge_queue=required branch={branch} repo={slug}"
     if queued_repos.requires_queue(slug):
         return 2, f"merge_queue=gone branch={branch} repo={slug}: {queued_repos.gone(slug, branch)}"

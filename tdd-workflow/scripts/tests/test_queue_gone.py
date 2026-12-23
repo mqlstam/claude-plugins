@@ -2,7 +2,8 @@
 
 2026-12-23, 00:29Z: the organisation fell to GitHub's free plan. The queue rule and main's protection
 were gone, `publish` printed `queue=no` with a merge line, and under the standing approval
-`gh pr merge` would have landed unproven work at once."""
+`gh pr merge` would have landed unproven work at once. Later that day the rule was back and the queue still
+switched off: `publish` printed `queue=yes`, and the same command would have landed directly."""
 import importlib.util
 import json
 import os
@@ -33,6 +34,12 @@ MERGE = f"gh pr merge 5101 -R EndoxiaBV/Endoxia --squash --match-head-commit {SH
 QUEUE = [{"type": "merge_queue", "ruleset_id": 1}]
 
 
+def said(on):
+    """GitHub's answer to whether the queue is on; None: no pull request is open to say it."""
+    nodes = [] if on is None else [{"isMergeQueueEnabled": on}]
+    return {"data": {"repository": {"pullRequests": {"nodes": nodes}}}}
+
+
 class Resolver:
     def actions(self, _name):
         return ("merge", "push-main")
@@ -41,14 +48,14 @@ class Resolver:
         return lambda *_a, **_k: ()
 
 
-def decide(cmd, rules, origin="https://github.com/EndoxiaBV/Endoxia.git"):
+def decide(cmd, rules, origin="https://github.com/EndoxiaBV/Endoxia.git", on=True):
     """The gate's answer under a standing approval of every merge. `rules`: what GitHub says, None: nothing."""
     asked = []
 
     def run(argv, **_k):
         asked.append(argv)
         if argv[0] == "gh":
-            out = (1, "") if rules is None else (0, json.dumps(rules))
+            out = (1, "") if rules is None else (0, json.dumps(said(on) if "graphql" in argv else rules))
         elif "get-url" in argv or "remote" in argv:
             out = (0, origin + "\n")
         else:
@@ -75,6 +82,24 @@ class QueueGoneTest(unittest.TestCase):
             reason, _ = decide(cmd, [])
             self.assertIn("names none on main now: STOP", reason or "", cmd)
             self.assertIsNone(decide(cmd, QUEUE)[0], cmd)
+
+    def test_a_queue_that_is_switched_off_lands_nothing_though_the_rule_asks_for_it(self):
+        for cmd in (MERGE, "git push origin HEAD:main"):
+            self.assertIn("GitHub has switched off: STOP", decide(cmd, QUEUE, on=False)[0] or "", cmd)
+            self.assertIn("could not be read from GitHub", decide(cmd, QUEUE, on=None)[0] or "", cmd)
+
+        result = vv._PublishResult(outcome="published", head=SHA, branch="main", open_head_prs=[{"base": "main", "number": 5101}],
+                                   governance=vv._Governance(True, True, False, "read", "merge_queue in ruleset 1"))
+        for on, code in ((True, 0), (False, 10), (None, 10)):
+            server = vv.GitHubServer("EndoxiaBV/Endoxia", credentials=lambda: None)
+            with unittest.mock.patch.object(server, "_request_json", return_value=(said(on), {})), \
+                    unittest.mock.patch.object(vv, "_publish_core", return_value=result):
+                got, lines = vv.publish_cli(HERE, SHA, server=server)
+            self.assertEqual((got, any(line.startswith("merge:") for line in lines)), (code, code == 0), lines)
+            with unittest.mock.patch.object(mq, "gh_json", lambda args, *_a: (
+                    said(on) if "graphql" in args else QUEUE if args[0] == "api"
+                    else {"nameWithOwner": "EndoxiaBV/Endoxia", "defaultBranchRef": {"name": "main"}})):
+                self.assertEqual(mq.mode("EndoxiaBV/Endoxia", None)[0], 0 if on else 2)
 
     def test_an_answer_github_did_not_give_is_no_queue_either(self):
         self.assertIn("could not be read from GitHub", decide(MERGE, None)[0])
