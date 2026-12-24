@@ -85,8 +85,9 @@ all of these: it changes how something that already exists looks, reads or respo
 diff holds code of the interface only, and no route, job, prompt or stored data; and
 reverting the commit undoes it whole. A change with a migration, or one that touches
 billing, sign-in or the removal of data, is never small. When in doubt it is not small.
-Such a change starts no stack: each flow is a line `- [ ] staging: <flow, and what it should
-show>` under `## After release` in the PR body, the summary says "proven on staging", and
+Such a change starts no stack: each flow, with what it should show, is a step owed on staging,
+kept where the project's rules keep steps owed after a release (a project without such a rule:
+a line `- [ ] staging: <flow>` under `## After release` in the PR body), the summary says "proven on staging", and
 whoever lands it uses each flow on staging and reports it before it goes to production.
 Never override the stack cap or stop another
 session's stack; at the cap, runtime verification is NOT RUN and the rest of VERIFY
