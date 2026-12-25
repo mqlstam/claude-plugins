@@ -12,6 +12,7 @@ from test_release_approval_gate import FakeWorld, Transcript, bash_decision, gat
 
 STAGING = "gh workflow run deploy.yml --ref main -f target=staging"
 WITH_OFFS = STAGING + " -f accept_off=chat_shadow_runs,corpus_wal_archive"
+FOR_PRODUCTION = STAGING + " -f for_production=true"
 NOT_STAGING_ONLY = (
     "gh workflow run promote.yml -f sha=abc",
     "gh workflow run deploy.yml --ref main",
@@ -58,6 +59,19 @@ NOT_STAGING_ONLY = (
     STAGING + " -f accept_off=a-b",
     STAGING + " -f accept_off=1a",
     STAGING + " extra.yml",
+    # Only the one word that asks for the probe and the record, once, on a staging dispatch.
+    FOR_PRODUCTION + " -f for_production=true",
+    STAGING + " -f for_production=false",
+    STAGING + " -f for_production=True",
+    STAGING + " -f for_production=",
+    STAGING + " -f for_production",
+    STAGING + " -F for_production=true",
+    STAGING + " --raw-field for_production=true",
+    FOR_PRODUCTION + " -f waive_cve=CVE-2026-1",
+    FOR_PRODUCTION + " -f target=both",
+    "gh workflow run deploy.yml --ref main -f for_production=true",
+    "gh workflow run deploy.yml --ref main -f target=both -f for_production=true",
+    "gh workflow run deploy.yml --ref some-branch -f target=staging -f for_production=true",
     STAGING + " -f accept_off='a b'",
 )
 # A value in quotes is read as bash passes it on: a list of names is a staging dispatch,
@@ -87,7 +101,9 @@ class StagingDispatchClassTest(unittest.TestCase):
     def test_only_a_dispatch_that_can_reach_staging_alone_is_a_staging_dispatch(self):
         for cmd in (STAGING, WITH_OFFS, STAGING + " -f accept_off=a,b", STAGING + " -f accept_off=a1_b",
                     "gh workflow run deploy.yml -f accept_off=a,b -f target=staging --ref main",
-                    "gh workflow run --ref main -f target=staging deploy.yml"):
+                    "gh workflow run --ref main -f target=staging deploy.yml",
+                    FOR_PRODUCTION, FOR_PRODUCTION + " -f accept_off=a,b", WITH_OFFS + " -f for_production=true",
+                    "gh workflow run deploy.yml -f for_production=true --ref main -f target=staging"):
             self.assertEqual(self.c(cmd), {"dispatch-staging"}, cmd)
         for cmd in NOT_STAGING_ONLY:
             self.assertEqual(self.c(cmd), {"dispatch"}, cmd)
@@ -99,6 +115,7 @@ class DeployApprovalTest(unittest.TestCase):
             t = Transcript().typed("approve", "deploy")
             self.assertIsNone(bash_decision(t, STAGING))
             self.assertIsNone(bash_decision(t, WITH_OFFS))
+            self.assertIsNone(bash_decision(t, FOR_PRODUCTION))
             self.assertIsNone(bash_decision(t, STAGING + " -f accept_off=a,b"))
             self.assertIsNone(bash_decision(t, QUOTED_LIST))
             for cmd in NOT_STAGING_ONLY:

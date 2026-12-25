@@ -31,6 +31,15 @@ local checks precede each merge and short main CI judges the merged range. The
 whole suite gates the exact production SHA at promote; a verified green verdict
 for that SHA may be reused.
 
+**A commit picked for production** is dispatched with one more field, `-f
+for_production=true`. The run still releases to staging only. Once staging runs the
+commit, the release probe answers on it in the same run, and the commit gets a record
+(Endoxia: the status `endoxia/staging`) that a later `/promote` takes, whatever staging
+serves by then. So the next release can be dispatched while the one before it is still on
+its way. It starts no production release: `/promote` keeps its own approval and its own
+checks. Use it only when the commit is meant for production; an ordinary /deploy leaves
+it off, because the probe runs a real chat turn on staging.
+
 **A deploy joins the train.** One run rolls staging at a time and the others wait their
 turn, each with the commit it was dispatched on; a newer run does not replace a waiting
 one (Endoxia #5130: `queue: max` on the `deploy-staging` group). So `/deploy` first asks
@@ -95,13 +104,17 @@ Before joining or dispatching, read the newest health status for this exact SHA:
 
    No candidate contains it → step 4.
 
+   For a commit picked for production, join nothing: a run without `for_production`
+   writes no record, and the list does not show a run's inputs. Go to step 4.
+
 4. **Dispatch, to staging only, with nothing after it.**
    `gh workflow run deploy.yml --ref main -f target=staging`
 
    `--ref main` builds main's tip as GitHub resolves it then; when main moved
    since step 2 the run carries the newer head, which contains `<SHA>`.
 
-   **The one input beside the target is `accept_off`.** Where the repository's
+   **Beside the target there are two inputs:** `accept_off`, and `for_production` for a
+   commit picked for production. `accept_off`: where the repository's
    staging release refuses a capability its manifest declares off unless the
    dispatch names it (Endoxia: `docker/environments/staging.capabilities.json`,
    `.claude/rules/ships-turned-on.md`), a dispatch that names nothing is refused
@@ -118,6 +131,13 @@ Before joining or dispatching, read the newest health status for this exact SHA:
    `gh workflow run deploy.yml --ref main -f target=staging -f accept_off=<OFFS>`,
    and the message of step 6 names them: this deploy leaves those capabilities off
    on staging, as its manifest declares.
+
+   For a commit picked for production, and only then, add the field directly after the
+   target:
+   `gh workflow run deploy.yml --ref main -f target=staging -f for_production=true -f accept_off=<OFFS>`
+   (without the last field when `<OFFS>` is empty). The run takes main's head at that
+   moment and no other commit: read it back with `gh run view <id> --json headSha`. From
+   another ref than `main` it ends red after staging rolled, without a record.
 
    Write the command exactly in that shape: `deploy.yml` by its bare name,
    `--ref main`, `-f` for each field, no `--repo`. The approval of this skill
@@ -176,7 +196,9 @@ Before joining or dispatching, read the newest health status for this exact SHA:
    GitHub stops it. A run ahead holds this one for its whole chain, at most 1,762
    with `target=both` and a standby box: 1,762 + 649 = 2,411. With more than one run
    ahead even that can pass; the NOT CONCLUDED line below covers it. Derived from
-   Endoxia #5130 and #5503 (slice 1893);
+   Endoxia #5130 and #5503 (slice 1893). With `for_production` use 702, and 2464 behind
+   another run: after staging the probe (58) and the record (8) take the place of
+   `mark-staging` as the longest path;
    re-derive when a timeout or concurrency group in either workflow changes. A
    slice is 9 minutes because the Bash tool stops a foreground command at 10.
    At the run's bound the script exits 5 with `release_run_await_deadline NOT CONCLUDED`.
@@ -197,7 +219,8 @@ Before joining or dispatching, read the newest health status for this exact SHA:
      `gh run view <id> --json jobs --jq '[.jobs[] | select(.conclusion == "success") | .name]'`
      names its staging release job (Endoxia: the names that start with `Release
      to staging`). A run without one was a production-only dispatch and says
-     nothing about staging: step 4.
+     nothing about staging: step 4. With `for_production`, add: "`<sha8>` is recorded as
+     proven on staging and can be promoted."
    - `cancelled` → someone cancelled it, or a run dispatched from a commit older than
      #5130 (a hotfix cut from an older production) took its place in line. Step 3
      again: a run in flight that contains `<SHA>` is the one to follow (steps 6-7 with
@@ -219,6 +242,11 @@ Before joining or dispatching, read the newest health status for this exact SHA:
        never dispatch a second one. A transient error (registry
        pull, token, runner) is retried by the rerun rule below. A code
        failure needs a fix and a new /deploy.
+
+     With `for_production`, a red probe or record job means staging does serve
+     `<sha8>`, but it has no record: say both. A red probe is a finding about that
+     commit: it is not promoted, and it is neither dispatched nor rerun to turn it
+     green. It is fixed on main and a new commit is picked.
 
    **The rerun rule.** `gh run rerun <id> --failed` is covered by this run's
    approval, once, in exactly one case: `<id>` is the run this session's own
