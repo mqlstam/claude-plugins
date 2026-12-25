@@ -277,6 +277,54 @@ class ForcedWorktreeRemovalTest(Checkouts):
         self.allowed(f"rm -rf {link}", cwd=self.own)
         self.refused(f"rm -rf {link}/", cwd=self.own)
 
+    def test_a_clone_of_ones_own_goes_only_when_nothing_in_it_is_lost(self):
+        clone = os.path.join(os.path.dirname(self.clone), "mine")
+        git("clone", "-q", self.primary, clone)
+        git("remote", "set-url", "origin", "git@github.com:EndoxiaBV/Endoxia.git", cwd=clone)
+        remove = f"rm -rf {clone}"
+        with open(os.path.join(clone, ".git", "info", "exclude"), "a") as f:
+            f.write("node_modules\n")
+        os.mkdir(os.path.join(clone, "node_modules"))
+        open(os.path.join(clone, "node_modules", "x"), "w").close()
+        self.allowed(remove)
+
+        note = os.path.join(clone, "note.md")
+        open(note, "w").close()
+        self.assertIn("`note.md`", self.refused(remove, word="1 uncommitted or untracked"))
+        git("stash", "push", "-q", "-u", cwd=clone)
+        self.refused(remove, word="1 stash")
+        git("stash", "drop", "-q", cwd=clone)
+        self.allowed(remove)
+
+        linked = clone + "-linked"
+        git("worktree", "add", "-q", "--detach", linked, cwd=clone)
+        self.refused(remove, word="1 linked worktree")
+        self.refused(f"rm -rf {linked}", word="past git's own refusal")
+        git("worktree", "remove", linked, cwd=clone)
+
+        git("checkout", "-q", "--detach", cwd=clone)
+        git("commit", "-q", "--allow-empty", "-m", "mine", cwd=clone)
+        self.refused(remove, word="1 commit(s) of its HEAD or branches")
+        git("branch", "kept", cwd=clone)
+        git("checkout", "-q", "main", cwd=clone)
+        self.refused(remove, word="1 commit(s) of its HEAD or branches")
+        git("tag", "t", "kept", cwd=clone)
+        git("branch", "-qD", "kept", cwd=clone)
+        self.refused(remove, word="1 commit(s) that only its tags name")
+        git("update-ref", "refs/remotes/origin/tags/t", "t", cwd=clone)
+        self.allowed(remove)
+
+        with open(os.path.join(clone, ".git", "HEAD"), "w") as f:
+            f.write("ref: refs/heads/none\n")
+        self.refused(remove, word="could not read")
+
+    def test_the_primary_checkout_and_a_clone_outside_scratch_are_never_ones_own(self):
+        self.refused(f"rm -rf {self.primary}", word="past git's own refusal")
+        outside = os.path.join(os.path.dirname(self.primary), "elsewhere")
+        git("clone", "-q", self.primary, outside)
+        git("remote", "set-url", "origin", "git@github.com:EndoxiaBV/Endoxia.git", cwd=outside)
+        self.refused(f"rm -rf {outside}", word="past git's own refusal")
+
     def test_an_unforced_removal_and_its_neighbours_pass(self):
         for command in (f"git worktree remove {self.lane}", f"git worktree remove {self.own}",
                         "git worktree list", "git worktree prune", 'git worktree remove "$S/final-tree"',

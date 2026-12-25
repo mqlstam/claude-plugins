@@ -173,7 +173,9 @@ that code. Do not hold the review back for the stack.
 
 **c. Local validation**, in the background, on the current tree: the pre-queue check,
 `${CLAUDE_PLUGIN_ROOT}/skills/ship/pre-queue-check.md`. Read this checkout's
-`package.json`: with a `precheck` script, run `pnpm precheck`; otherwise, with
+`package.json`: with a `precheck` script, run the form that file's section 1 names (on
+the way to a merge queue only what the change affects; Endoxia: `pnpm precheck --light`),
+its result in the PR body; otherwise, with
 `ship:check`, run `pnpm ship:check` (add `--add-tests`, `--add-package` or
 `--add-checks` only with `--reason`, for a boundary the automatic selection misses;
 never narrow it); otherwise follow `${CLAUDE_PLUGIN_ROOT}/skills/ship/generic.md`,

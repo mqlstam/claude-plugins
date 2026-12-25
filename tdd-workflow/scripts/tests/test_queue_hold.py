@@ -23,7 +23,6 @@ HOLDER, LANE = "mcp:6c52dafe", "mcp:lane"
 REPO = "EndoxiaBV/Endoxia"
 MERGE = f"gh pr merge 5351 -R {REPO} --squash --match-head-commit {SHA}"
 ENQUEUE = "gh api graphql -f query='mutation{enqueuePullRequest(input:{pullRequestId:\"x\"}){clientMutationId}}'"
-T3 = {"repository": REPO, "number": 5351, "expectedHeadSha": SHA}
 
 
 def hold(mode, until=NOW + 3600):
@@ -55,8 +54,6 @@ def decide(call, variable, thread=LANE):
 
     world = World(run=run, wall=lambda: NOW)
     with as_thread(thread):
-        if isinstance(call, dict):
-            return gate.decide_t3_merge({"tool_input": call, "cwd": "/repo"}, world), len(reads)
         return gate.decide_bash({"tool_input": {"command": call}, "cwd": "/repo"}, Resolver(), branch_of=lambda _d: "x",
                                 scope=gate.GUARD_ALL, history_scope=gate.GUARD_ALL, world=world), len(reads)
 
@@ -64,7 +61,7 @@ def decide(call, variable, thread=LANE):
 class GateTest(unittest.TestCase):
     def test_another_thread_queues_by_no_route_and_is_told_whom_to_send_it_to(self):
         for mode in queue_hold.MODES:
-            for call in (MERGE, MERGE + " --auto", f"gh api -X PUT repos/{REPO}/pulls/5351/merge -f sha={SHA}", T3):
+            for call in (MERGE, MERGE + " --auto", f"gh api -X PUT repos/{REPO}/pulls/5351/merge -f sha={SHA}"):
                 reason, reads = decide(call, hold(mode))
                 self.assertIn(f"threadId `{HOLDER}`, environmentId `mac`", reason or "", (mode, call))
                 self.assertEqual(reads, 1)
@@ -72,7 +69,7 @@ class GateTest(unittest.TestCase):
         self.assertIn(f"PR 5351 and its full READY head {SHA}", decide(MERGE, hold("holder"))[0])
 
     def test_the_holder_queues_in_holder_mode_and_nobody_in_closed(self):
-        for call in (MERGE, MERGE + " > /tmp/enq-5351.log 2>&1", T3):
+        for call in (MERGE, MERGE + " > /tmp/enq-5351.log 2>&1"):
             self.assertIsNone(decide(call, hold("holder"), HOLDER)[0], call)
             self.assertIn("itself included", decide(call, hold("closed"), HOLDER)[0] or "", call)
 
@@ -89,6 +86,28 @@ class GateTest(unittest.TestCase):
 
     def test_a_repository_without_a_queue_is_never_asked(self):
         self.assertEqual(decide(MERGE.replace(REPO, "mqlstam/claude-plugins"), None), (None, 0))
+
+
+class T3ToolTest(unittest.TestCase):
+    """T3 Code's own merge tool asks for no approval, verdict or hold: /ship is the one door."""
+
+    def reason(self, said, *cwd_repos):
+        scope = gate.RepoScope({REPO.lower()}, slugs_of_dir=lambda _d: frozenset(cwd_repos))
+        return gate.decide_t3_merge({"tool_input": {"expectedHeadSha": SHA, **said}, "cwd": "/repo"}, scope) or ""
+
+    def test_a_guarded_repository_is_refused_to_every_thread_and_pointed_to_ship(self):
+        for said, *here in (({"repository": REPO, "number": 5351},), ({"repository": f"https://github.com/{REPO}"},),
+                            ({"number": 5351, "auto": True}, REPO.lower()), ({}, REPO.lower(), "someone/fork")):
+            self.assertIn("only through /ship", self.reason(said, *here), said)
+
+    def test_another_repository_is_unchanged_also_from_a_guarded_session(self):
+        self.assertEqual(self.reason({"repository": "mqlstam/claude-plugins", "number": 1}, REPO.lower()), "")
+        self.assertEqual(self.reason({"number": 1}, "mqlstam/claude-plugins"), "")
+
+    def test_a_repository_that_cannot_be_told_is_refused(self):
+        for said, *here in (({"number": 1},), ({"environmentId": "mac"}, "mqlstam/claude-plugins"),
+                            ({"repository": "$R"}, "mqlstam/claude-plugins")):
+            self.assertIn("cannot be told", self.reason(said, *here), said)
 
 
 class CommandTest(unittest.TestCase):

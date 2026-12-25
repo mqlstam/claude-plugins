@@ -223,8 +223,11 @@ file or on standard input stays judged.
 
 A HELD QUEUE (2026-12-23). One thread can hold a repository's merge queue
 (queue_hold.py). Whatever approves it, a merge into a queue another thread holds is
-refused, by `gh`, by its API or by T3 Code's `pull_request_merge`; the refusal names the
-thread to hand the pull request to. A hold that cannot be read refuses too.
+refused, by `gh` or by its API; the refusal names the thread to hand the pull request to.
+A hold that cannot be read refuses too.
+
+T3 CODE'S MERGE TOOL (2026-12-24). `pull_request_merge` asks for no approval, verdict or
+hold, so in a guarded repository it is refused for every thread: /ship is the one door.
 
 ONE RELEASE EFFECT PER CALL. A call that can have more than one release effect
 (`gh pr merge 12 && gh pr merge 13`, two dispatches) is refused before it runs:
@@ -3634,18 +3637,28 @@ def decide_bash(payload: dict, resolver: SkillResolver, read=build_ledger,
 T3_MERGE_TOOL = "mcp__t3-code__pull_request_merge"
 
 
-def decide_t3_merge(payload: dict, world: World | None = None) -> str | None:
-    """T3 Code's own merge tool queues a pull request as `gh pr merge` does. Only the hold on the
-    queue is judged here."""
+def decide_t3_merge(payload: dict, scope: RepoScope | None = None) -> str | None:
+    """T3 Code's own merge tool, refused where a merge needs an approval or a queue. Its input
+    names the repository as data, so the target alone decides, also in a guarded session."""
     said = payload.get("tool_input") or {}
-    slug, pr, head = said.get("repository"), said.get("number"), said.get("expectedHeadSha")
-    world = world or World()
-    directory = payload.get("cwd") or os.getcwd()
-    if not _repo_path(slug) and (said.get("environmentId") or not world.repo_slug(directory)):
-        return ("Refused before running: the repository this merge lands in cannot be told, so neither can a hold "
-                "on its merge queue; give `repository` as owner/name. Nothing was used.")
-    why = world.hold_problem(slug, directory, str(pr) if pr else None, head)
-    return f"Refused before running: {why}. Nothing was used." if why else None
+    scope = scope or RepoScope.from_config()
+    named = _repo_path(said.get("repository"))
+    if named:
+        targets = frozenset({named})
+    elif said.get("repository") or said.get("environmentId"):
+        targets = frozenset()  # not readable, or the checkout of another machine
+    else:
+        targets = scope.dir_slugs(payload.get("cwd") or os.getcwd())
+    if not targets:
+        return ("Refused before running: the repository this merge lands in cannot be told; give `repository` "
+                "as owner/name. Nothing was used.")
+    guarded = targets if scope.guarded is None else targets & scope.guarded
+    if not guarded and not any(queued_repos.requires_queue(t) for t in targets):
+        return None
+    return (f"Refused before running: {', '.join(sorted(guarded or targets))} takes a merge only through /ship, which "
+            "asks for the release approval, the review's verdict on this head and whether another thread holds "
+            "the merge queue. This tool asks for none of them, for any thread. Run /ship on the pull request; "
+            "taking one out of the queue is `merge-queue.py dequeue`. Nothing was used.")
 
 
 # --------------------------------------------------------------------------

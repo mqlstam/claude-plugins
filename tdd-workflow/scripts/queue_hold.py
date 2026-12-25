@@ -110,7 +110,7 @@ def refusal(repo: str, thread: str | None, gh: Gh, now: float, pr: str | None = 
                 "in a minute; if it is refused again, report it and queue nothing")
     if hold is None or hold.until <= now or (hold.mode == "holder" and thread == hold.thread):
         return None
-    held = f"the merge queue of {repo} is held until {stamp(hold.until)}: {hold.reason}"
+    held = f"the merge queue of {repo} is held until {stamp(hold.until)}: {hold.reason.rstrip('. ')}"
     if thread == hold.thread:
         return (f"{held}. This thread holds it as `closed`, so nobody queues, itself included. To queue from here "
                 f"alone: `set --mode holder` of {PATH}")

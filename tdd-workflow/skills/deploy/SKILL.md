@@ -31,11 +31,13 @@ local checks precede each merge and short main CI judges the merged range. The
 whole suite gates the exact production SHA at promote; a verified green verdict
 for that SHA may be reused.
 
-**A deploy joins the train.** The workflow's concurrency group lets one run roll
-and one wait, and a newer run replaces the waiting one. So `/deploy` first asks
-whether a run in flight already builds a commit that contains `main`'s tip (the
-rhythm's own run included); if one does, it waits on that run and dispatches
-nothing. Otherwise it dispatches.
+**A deploy joins the train.** One run rolls staging at a time and the others wait their
+turn, each with the commit it was dispatched on; a newer run does not replace a waiting
+one (Endoxia #5130: `queue: max` on the `deploy-staging` group). So `/deploy` first asks
+whether a run in flight already builds a commit that contains `main`'s tip (the rhythm's
+own run included); if one does, it waits on that run and dispatches nothing. Otherwise it
+dispatches. A run goes by the workflow file of its own commit: one dispatched from a
+commit older than #5130 still cancels what waits.
 
 **This skill starts (or joins) the run and stays with it until it concludes**
 (owner, 2026-10-20). The turn does not end, and nothing like "I'll report back"
@@ -76,10 +78,8 @@ Before joining or dispatching, read the newest health status for this exact SHA:
 3. **A run that already builds it.**
    `gh run list --workflow deploy.yml --limit 20 --json databaseId,status,headSha,headBranch,createdAt,event --jq '.[] | select(.status != "completed")'`
    gh reports a finished run as `completed`; every other status (`queued`,
-   `requested`, `waiting`, `pending`, `in_progress`) is in flight. The group holds
-   at most one rolling and one waiting run, so they are among the newest; 20 also
-   covers a burst of dispatches whose replaced runs are newer and already
-   `completed`.
+   `requested`, `waiting`, `pending`, `in_progress`) is in flight. One run
+   rolls and any number can wait; 20 covers the runs of a busy day.
 
    Only a run whose `headBranch` is `main` is a candidate: a deploy of main goes
    to staging (alone, or first and then on to production), while a run on another
@@ -156,40 +156,32 @@ Before joining or dispatching, read the newest health status for this exact SHA:
 
 7. **The verdict, in this turn.** Run in the foreground, with the Bash tool's
    `timeout` at 600000 (its maximum):
-   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release-run.py await <id> --deadline-min 268 --slice-min 9`
+   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release-run.py await <id> --deadline-min 649 --slice-min 9`
    Exit 6 (`release_run_still_running`) means the slice ended and the run goes
    on: say in one line "run `<id>` is `<status>`, still watching" and run the
    same command again. No `sleep`, no run watch, and no end of the turn between
    slices. When another deploy run is `in_progress` ahead of `<id>`
    (step 3 listed one, or `<id>` is not `in_progress` itself), `<id>` starts
    only when that run ends, and the run ahead is a dispatch whose target may be
-   `both`: use `--deadline-min 729`.
+   `both`: use `--deadline-min 2411`.
 
    The deadline counts from the run's own start (GitHub's `run_started_at`), so
-   every slice measures against the same bound. The 268 minutes: the longest
-   chain of job `timeout-minutes` from the dispatch to the staging verdict is 253
-   (deploy.yml: `changes` 10 → `build-and-push` 45 at its largest matrix entry,
-   or `docx-sandbox-image` 45 → `release-manifest` 5 = 60, with `smoke` 20,
-   `integration` 17, `integration-long` 30, `integration-quarantine` 6 and
-   `migrations` 5 beside it from t=0; then release.yml for staging:
-   `verify-images` 10 → `deploy` 163 → `verify` 10 → `notify` 10 = 193, `admit`
-   skipped on staging, `notify` also waiting on `sourcemaps` 10 beside
-   `verify`), plus 15 minutes for runners to pick the jobs up (a placeholder:
-   GitHub does not bound queueing). Every run of deploy.yml shares
-   its `deploy-staging` group, and release.yml holds `release-staging` for
-   staging and `production-lane` for production at workflow level, so the run
-   ahead holds this one for its whole chain: with `target=both` 461 (the 253,
-   then release.yml for production: `verify-images` 10 → `admit` 15 → `deploy`
-   163 → `verify` 10 → `notify` or `tag-production` 10 = 208; `gate` 49 runs
-   beside the builds), giving 729 with this one's 268. A run ahead whose
-   production section also queues in
-   `production-lane` behind a `/promote` can pass even that bound; the
-   NOT CONCLUDED line below covers it. Derived from Endoxia #1765 (slice 975);
+   every slice measures against the same bound. The 649 minutes: the longest
+   chain of job `timeout-minutes` from the dispatch to the run's end is 634
+   (deploy.yml: `changes` 16, the largest image build 51, `release-manifest` 11,
+   `cve-waivers` 11; then release.yml for staging, 532: `verify-images` 16, `deploy`
+   454, `verify` 16, `owed-restarts` 46; then `mark-staging` 13), plus 15 minutes for
+   runners to pick the jobs up (a placeholder: GitHub does not bound queueing). A
+   green deploy takes about an hour; the bound is what every job may use before
+   GitHub stops it. A run ahead holds this one for its whole chain, at most 1,762
+   with `target=both` and a standby box: 1,762 + 649 = 2,411. With more than one run
+   ahead even that can pass; the NOT CONCLUDED line below covers it. Derived from
+   Endoxia #5130 and #5503 (slice 1893);
    re-derive when a timeout or concurrency group in either workflow changes. A
    slice is 9 minutes because the Bash tool stops a foreground command at 10.
    At the run's bound the script exits 5 with `release_run_await_deadline NOT CONCLUDED`.
    Then the FIRST line of the message is: "NOT CONCLUDED: run `<id>` is `<status>`
-   past its own 268-minute bound (729 behind another run)
+   past its own 649-minute bound (2,411 behind another run)
    (`<url>`); it has no verdict and is not done."
    Never report it as succeeded, failed or finished, and never say "I'll report
    back". The run stays visible: `pnpm release:status` lists it under "Open release
@@ -206,9 +198,10 @@ Before joining or dispatching, read the newest health status for this exact SHA:
      names its staging release job (Endoxia: the names that start with `Release
      to staging`). A run without one was a production-only dispatch and says
      nothing about staging: step 4.
-   - `cancelled` → a newer run replaced this waiting one (or someone cancelled
-     it). Step 3 again: a run in flight that contains `<SHA>` is the one to follow
-     (steps 6-7 with its id; no dispatch). None, and this /deploy dispatched
+   - `cancelled` → someone cancelled it, or a run dispatched from a commit older than
+     #5130 (a hotfix cut from an older production) took its place in line. Step 3
+     again: a run in flight that contains `<SHA>` is the one to follow (steps 6-7 with
+     its id; no dispatch). None, and this /deploy dispatched
      nothing yet → step 4. None after its own dispatch → report it cancelled.
    - anything else → "DEPLOY `<conclusion>`: staging still serves the previous
      release; production is untouched." Then the REASON, which the await printed
