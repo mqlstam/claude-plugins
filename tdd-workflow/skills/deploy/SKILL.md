@@ -1,6 +1,6 @@
 ---
 name: deploy
-description: Release current main to staging sooner than staging's own rhythm, or by hand - by joining a deploy run that already builds it, or by dispatching the deploy workflow with target=staging. It pushes no tag. Merging never deploys; production is reached only by promoting what staging serves (/promote). Runs when the user types /deploy, after /approve deploy (one run), or under the owner's standing approval (`release-approval-gate.py --status` names it; docs/STANDING-APPROVAL.md).
+description: Release current main to staging sooner than staging's own rhythm, or by hand - by joining a deploy run that already builds it, or by dispatching the deploy workflow with target=staging. It pushes no tag. Merging never deploys; production is reached only by promoting what staging verified (/promote). Runs when the user types /deploy, after /approve deploy (one run), or under the owner's standing approval (`release-approval-gate.py --status` names it; docs/STANDING-APPROVAL.md).
 release-actions: dispatch-staging
 argument-hint: ""
 allowed-tools: Bash(git *), Bash(gh *), Bash(date *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release-run.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/origin-commit.py *)
@@ -24,7 +24,7 @@ one starts nothing and falsely marks a commit as a release staging verified
 release gate refuses the push.
 
 A dispatch with `target=staging` stops at staging (`https://staging.endoxia.ai`);
-production is a separate, manual promote of what staging serves (`/promote`, or
+production is a separate, manual promote of what staging verified (`/promote`, or
 `gh workflow run promote.yml -f sha=<sha>`), with no rebuild. Since slice 806 a
 staging deploy builds, scans, integrates and boots, and runs no unit lane: fast
 local checks precede each merge and short main CI judges the merged range. The
@@ -35,7 +35,7 @@ for that SHA may be reused.
 for_production=true`. The run still releases to staging only. Once staging runs the
 commit, the release probe answers on it in the same run, and the commit gets a record
 (Endoxia: the status `endoxia/staging`) that a later `/promote` takes, whatever staging
-serves by then. So the next release can be dispatched while the one before it is still on
+serves by then, as long as staging still keeps the release (Endoxia: its newest five). So the next release can be dispatched while the one before it is still on
 its way. It starts no production release: `/promote` keeps its own approval and its own
 checks. Use it only when the commit is meant for production; an ordinary /deploy leaves
 it off, because the probe runs a real chat turn on staging.
@@ -203,7 +203,7 @@ Before joining or dispatching, read the newest health status for this exact SHA:
    slice is 9 minutes because the Bash tool stops a foreground command at 10.
    At the run's bound the script exits 5 with `release_run_await_deadline NOT CONCLUDED`.
    Then the FIRST line of the message is: "NOT CONCLUDED: run `<id>` is `<status>`
-   past its own 649-minute bound (2,411 behind another run)
+   past its <n>-minute bound, the `--deadline-min` it was given
    (`<url>`); it has no verdict and is not done."
    Never report it as succeeded, failed or finished, and never say "I'll report
    back". The run stays visible: `pnpm release:status` lists it under "Open release
@@ -246,7 +246,9 @@ Before joining or dispatching, read the newest health status for this exact SHA:
      With `for_production`, a red probe or record job means staging does serve
      `<sha8>`, but it has no record: say both. A red probe is a finding about that
      commit: it is not promoted, and it is neither dispatched nor rerun to turn it
-     green. It is fixed on main and a new commit is picked.
+     green. It is fixed on main and a new commit is picked. A probe that never judged
+     the commit (the runner lost, the browser not downloaded) is no such finding: the
+     rerun rule below.
 
    **The rerun rule.** `gh run rerun <id> --failed` is covered by this run's
    approval, once, in exactly one case: `<id>` is the run this session's own
