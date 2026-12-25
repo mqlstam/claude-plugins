@@ -186,6 +186,8 @@ class Cmd(NamedTuple):
     remote: bool  # inside a text an `ssh` runs on another host
     pipe_to: list[list[str]]  # the words of each later command in its pipeline
     env: tuple[str, ...] = ()  # the assignments before it (`X=1 git …`, `env X=1 git …`) and exported earlier
+    end: list[tuple[str, str]] = []  # the redirections of the last command in its pipeline
+    captured: bool = False  # inside a `$(…)`: its output does not join the output of the command around it
 
 
 _UNKNOWN = "\0unknown"
@@ -238,7 +240,13 @@ def _ssh_options(w: list[str]) -> tuple[bool, int, int]:
     return forwards, len(w) if host is None else host, i
 
 
+_QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\.", re.S)
+
+
 def _words(seg: str) -> tuple[list[str], list[tuple[str, str]]]:
+    # Inside double quotes the shell drops the backslash of `\$` and "\`"; shlex keeps it. In single quotes it stays.
+    seg = _QUOTED.sub(lambda m: re.sub(r"\\(.)", lambda e: e[1] if e[1] in "$`" else e[0], m[0], flags=re.S)
+                      if m[0][0] == '"' else m[0], seg)
     lexer = shlex.shlex(seg, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""  # comments are masked before this; `fix#42` is one word
@@ -273,6 +281,11 @@ def _to_stdout_file(redirects: list[tuple[str, str]]) -> bool:
         if op.lstrip("1") in (">", ">>", ">|") or op.startswith("&>") or op == ">&":
             return True
     return False
+
+
+def _stdout_moved(redirects: list[tuple[str, str]]) -> bool:
+    """Whether standard output goes anywhere else, /dev/null included."""
+    return _to_stdout_file([(op, "file" if target == "/dev/null" else target) for op, target in redirects])
 
 
 def _strip(words: list[str]) -> tuple[list[str], str | None, tuple[str, ...]]:
@@ -433,6 +446,25 @@ class CdReading:
         return taken
 
 
+def _reads_script(text: str) -> bool:
+    """Whether `text` runs a shell that reads its commands from standard input (`bash -s`, `cd x && sudo bash`)."""
+    for start, end, _sep in simple_commands(mask_inert(text)):
+        words = _strip(_words(text[start:end])[0])[0]
+        if not words or os.path.basename(words[0]) not in _SHELLS:
+            continue
+        args = iter(words[1:])
+        for w in args:
+            if not w.startswith(("-", "+")) or re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w):
+                break  # a script file, or its commands in the next word
+            if w == "-s":
+                return True
+            if re.fullmatch(r"[-+][A-Za-z]*[oO]", w):
+                next(args, None)  # the option's name (`-euo pipefail`)
+        else:
+            return True
+    return False
+
+
 def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
              reading: CdReading | None = None, env: tuple[str, ...] = ()) -> list[Cmd]:
     """Every simple command `text` runs, in order, with the directory it runs in, each `cd`
@@ -465,8 +497,9 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
         # A substitution runs first, in the directory its command runs in.
         for m in _PLACEHOLDER.finditer(text, start, end):
             if int(m.group(1)) == tag:
-                out += commands(substituted[int(m.group(2))], None if here == _UNKNOWN else here, remote, depth + 1,
-                                reading, envs[k])
+                out += [c._replace(captured=True) for c in commands(
+                    substituted[int(m.group(2))], None if here == _UNKNOWN else here, remote, depth + 1, reading,
+                    envs[k])]
         if not words:
             if sep == ")" and stack:
                 here, before = stack.pop()
@@ -497,7 +530,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
             run_dir = _resolve(here, moved) if moved else here
         else:
             run_dir = here
-        out.append(Cmd(words, redirects, run_dir, remote, pipe_to, envs[k]))
+        out.append(Cmd(words, redirects, run_dir, remote, pipe_to, envs[k], parsed[j][1]))
         # Texts this command hands to a shell.
         inner: list[tuple[str, bool]] = []
         if prog in _SHELLS:
@@ -516,7 +549,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
             rest = words[i:]
             if rest:
                 inner.append((" ".join(rest), True))
-            else:
+            if not rest or _reads_script(" ".join(rest)):
                 inner += [(text[r.start:r.end], True) for r in heredocs if start <= r.anchor < end]
         elif prog == "eval":
             inner.append((" ".join(words[1:]), remote))
@@ -526,7 +559,12 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
                     and k2 + 2 < len(words) and words[k2 + 1] == "run":
                 inner.append((shlex.join(words[k2 + 2:]), remote))
         for body, is_remote in inner:
-            out += commands(body, None if is_remote else run_dir, is_remote, depth + 1, reading, envs[k])
+            for c in commands(body, None if is_remote else run_dir, is_remote, depth + 1, reading, envs[k]):
+                # What reaches its standard output goes where the command that runs it sends its own.
+                if not c.captured and not _stdout_moved(c.end):
+                    c = c._replace(pipe_to=c.pipe_to + pipe_to, end=c.end + parsed[j][1],
+                                   redirects=c.redirects + ([] if c.pipe_to or pipe_to else redirects))
+                out.append(c)
         if sep == ")" and stack:
             here, before = stack.pop()
     return out
@@ -1023,8 +1061,175 @@ def env_print_rule(cmd: Cmd) -> str | None:
     return None
 
 
+# docker's and compose's own options that take the next word as their value.
+_DOCKER_TAKES = {"--context", "-c", "--host", "-H", "--config", "--log-level", "-l", "--tlscacert", "--tlscert",
+                 "--tlskey"}
+_COMPOSE_TAKES = {"-f", "--file", "-p", "--project-name", "--profile", "--env-file", "--project-directory", "--ansi",
+                  "--parallel", "--progress"}
+# `docker compose config` with one of these prints names, hashes or `${NAME}`, never a value it filled in.
+_COMPOSE_NAMES_ONLY = {"--no-interpolate", "-q", "--quiet", "--services", "--images", "--volumes", "--networks",
+                       "--profiles", "--models", "--hash", "-o", "--output"}
+_SHOWS_ALL = _PRINTERS | {"tee", "sort", "sed", "awk", "cut"}  # pass (most of) what they read on
+_SECRET_FIELDS = r"(?:Env|Cmd|Entrypoint|Healthcheck(?!\.(?:Interval|Timeout|Retries|Start)))"
+_EVENTS_FORM = ("`docker events --filter type=container --filter event=start --filter event=die --format "
+                "'{{.Time}} {{.Action}} {{.Actor.Attributes.name}}'`")
+
+
+def _after_options(words: list[str], takes: set[str]) -> list[str]:
+    """`words` from the first one that is neither an option nor an option's value."""
+    i = 0
+    while i < len(words) and words[i].startswith("-"):
+        i += 2 if words[i] in takes else 1
+    return words[i:]
+
+
+def _values(args: list[str], short: str, long: str) -> list[str]:
+    """Each value given to the option `short` / `long`, in every spelling docker reads."""
+    out = []
+    for i, a in enumerate(args):
+        if a in (short, long):
+            out += args[i + 1:i + 2]
+        elif a.startswith(long + "="):
+            out.append(a[len(long) + 1:])
+        elif short and a.startswith(short) and not a.startswith("--"):
+            out.append(a[len(short):].removeprefix("="))
+    return out
+
+
+def _next(cmd: Cmd) -> tuple[str, list[str]]:
+    """The program the output is piped to, and its arguments."""
+    return (os.path.basename(cmd.pipe_to[0][0]), cmd.pipe_to[0][1:]) if cmd.pipe_to else ("", [])
+
+
+def _counts_only(cmd: Cmd) -> bool:
+    """Whether the pipeline ends in a number or an exit code (`… | grep -c X`) or a hash."""
+    prog, args = (os.path.basename(cmd.pipe_to[-1][0]), cmd.pipe_to[-1][1:]) if cmd.pipe_to else ("", [])
+    return prog in ("wc", "sha256sum", "md5sum", "cksum") or prog in ("grep", "egrep", "rg") and any(
+        a in ("--quiet", "--count") or re.fullmatch(r"-[A-Za-z]*[qc][A-Za-z]*", a) for a in args)
+
+
+def _picks_lines(stage: list[str]) -> bool:
+    """Whether a command keeps named lines (`grep '^PORT='`, `sed -n …p`, `awk '$1=="PORT"'`) or names only
+    (`cut -d= -f1`, `sed 's/=.*//'`)."""
+    prog, args = os.path.basename(stage[0]), stage[1:]
+    if prog in ("grep", "egrep", "rg"):
+        return not any(a == "--invert-match" or re.fullmatch(r"-[A-Za-z]*v[A-Za-z]*", a) for a in args)
+    return prog == "sed" and ("-n" in args or "s/=.*//" in args) or prog == "cut" and "-d=" in args and "-f1" in args \
+        or prog in ("awk", "gawk") and any("==" in a for a in args)
+
+
+def _splits_lines(stage: list[str]) -> bool:
+    prog = os.path.basename(stage[0])
+    return prog == "tr" or prog == "jq" and any(a.endswith(".[]") for a in stage[1:])
+
+
+def _prints_whole(cmd: Cmd) -> bool:
+    """Whether what reads a rendered compose file prints a service of it whole."""
+    prog, args = _next(cmd)
+    if prog in ("jq", "yq"):
+        return any(re.fullmatch(r"\.|(?:.*\|\s*)?\.services(?:\.[\w-]+|\[[^\]]*\])?|.*\.environment", a)
+                   for a in args)
+    return prog in _SHOWS_ALL or _PYTHON.match(prog) is not None and "json.tool" in args or \
+        prog in ("grep", "egrep", "rg") and not _picks_lines(cmd.pipe_to[0])
+
+
+def _picks_matches(cmd: Cmd) -> bool:
+    prog, args = _next(cmd)
+    return prog in ("grep", "egrep") and any(re.fullmatch(r"-[A-Za-z]*o[A-Za-z]*", a) for a in args)
+
+
+def _unnamed_field(template: str) -> str | None:
+    """What a `docker inspect` template prints that can carry a secret, or None."""
+    if template.strip() == "json":
+        return "json"
+    depth = 0  # inside a `range` or `with`, `.` is that element, no longer the container
+    for action in re.findall(r"\{\{-?(.*?)-?\}\}", template, re.S):
+        by_name = re.search(r"index\s+\$?\.Config\s+[\"`]" + _SECRET_FIELDS + r"\b", action)
+        bare = re.sub(r"index\s+\$?\.Config\s+[\"`]\w+[\"`]", "", action) if not by_name else action
+        bare = re.sub(r"\"[^\"]*\"|`[^`]*`", "", bare)
+        word = bare.split()[:1]
+        if word in (["if"], ["else"], ["len"]):  # tests or counts, prints no value
+            depth += bool(depth and word == ["if"])
+            continue
+        field = by_name or re.search(r"(?<!\w)\.Config\." + _SECRET_FIELDS + r"(?!\w)|(?<!\w)\.Config(?![.\w])|"
+                                     r"\.Args\b", bare)
+        if field:
+            return field.group(0)
+        if re.search(r"\$(?![.\w])", bare) or not depth and re.search(r"(?<![\w.$)\]])\.(?![.\w])", bare):
+            return "{{" + action + "}}"
+        depth += word in (["range"], ["with"])
+        depth -= bool(depth and word == ["end"])
+    return None
+
+
+def docker_print_rule(cmd: Cmd) -> str | None:
+    """A docker command that prints a container's environment or commands whole, where a password can stand."""
+    w = cmd.words
+    prog = os.path.basename(w[0])
+    if prog not in ("docker", "docker-compose") or _help(w) or _stdout_moved(cmd.redirects) or _stdout_moved(cmd.end) or \
+            _counts_only(cmd):
+        return None
+    rest = ["compose", *w[1:]] if prog == "docker-compose" else _after_options(w[1:], _DOCKER_TAKES)
+    if rest[:1] == ["compose"]:
+        rest = _after_options(rest[1:], _COMPOSE_TAKES)
+        return _compose_config(cmd, rest[1:]) if rest[:1] in (["config"], ["convert"]) else None
+    kind = rest[0] if rest[1:2] in (["inspect"], ["events"]) else ""
+    if (kind, *rest[bool(kind):][:1]) in (("", "events"), ("system", "events")):
+        return _events(rest[1 + bool(kind):])
+    if (kind, *rest[bool(kind):][:1]) in (("", "inspect"), ("container", "inspect")):
+        return _inspect(cmd, rest[1 + bool(kind):], kind)
+    return None
+
+
+def _compose_config(cmd: Cmd, args: list[str]) -> str | None:
+    names_only = any(a.split("=", 1)[0] in _COMPOSE_NAMES_ONLY for a in args)
+    if "--environment" in args and any(map(_picks_lines, cmd.pipe_to)):
+        return None
+    if names_only or cmd.pipe_to and not _prints_whole(cmd):
+        return None  # a reader such as `jq '.services.x.image'` picks what it prints
+    return ("`docker compose config` prints every value it fills in, secrets included. Use `docker compose config "
+            "--no-interpolate`, or for one value `docker compose config --format json | jq '.services.<name>.image'`")
+
+
+def _events(args: list[str]) -> str | None:
+    filters = [f.split("=", 1) for f in _values(args, "-f", "--filter") if "=" in f]
+    kinds = {v for k, v in filters if k == "type"}
+    events = [v for k, v in filters if k == "event"]
+    if kinds and "container" not in kinds or events and not any(v.startswith("exec") for v in events):
+        return None
+    return ("`docker events` without an event filter (or with an `exec` event) prints the whole command of every "
+            "health check and `docker exec`, passwords in it included. Name the events you want: " + _EVENTS_FORM)
+
+
+def _inspect(cmd: Cmd, args: list[str], kind: str) -> str | None:
+    kinds = _values(args, "", "--type")
+    if kinds and kinds[-1] != "container":
+        return None
+    formats = _values(args, "-f", "--format")
+    names = [a for i, a in enumerate(args) if not a.startswith("-") and (
+        not i or args[i - 1] not in ("--type", "-f", "--format"))]
+    if not (kind or kinds) and names and all(re.search(r"[/:@]", n[1:]) and "$" not in n for n in names):
+        return None  # an image reference: no container's name holds `/`, `:` or `@`
+    if not formats:
+        what = "`docker inspect` without `--format`"
+    else:
+        # `{{range .Config.Env}}{{if eq … "PORT"}}` picks one value itself.
+        field = _unnamed_field(re.sub(r"range\s+\.Config\.Env\s*-?\}\}\s*(?=\{\{-?\s*if\b)", "range .Mounts}}",
+                                      formats[-1]))
+        by_line = field and ".Config.Env" in field and (re.search(r"println|\\n", formats[-1]) or any(
+            map(_splits_lines, cmd.pipe_to)))
+        if not field or by_line and any(map(_picks_lines, cmd.pipe_to)) or _picks_matches(cmd):
+            return None
+        what = f"`{field}` in this `docker inspect`"
+    return (f"{what} prints a container's environment, command or health check, passwords in it included. Name the "
+            "fields you need: `docker inspect --format '{{.State.Status}} {{.Image}}' <container>`, never `{{json .}}`, "
+            "`.Config`, `.Config.Env`, `.Config.Cmd`, `.Config.Entrypoint`, `.Config.Healthcheck` or `.Args`. One "
+            "environment value: `--format '{{range .Config.Env}}{{println .}}{{end}}' <container> | grep '^PORT='`; an "
+            "image, network or volume: `docker image|network|volume inspect <name>`")
+
+
 SESSION_RULES = (pkill_rule, secrets_prune_rule, docker_prune_rule, ssh_forward_rule, cutover_lock_rule,
-                 approval_file_rule, key_to_disk_rule, env_print_rule)
+                 approval_file_rule, key_to_disk_rule, env_print_rule, docker_print_rule)
 
 # Words without which no rule can fire: a command naming none of them is not read.
 _TRIGGER = re.compile(r"git|\brm\b|pkill|killall|secrets|docker|ssh|corpus-cutover|release-approval|keys|"
