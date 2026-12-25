@@ -9,8 +9,13 @@ with current main. Nothing is dispatched for a PR head.
 
 Read this checkout's own `package.json` (never a remote branch's):
 
-- it declares a `precheck` script: run `pnpm precheck`, the project's pre-queue
-  check;
+- it declares a `precheck` script: on the way to the merge queue run only what the
+  change affects, in the form the project's verify-phase rule names (Endoxia:
+  `pnpm precheck --light`: the changed test files, the direct tests of the changed
+  files, and the types and guards the change selects), because the queue proves the
+  rest. That rule also says what a kind of change adds (a migration) or is free of
+  (documents). Beside it no whole precheck and no whole package suite. Where no rule
+  names a form, or the merge is direct (section 3), run `pnpm precheck` whole;
 - otherwise it declares `ship:check`: run `pnpm ship:check`. Add `--add-tests`,
   `--add-package` or `--add-checks` only with `--reason`, for a boundary its
   selection misses; never narrow it;
@@ -26,7 +31,8 @@ is recovered by issuing the same command again, never by waiting a second time: 
 returns the recorded verdict, joins the run that is going, or starts one. Only its
 exit `0` or `1` is a verdict; any other exit (`75`, `70`, `2`) keeps none, is never a
 pass, and its last line names why; the same command again is the next step. A check that refuses a dirty tree runs after the commit. The PR
-body's validation evidence names the command, the commit it ran on and its result.
+body's validation evidence names the command, the commit it ran on and its result, and
+quotes each changed file's direct tests with theirs, as the check's report lists them.
 
 ## 2. When it runs
 
@@ -56,7 +62,7 @@ body's validation evidence names the command, the commit it ran on and its resul
   again. A resolution that writes new code to make the two sides work together is
   author work: treat it as a fix (VERIFY step 4, `review-start --delta --from <merge>`).
 - **Directly** (`queue=no`): nothing else proves the merge result, so the merged tree
-  is checked once after the integration, with the command of section 1.
+  is checked once after the integration, with the command of section 1, whole.
 - **Exit 6** (`verdict=ungoverned`): the review holds, but nothing gates this repository
   and no status was posted. `queue=` still says which path the merge takes; the report
   says the landing was not gated.

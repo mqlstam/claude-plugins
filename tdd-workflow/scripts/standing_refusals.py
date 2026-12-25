@@ -28,7 +28,9 @@ machine are left alone: their sessions keep their own habits.
         switch, reset to a revision or --hard, stash, clean -f, restore of the
         working tree).
       - Anywhere in a guarded repository: removing a worktree past git's refusal
-        (`git worktree remove --force`, or `rm -r` of a worktree's directory).
+        (`git worktree remove --force`, or `rm -r` of a worktree's directory). A separate
+        clone under ~/scratch goes with `rm -r` once nothing in it would be lost
+        (`_only_in_clone`).
       - A fetch from a short name into `refs/remotes/` (`_pruned_target`): git then
         deletes the reference every worktree shares.
       - A hook bypass on what is pushed: `git push` past its hooks (`--no-verify`,
@@ -52,6 +54,7 @@ import os
 import re
 import shlex
 import subprocess
+import time
 from typing import NamedTuple
 
 from shell_text import inert_regions, mask_inert, simple_commands
@@ -117,6 +120,9 @@ class Resolver:
     def __init__(self, guarded: frozenset[str] | None = None):
         self.guarded = _guarded_repos() if guarded is None else guarded
         self._cache: dict[str, Checkout | None] = {}
+        # One command is read several times (`refusal`); a clone is asked once.
+        self.only_in_clone = functools.lru_cache(maxsize=None)(self._only_in_clone)
+        self._clones_read_by: float | None = None
 
     def checkout(self, path: str | None) -> Checkout | None:
         if not path:
@@ -124,6 +130,11 @@ class Resolver:
         if path not in self._cache:
             self._cache[path] = self._read(path)
         return self._cache[path]
+
+    def _only_in_clone(self, root: str) -> list[str]:
+        if self._clones_read_by is None:
+            self._clones_read_by = time.monotonic() + _CLONES_READ_S
+        return _only_in_clone(root, self._clones_read_by)
 
     def _read(self, path: str) -> Checkout | None:
         d = _canon(path)
@@ -710,8 +721,8 @@ def git_rule(cmd: Cmd, resolver: Resolver, session: Checkout | None) -> str | No
     if unchecked:
         return (f"no pre-push hook runs in {co.root}, and what this pushes (`{unchecked}`) comes from a branch "
                 f"that has one: its commits may have skipped their hooks, and nothing here would check them. "
-                f"No install is needed: push the same commit from another worktree on this machine that has "
-                f"`{_HOOK_FILE}` and its packages, `cd <that worktree> && git push origin "
+                f"No install is needed: push the same commit from another worktree of this clone (`git worktree "
+                f"list`) that has `{_HOOK_FILE}` and its packages, `cd <that worktree> && git push origin "
                 f"<commit id>:refs/heads/<branch>`. Or make this checkout so: `bash scripts/worktree-deps.sh` "
                 f"installs, and merging main brings the file")
     if sub == "worktree" and args[:1] and args[0] in ("remove", "rm") and \
@@ -778,9 +789,49 @@ def _moves_or_discards(sub: str, args: list[str], here: str) -> str | None:
     return None
 
 
+def _own_clone(co: Checkout) -> bool:
+    """A separate clone an agent made in its scratch directory: `.git` is its own directory."""
+    return co.root == co.primary and os.path.join(co.root, "").startswith(_canon_roots(SCRATCH_ROOTS[:1]))
+
+
+# For every clone one command names, together: a hook past its own 10 seconds refuses
+# nothing. The slowest of 40 real clones took 0.7 s (2026-12-25).
+_CLONES_READ_S = 6
+
+
+def _only_in_clone(root: str, deadline: float) -> list[str]:
+    """What `rm -r` of the clone at `root` would lose for good, each as a phrase; ignored
+    files (packages, builds) do not count. What git does not answer by `deadline` counts as work."""
+    def git(*words: str) -> str:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired("git", _CLONES_READ_S)
+        out = subprocess.run(["git", "--no-optional-locks", "-C", root, *words], capture_output=True, text=True,
+                             errors="replace", timeout=left, check=True)
+        return out.stdout.strip("\n")
+
+    held = []
+    try:
+        changed = git("status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none").splitlines()
+        if changed:
+            held.append(f"{len(changed)} uncommitted or untracked file(s), such as `{changed[0][3:]}`")
+        if stashes := git("stash", "list").splitlines():
+            held.append(f"{len(stashes)} stash(es)")
+        if linked := len(re.findall("^worktree ", git("worktree", "list", "--porcelain"), re.M)) - 1:
+            held.append(f"{linked} linked worktree(s) (`git worktree list`)")
+        if (n := git("rev-list", "--count", "HEAD", "--branches", "--not", "--remotes")) != "0":
+            held.append(f"{n} commit(s) of its HEAD or branches that no remote branch of it has")
+        if (n := git("rev-list", "--count", "--all", "--not", "HEAD", "--branches", "--remotes")) != "0":
+            held.append(f"{n} commit(s) that only its tags or other refs name (for tags the remote has too, `git fetch origin "
+                        f"'refs/tags/*:refs/remotes/origin/tags/*'` there shows that)")
+    except (OSError, subprocess.SubprocessError) as exc:
+        held.append(f"something git could not read there ({type(exc).__name__})")
+    return held
+
+
 def worktree_rm_rule(cmd: Cmd, resolver: Resolver) -> str | None:
     """`rm -r` of a worktree's (or the primary checkout's) directory: a removal that
-    git never gets to refuse."""
+    git never gets to refuse. An agent's own clone is judged by what is in it."""
     if cmd.remote or os.path.basename(cmd.words[0]) != "rm":
         return None
     args = cmd.words[1:]
@@ -799,6 +850,13 @@ def worktree_rm_rule(cmd: Cmd, resolver: Resolver) -> str | None:
             continue
         co = resolver.checkout(path) if os.path.isdir(path) else None
         if co and co.guarded and co.root == _canon(path):
+            if _own_clone(co):
+                held = resolver.only_in_clone(co.root)
+                if not held:
+                    continue
+                return (f"`rm {' '.join(args)}` deletes the clone {co.root} with what only it holds: "
+                        f"{'; '.join(held)}. If it is yours, push what must stay and discard the rest there with "
+                        f"git, then remove it; otherwise leave it")
             return _FORCED_REMOVAL.format(what=f"`rm {' '.join(args)}`")
     return None
 

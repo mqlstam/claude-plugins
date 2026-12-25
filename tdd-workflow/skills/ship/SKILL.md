@@ -57,7 +57,7 @@ it is.
 with hooks on, push, and open the PR with
 `$S/agent-github-token.py run gh pr create -R <repo> --base <default branch> --head <branch> --title "<conventional title>" --body-file .claude/gate-out/pr-body.md`
 (`$S/agent-github-token.py run gh pr edit <PR> -R <repo> --body-file .claude/gate-out/pr-body.md` for an open one). The body: a summary; `## Validation`
-with the check that ran, on which commit, its result, who read the review (the reviewer
+with the check that ran, on which commit, its result, each changed file's direct tests and theirs, who read the review (the reviewer
 identity `review-end` printed, and the model that read), what the runtime check drove and
 read, and each `- NOT RUN: <flow> (<reason>)`. A step owed after a release stands where the
 project's rules keep such steps; a project without such a rule gets it as a plain line in the

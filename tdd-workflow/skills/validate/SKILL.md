@@ -23,7 +23,7 @@ Based on the changed files above:
    is an issue. A changed file without a test file is not: never count test files.
    A test in the change that catches no such failure, or one already caught elsewhere
    or cheaper, is an issue too: it is deleted.
-2. **Run tests**: where the project declares `precheck`, `pnpm precheck`; else where it declares `ship:check`, `pnpm ship:check`: either runs the changed files' tests and what they reach. Otherwise the test files of the changed files, with the project's per-file test command. All must pass. A whole-suite run needs a stated reason.
+2. **Run tests**: where the project declares `precheck`, the form of it that `${CLAUDE_PLUGIN_ROOT}/skills/ship/pre-queue-check.md` section 1 names; else where it declares `ship:check`, `pnpm ship:check`: either runs the changed files' tests and what they reach. Otherwise the test files of the changed files, with the project's per-file test command. All must pass. A whole-suite run needs a stated reason.
 3. **Connections**: routes import services, hooks call endpoints, components use hooks.
 4. **Orphans**: unused imports, dead code, disconnected files.
 

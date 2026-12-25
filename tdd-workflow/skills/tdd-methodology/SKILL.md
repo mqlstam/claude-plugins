@@ -64,9 +64,9 @@ Fanning out to WRITE is what costs.
   `pnpm --filter <pkg> test <file>…`). Check that the output names your file: in a
   workspace, `vitest run <file>` from the repository root can match no test and
   still exit 0, a run that proves nothing.
-- **The project's pre-queue check selects the rest** at VERIFY (`pnpm precheck` or
-  `ship:check`, `skills/ship/pre-queue-check.md`: importers, snapshot owners, a
-  package suite when a test config or shared helper changed).
+- **The project's pre-queue check selects the rest** at VERIFY (`precheck` or
+  `ship:check`, in the form `skills/ship/pre-queue-check.md` names); what it leaves,
+  the merge queue proves.
   Running that selection by hand first does the gate's work twice.
 - **A whole package or repository suite needs a stated reason** (a test config, a
   setup file or a shared testing helper changed; a failure the gate reported is being
@@ -119,7 +119,7 @@ Reach for it before reaching for another grep-shaped gate.
 ## Local checks and release gates
 
 Read the checkout's own `package.json`. VERIFY runs its pre-queue check beside
-the review (`pnpm precheck` when declared, else `ship:check`, else the generic
+the review (`precheck` when declared, on the way to a merge queue only what the change affects, else `ship:check`, else the generic
 checks: `skills/ship/pre-queue-check.md`); after a fix, the touched files' tests.
 Nothing is dispatched for a PR head. At READY, VERIFY opens the PR for review: it
 commits and pushes, records nothing for the PR, and merges origin/main in only when
