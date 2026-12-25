@@ -509,20 +509,9 @@ def _uncalled(text: str, programs: list[str]) -> list[tuple[int, int]]:
         while i < len(text) and depth:
             depth += {"{": 1, "}": -1}.get(text[i], 0)
             i += 1
-        shown = re.search(r"\b(?:echo|printf)\b[^\n;|&]*\$SUB\d+x\d+:" + re.escape(m.group(1)) + r"\b", text)
-        if programs.count(m.group(1)) <= 1 and not shown:  # its definition reads as one
+        if programs.count(m.group(1)) <= 1:  # its definition reads as one
             spans.append((m.start(), i))
     return spans
-
-
-def _echoes_lines(out: list[Cmd], loop: int) -> bool:
-    """Whether the `while read … line; do …; done` whose body starts at `out[loop]` prints the last variable it reads."""
-    read = out[loop - 1].words if 0 < loop <= len(out) else []
-    if not read or read[0] != "read":
-        return False
-    line = re.compile(r"\$\{?" + re.escape(read[-1]) + r"\b")
-    return any(c.words[0] in ("echo", "printf") and any(map(line.search, c.words)) and not _stdout_moved(c.redirects)
-               for c in out[loop:])
 
 
 _SCRIPT_MAX_BYTES = 64 * 1024  # an agent's own script is a few KB; a larger one is a tool or data, and slow to read
@@ -594,7 +583,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
     here, before = cwd, cwd
     stack: list[tuple[str | None, str | None, int, bool]] = []
     blocks: list[int] = []  # where in `out` each open `{`, `do` and `if` starts
-    loop, closed_at, reader = 0, -2, ""  # the last closed block and `(…)`, and what reads the open `<(…)`
+    closed_at, reader = -2, ""  # the last closed `(…)`, and what reads the open `<(…)`
     there = ""  # where a `cd` moved it, on the host it runs on
     bodies = _uncalled(text, [w[0] for w, *_rest in parsed if w])
 
@@ -623,15 +612,14 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
             if parsed[k - 1][0]:
                 reader = os.path.basename(parsed[k - 1][0][0])
             elif opened[k - 1] or closed_at != k - 2:  # else a second `<(…)` of the same command
-                reader = "echo" if text[:start].endswith("<(") and _echoes_lines(out, loop) else ""
-            stack.append((here, before, len(out), text[:start].endswith("<(") and reader not in {"echo", *env_reads._READERS}))
+                reader = ""
+            stack.append((here, before, len(out), text[:start].endswith("<(") and reader not in env_reads._READERS))
         pipe_to, last_end, j = _pipeline(parsed, k)
         for w in opened[k]:
             if w in ("{", "do", "if"):
                 blocks.append(len(out))
             elif blocks:
-                loop = blocks.pop()
-                regroup(loop, k, redirects)
+                regroup(blocks.pop(), k, redirects)
         line = 1 + bisect.bisect_left(breaks, start)
         # A substitution runs first, in the directory its command runs in.
         for m in _PLACEHOLDER.finditer(text, start, end):

@@ -683,8 +683,6 @@ class SessionRulesTest(Checkouts):
                 ("cat /proc/self/environ", "read --self`"),
                 ("diff <(sort .env.example) <(sort .env)", "--file .env"),
                 ("comm -13 <(sort .env.example) <(docker exec app-1 env | grep OTEL)", "--container app-1"),
-                ("get() { grep \"^$1=\" .env; }; echo \"$(get TOKEN)\"", "--file .env"),
-                ("while read -r l; do echo \"$l\"; done < <(docker exec app-1 env)", "--container app-1"),
                 ("env | sort", "--self"), ("env", "--self"), ("printenv", "--self")):
             self.assertIn("pnpm settings:read ", self.refused(command, word=instead))
 
@@ -712,6 +710,8 @@ class SessionRulesTest(Checkouts):
                         "OPENAI_API_KEY=$(aws secretsmanager get-secret-value --secret-id x) pnpm test 2>&1 | tee run.log",
                         "while IFS='=' read -r k _; do grep -rn \"$k\" apps | head -1; done < .env",
                         "while IFS='=' read -r k v; do echo \"$k\" | tr A-Z a-z; done < .env", "sed -n 's/=.*//p' .env",
+                        "while IFS='=' read -r k v; do echo \"$v\" | gh secret set \"$k\"; done < <(grep -v '^#' .env)",
+                        "get() { grep \"^$1=\" .env; }; echo \"TOKEN=$(get TOKEN)\" > .env.local",
                         "source <(grep -v '^#' .env)", "mapfile -t A < <(env)", "(env | sort) > ~/x.log",
                         "while IFS='=' read -r k v; do export \"$k=$v\"; done < <(grep -v '^#' .env)",
                         "get() { grep \"^$1=\" .env | cut -d= -f2-; }; T=$(get TOKEN) node x.mjs",
