@@ -545,11 +545,12 @@ class SessionRulesTest(Checkouts):
         self.allowed("aws iam list-access-keys --user-name u > /tmp/meta.json")
 
     def test_an_env_file_printed_whole(self):
-        self.refused("cat ~/scratch/qw/app/.env", word="grep -E")
-        self.refused("tail -3 packages/web/.env.local | sed 's/=.*/=…/'")
+        self.refused("cat ~/scratch/qw/app/.env", word="cut -d= -f1")
+        self.allowed("tail -3 packages/web/.env.local | sed 's/=.*/=…/'")
         self.refused("cat .env.worktree 2>/dev/null | grep -v -i 'secret\\|key' | head -20")
         self.refused("cat packages/db/.env.local | cut -c1-60")
-        self.allowed("cat .env.worktree 2>/dev/null | grep -i -E 'postgres|compose_project' | head")
+        self.refused("cat .env.worktree 2>/dev/null | grep -i -E 'postgres|compose_project' | head")
+        self.allowed("cat .env.worktree 2>/dev/null | grep -E '^(BFF_PORT|COMPOSE_PROJECT_NAME)=' | head")
         self.allowed("cat packages/db/.env.local | grep -c URL")
         self.refused("ssh prod 'cat /opt/endoxia/.env'")
         for command in ("cat .env.example", "cat docker/environments/production.config.env",
@@ -584,13 +585,13 @@ class SessionRulesTest(Checkouts):
                         "ssh box 'docker inspect c | jq .'", "ssh box 'docker inspect c' | jq .",
                         "docker inspect -f '{{json .Config.Env}}' c | jq .",
                         "ssh box 'sudo bash -s -- x' <<'EOF'\ndocker inspect c\nEOF"):
-            self.refused(command, word="{{.State.Status}}")
+            self.refused(command, word="a container's environment")
         for command in ("docker compose config", "docker compose -f a.yml --profile x config --format json | head -40",
                         "docker compose config | grep -v KEY", "docker compose config | yq .",
                         "docker compose config --format json | python3 -m json.tool",
                         "docker compose config --format json | jq '.services.web'", "docker compose config --environment", "docker compose config --format json | jq .",
                         "ssh box 'cd /srv && docker compose config'"):
-            self.refused(command, word="--no-interpolate")
+            self.refused(command, word="an env file" if "--environment" in command else "--no-interpolate")
 
     def test_docker_reads_of_named_fields_pass(self):
         for command in ("docker events --filter type=container --filter event=start --filter event=die --format "
@@ -632,6 +633,98 @@ class SessionRulesTest(Checkouts):
                         "ssh box 'docker compose config --format json' | jq .services.a.image",
                         "docker compose up -d", "docker ps", "git commit -m 'docker inspect c prints the environment'"):
             self.allowed(command)
+
+    def with_helper(self):
+        """The lane's checkout as it is once it has `pnpm settings:read`."""
+        for path, text in (("scripts/settings-read.mjs", ""),
+                           ("docker/environments/staging.config.env", "PORT=3000\nSERVE_MODE=on\n")):
+            full = os.path.join(self.lane, path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8") as f:
+                f.write(text)
+            self.addCleanup(os.unlink, full)
+
+    # A hand-made filter that also matched a secret's name (2026-12-25), here with made-up names.
+    LEAK = ("docker exec app-1 sh -c 'node -e \"const e=process.env; console.log(Object.keys(e).filter(k=>/OTEL|SERVICE/"
+            ".test(k)).map(k=>k+(/(KEY|HEADERS)/.test(k)?\\\"=<set>\\\":\\\"=\\\"+e[k])).join(\\\"\\\\n\\\"))\"'")
+
+    def test_an_environment_read_through_a_filter_is_refused_with_the_helper_filled_in(self):
+        self.with_helper()
+        for command, instead in (
+                (self.LEAK, "--container app-1"),
+                ("docker exec app-1 env | grep -E 'OTEL|SERVICE'", "--container app-1 --match 'OTEL|SERVICE'"),
+                ("ssh deploy@box 'sudo docker exec app-1 printenv' | grep -i otel",
+                 "--ssh deploy@box --sudo --container app-1 --match otel"),
+                ("docker exec app-1 printenv SERVICE_SECRET", "--container app-1 SERVICE_SECRET"),
+                ("docker exec -i app-1 sh -c 'echo $SERVICE_SECRET'", "--container app-1 SERVICE_SECRET"),
+                ("docker exec -i app-1 python3 - <<'E'\nimport os\nprint(dict(os.environ))\nE", "--container app-1"),
+                ("docker exec app-1 cat /proc/1/environ | tr '\\0' '\\n'", "--container app-1"),
+                ("docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' app-1 | grep OTEL",
+                 "--container app-1 --match OTEL"),
+                ("tr '\\0' '\\n' < /proc/4242/environ | grep '^GITHUB_TOKEN='", "--pid 4242 GITHUB_TOKEN"),
+                ("env | grep -E '^(T3|WT)_[A-Z]*='", "--self --match '^(T3|WT)_[A-Z]*$'"),
+                ("sudo cat /proc/4242/environ | tr '\\0' '\\n' | grep OTEL", "--sudo --pid 4242 --match OTEL"),
+                ("tr '\\0' '\\n' < /proc/4242/environ", "--pid 4242"),
+                ("ssh -i ~/.ssh/k box \"grep -E 'OTEL|SERVICE' /srv/app/.env\"", "--file /srv/app/.env --match"),
+                ("grep '^SERVICE_SECRET=' .env", "--file .env SERVICE_SECRET"),
+                ("echo \"$(grep SERVICE .env)\"", "--file .env --match SERVICE"),
+                ("env | sort", "--self"), ("env", "--self"), ("printenv", "--self")):
+            self.assertIn("pnpm settings:read ", self.refused(command, word=instead))
+
+    def test_names_counts_known_settings_and_loading_pass(self):
+        self.with_helper()
+        for command in ("docker exec app-1 env | cut -d= -f1 | sort", "docker exec app-1 printenv PORT SERVE_MODE",
+                        "docker exec app-1 sh -c 'env | sed \"s/=.*//\"'", "docker exec app-1 env | grep -c '^SERVICE_'",
+                        "docker exec app-1 node -e 'console.log(Object.keys(process.env).sort())'",
+                        "docker exec app-1 node -e 'fetch(process.env.APP_URL).then(r=>console.log(r.status))'",
+                        "docker exec app-1 sh -c 'psql -U $POSTGRES_USER -c \"select 1\"'",
+                        "docker exec app-1 sh -c 'test -n \"$SERVICE_SECRET\" && echo set'",
+                        "docker exec db pkill -f idle", "docker exec app-1 cat /app/package.json",
+                        "ssh box \"grep -E '^(PORT|SERVE_MODE)=' /srv/app/.env\"", "printenv HOME PATH",
+                        "set -a; source .env; set +a; pnpm dev", ". ./.env && node x.mjs", "env PORT=1 node x.mjs",
+                        "docker run --env-file .env img", "export $(grep -v '^#' .env | xargs)",
+                        "TOKEN=$(grep '^TOKEN=' .env | cut -d= -f2-) node x.mjs",
+                        "grep '^TOKEN=' .env | cut -d= -f2- | docker login -u x --password-stdin",
+                        "sed -i 's/^PORT=.*/PORT=1/' .env", "cp .env .env.bak", "env | cut -d= -f1", "env > /dev/null",
+                        "for p in 1 2; do tr '\\0' '\\n' < /proc/$p/environ | grep '^T3CODE_THREAD_ID='; done",
+                        "docker image inspect i --format '{{json .Config.Env}}'", "RUN=(env -i A=1); \"${RUN[@]}\" ls",
+                        "docker buildx imagetools inspect i@sha256:0a --format '{{json .Image.Config.Env}}'",
+                        "sed -n 's/^\\(DOC[A-Z_]*\\|AZURE[A-Z_]*\\)=.*/\\1/p' .env",
+                        "case $1 in env | */env) shift ;; esac", "docker exec app-1 sh -c 'echo $(basename /a/b)'",
+                        "ssh box 'grep \"KEY=\" .env | while IFS== read k v; do echo $k; done' | sort",
+                        "awk -F= '{print $1}' .env", "grep -o '^[A-Z_]*=' .env", "grep -rn process.env src",
+                        "git commit -m 'env and printenv print the environment'"):
+            self.allowed(command)
+
+    def test_a_script_the_agent_wrote_is_read_where_it_is_run(self):
+        self.with_helper()
+        folder = tempfile.mkdtemp(dir=self.real)
+        path = os.path.join(folder, "look.sh")
+        body = "set -eu\ndocker ps\n" + self.LEAK + "\n"
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body)
+        for command in (f"ssh deploy@box 'bash -s' < {path}", f"bash {path}", f"cat {path} | ssh deploy@box bash",
+                        f"cat > new.sh <<'EOF'\n{body}EOF\nssh deploy@box 'bash -s' < new.sh"):
+            why = self.refused(command, word="line 3 of ")
+            self.assertIn("--container app-1", why)
+            self.assertNotIn("OTEL", why)  # never the script's own text
+        self.assertIn("--ssh deploy@box", self.refusal(f"ssh deploy@box 'bash -s' < {path}"))
+        self.allowed(f"bash {path} > {folder}/out.log")
+        self.allowed(f"cat > look.sh <<'EOF'\n{body}EOF")
+        own = os.path.join(self.lane, "scripts", "look.sh")  # the repository's own scripts are reviewed there
+        shutil.copy(path, own)
+        self.addCleanup(os.unlink, own)
+        self.allowed("bash scripts/look.sh")
+
+    def test_a_checkout_from_before_the_helper_keeps_reads_by_full_name(self):
+        self.allowed("docker exec app-1 printenv SERVICE_SECRET")
+        self.allowed("grep '^SERVICE_SECRET=' .env")
+        self.refused("docker exec app-1 env | grep SERVICE", word="merging main")
+
+    def test_a_crash_of_the_environment_rule_stops_no_command_and_no_other_rule(self):
+        with mock.patch.object(sr.env_reads, "refusal", side_effect=RuntimeError):
+            self.allowed("docker exec app-1 env")
+            self.refused("docker exec app-1 env; pkill node")
 
     def test_a_text_for_another_shell_is_read_as_that_shell_gets_it(self):
         # In single quotes "\\`" stays escaped there; in double quotes it is a substitution there.
