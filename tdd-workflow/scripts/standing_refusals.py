@@ -199,6 +199,7 @@ class Cmd(NamedTuple):
     container: str = ""  # the container a `docker exec` runs it in; only the environment rule reads those
     script: str = ""  # the code a `node -e` in a container runs
     around: str = ""  # the whole text run in that container
+    at: str = ""  # the directory a `cd` in the command moved it to, on the host it runs on
 
 
 class Script(NamedTuple):
@@ -486,17 +487,44 @@ def _reads_script(text: str) -> bool:
     return False
 
 
+_BLOCKS = {"{", "do", "if", "}", "done", "fi"}
+
+
+def _pipeline(parsed: list, k: int) -> tuple[list[list[str]], list[tuple[str, str]], int]:
+    """The later commands of the pipeline of command `k`, the redirections of its last one, and its place."""
+    pipe_to, j = [], k
+    while parsed[j][5] in ("|", "|&") and j + 1 < len(parsed):
+        j += 1
+        if parsed[j][0]:
+            pipe_to.append(parsed[j][0])
+    return pipe_to, parsed[j][1], j
+
+
+def _uncalled(text: str, programs: list[str]) -> list[tuple[int, int]]:
+    """The bodies of the functions no command of `text` calls by itself: `get() { grep … .env; }` with
+    `X=$(get PORT)` prints nothing."""
+    spans = []
+    for m in re.finditer(r"([\w-]+)\s*\(\s*\)\s*\{", text):
+        depth, i = 1, m.end()
+        while i < len(text) and depth:
+            depth += {"{": 1, "}": -1}.get(text[i], 0)
+            i += 1
+        if programs.count(m.group(1)) <= 1:  # its definition reads as one
+            spans.append((m.start(), i))
+    return spans
+
+
 _SCRIPT_MAX_BYTES = 64 * 1024  # an agent's own script is a few KB; a larger one is a tool or data, and slow to read
-_SCRIPT_TRIGGER = re.compile(r"\benv\b|printenv|environ|\.env|docker|\bdeclare\b|\bexport -p")
+_SCRIPT_TRIGGER = re.compile(r"\benv\b|printenv|environ|\.env|docker|\bdeclare\b|\bexport\s*(?:-p|$|[|;&)\n])", re.M)
 
 
 def _script_text(path: str, cwd: str | None, written: dict[str, str]) -> str | None:
     """The text of a script an agent wrote itself: a heredoc of the same command, or a file outside
     every checkout (a repository's own scripts are reviewed there)."""
-    if path in written:
-        return written[path]
+    if os.path.basename(path) in written:
+        return written[os.path.basename(path)]
     full = _resolve(cwd, path)
-    if not full or not os.path.isfile(full) or os.path.getsize(full) > _SCRIPT_MAX_BYTES:
+    if not full or not os.path.isfile(full) or os.path.getsize(full) > _SCRIPT_MAX_BYTES or not os.access(full, os.R_OK):
         return None
     at = os.path.dirname(_canon(full))
     while at != os.path.dirname(at):
@@ -524,22 +552,26 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
     parsed: list[tuple[list[str], list[tuple[str, str]], str | None, int, int, str]] = []
     envs: list[tuple[str, ...]] = []
     sudos: list[bool] = []
+    opened: list[list[str]] = []  # the words that open or close a block before each command
     written: dict[str, str] = {}  # the files this text writes with a heredoc
     for start, end, sep in segs:
         words, redirects = _words(code[start:end])
         typed = words
         words, moved, own = _strip(words)
         before_it = [os.path.basename(w) for w in typed[:len(typed) - len(words)]]
-        if not words and "env" in before_it:
+        if not words and "env" in before_it and not {"-v", "-V", "--version", "--help"} & set(typed):
             words = ["env"]  # run without a command it prints the environment
+        elif not words and before_it[-1:] != [] and "xargs" in before_it:
+            words = typed[before_it.index("xargs"):]  # run without a command it prints what it reads
         sudos.append("sudo" in before_it)
+        opened.append([w for w in itertools.takewhile(lambda w: w in _CONTROL, typed) if w in _BLOCKS])
         parsed.append((words, redirects, moved, start, end, sep))
         if words and os.path.basename(words[0]) in ("cat", "tee"):
             body = next((text[r.start:r.end] for r in heredocs if start <= r.anchor < end), None)
             for target in [t for op, t in redirects if ">" in op] + (
                     [w for w in words[1:] if not w.startswith("-")] if words[0] == "tee" else []):
                 if body is not None:
-                    written[target] = body
+                    written[os.path.basename(target)] = body
         if words[:1] == ["export"]:
             env += tuple(w for w in words[1:] if _ASSIGNMENT.match(w))
         envs.append(env + own)
@@ -549,29 +581,51 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
         for _ in range(substituted[int(m.group(2))].count("\n"))])
     out: list[Cmd] = []
     here, before = cwd, cwd
-    stack: list[tuple[str | None, str | None]] = []
+    stack: list[tuple[str | None, str | None, int, bool]] = []
+    blocks: list[int] = []  # where in `out` each open `{`, `do` and `if` starts
+    there = ""  # where a `cd` moved it, on the host it runs on
+    bodies = _uncalled(text, [w[0] for w, *_rest in parsed if w])
+
+    def regroup(first: int, k: int, own: list[tuple[str, str]]) -> None:
+        """A group's own redirection and pipe (`{ …; } > f`, `(…) | sort`) hold for each command in it."""
+        after = _pipeline(parsed, k)
+        if after[0] or own or after[1]:
+            for i, c in enumerate(out[first:], first):
+                if not c.captured and not _stdout_moved(c.end):
+                    out[i] = c._replace(pipe_to=c.pipe_to + after[0], end=c.end + after[1], redirects=c.redirects + (
+                        [] if c.pipe_to or after[0] else own))
+
+    def closed(group, k: int) -> tuple[str | None, str | None]:
+        if k + 1 < len(parsed) and not parsed[k + 1][0]:
+            regroup(group[2], k + 1, parsed[k + 1][1])
+        if group[3]:
+            out[group[2]:] = [c._replace(captured=True) for c in out[group[2]:]]
+        return group[0], group[1]
+
     for k, (words, redirects, moved, start, end, sep) in enumerate(parsed):
         if k and parsed[k - 1][5] == "(":
-            stack.append((here, before))
+            # `source <(…)`, `done < <(…)`: what is in it is read, not printed, unless a printer reads it.
+            reader = os.path.basename(parsed[k - 1][0][0]) if parsed[k - 1][0] else ""
+            stack.append((here, before, len(out), text[:start].endswith("<(") and reader not in env_reads._READERS))
+        pipe_to, last_end, j = _pipeline(parsed, k)
+        for w in opened[k]:
+            if w in ("{", "do", "if"):
+                blocks.append(len(out))
+            elif blocks:
+                regroup(blocks.pop(), k, redirects)
         line = 1 + bisect.bisect_left(breaks, start)
         # A substitution runs first, in the directory its command runs in.
         for m in _PLACEHOLDER.finditer(text, start, end):
             if int(m.group(1)) == tag:
                 out += [c._replace(captured=not (words and os.path.basename(words[0]) in ("echo", "printf")
                                                  and not _stdout_moved(redirects)) or c.captured,
-                                   line=line) for c in commands(
+                                   line=line, pipe_to=c.pipe_to + pipe_to) for c in commands(
                     substituted[int(m.group(2))], None if here == _UNKNOWN else here, remote, depth + 1, reading,
                     envs[k])]
         if not words:
             if sep == ")" and stack:
-                here, before = stack.pop()
+                here, before = closed(stack.pop(), k)
             continue
-        pipe_to: list[list[str]] = []
-        j = k
-        while parsed[j][5] in ("|", "|&") and j + 1 < len(parsed):
-            j += 1
-            if parsed[j][0]:
-                pipe_to.append(parsed[j][0])
         if words == ["env"] and (parsed[j][5] == ")" and not stack or text[:start].endswith("=(")):
             continue  # a pattern of a `case` (`env | */env)`) or a list's first word (`RUN=(env A=1)`), no command
         prog = os.path.basename(words[0])
@@ -586,7 +640,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
                 # A physical `cd` leaves the shell in the link's target, so later `..` start there.
                 here, before = (_canon(new) if new and new != _UNKNOWN and physical else new) or _UNKNOWN, here
             if sep == ")" and stack:
-                here, before = stack.pop()
+                here, before = closed(stack.pop(), k)
             continue
         if here == _UNKNOWN:
             run_dir = None
@@ -594,9 +648,16 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
             run_dir = _resolve(here, moved) if moved else here
         else:
             run_dir = here
-        this = Cmd(words, redirects, run_dir, remote, pipe_to, envs[k], parsed[j][1], line=line, sudo=sudos[k])
+        if prog == "cd" and remote:
+            target = next((w for w in words[1:] if not w.startswith("-")), "~")
+            there = target if target.startswith(("/", "~", "$")) or not there else os.path.join(there, target)
+        elif not remote and run_dir and run_dir != cwd:
+            there = run_dir
+        host = env_reads.docker_host(words, envs[k]) if prog in ("docker", "docker-compose") else ""
+        this = Cmd(words, redirects, run_dir, remote, pipe_to, envs[k], parsed[j][1], line=line, sudo=sudos[k],
+                   host=host, at=there, captured=any(a <= start < b for a, b in bodies))
         out.append(this)
-        host = ""
+        elevated = sudos[k]
         stdin = [text[r.start:r.end] for r in heredocs if start <= r.anchor < end]
         ran: list[tuple[str, bool]] = []  # the script files it runs, and whether on another host
         # Texts this command hands to a shell.
@@ -615,10 +676,14 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
                     ran.append((script, remote))
                 if script and len(words) > words.index(script) + 1:  # `bash scripts/wt.sh <command>`
                     inner.append((shlex.join(words[words.index(script) + 1:]), remote))
+        elif prog in ("source", ".") and len(words) > 1 and not env_reads.is_env_file(words[1]) or (
+                "/" in words[0] and words[0].endswith(".sh")):
+            ran.append((words[1] if prog in ("source", ".") else words[0], remote))
         elif prog == "ssh":
             _forwards, at, i = _ssh_options(words)
             rest = words[i:]
             host = env_reads.ssh_destination(words, at)
+            elevated = _reads_script(" ".join(rest)) and re.search(r"\bsudo\b", " ".join(rest)) is not None
             if rest:
                 inner.append((" ".join(rest), True))
             if not rest or _reads_script(" ".join(rest)):
@@ -636,7 +701,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
         for path, is_remote in ran:
             # On another host `bash <file>` runs a file of that host; one sent on standard input is ours.
             if not remote and not reading.mask and (body := _script_text(path, run_dir, written)) is not None:
-                reading.scripts.append(Script(path, body, this._replace(host=host), is_remote))
+                reading.scripts.append(Script(path, body, this._replace(host=host, sudo=elevated), is_remote))
         within = env_reads.container_command(words)
         if within:
             command = shlex.join(within[1])
@@ -644,7 +709,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
                 for c in commands(body, None, True, depth + 1, CdReading(), ()):
                     moved_on = c.captured or _stdout_moved(c.end)
                     out.append(c._replace(
-                        container=within[0], around=body, script=env_reads.program_text(c.words, stdin), line=line,
+                        container=within[0], host=host, around=body, script=env_reads.program_text(c.words, stdin), line=line,
                         sudo=sudos[k], pipe_to=c.pipe_to + ([] if moved_on else pipe_to),
                         end=c.end + ([] if moved_on else parsed[j][1]),
                         redirects=c.redirects + ([] if c.pipe_to or pipe_to else redirects)))
@@ -654,9 +719,11 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
                 if not c.captured and not _stdout_moved(c.end):
                     c = c._replace(pipe_to=c.pipe_to + pipe_to, end=c.end + parsed[j][1],
                                    redirects=c.redirects + ([] if c.pipe_to or pipe_to else redirects))
-                out.append(c._replace(line=line, host=c.host or host, sudo=c.sudo or sudos[k]))
+                out.append(c._replace(line=line, host=c.host or host, at=c.at or there,
+                                      captured=c.captured or this.captured,
+                                      sudo=c.sudo or sudos[k] or elevated and body in stdin))
         if sep == ")" and stack:
-            here, before = stack.pop()
+            here, before = closed(stack.pop(), k)
     return out
 
 
@@ -1304,7 +1371,8 @@ SESSION_RULES = (pkill_rule, secrets_prune_rule, docker_prune_rule, ssh_forward_
 # Words without which no rule can fire: a command naming none of them is not read.
 _TRIGGER = re.compile(r"git|\brm\b|pkill|killall|secrets|docker|ssh|corpus-cutover|release-approval|keys|"
                       r"get-secret-value|create-access-key|\.env|operator\.env|\b(?:print)?env\b|environ|"
-                      r"\b(?:export|declare|typeset) -[px]\b|\b(?:ba|z|da|k)?sh\b")
+                      r"\b(?:export|declare|typeset) -[px]\b|\b(?:ba|z|da|k)?sh\b|"
+                      r"\b(?:export|set|declare)\s*(?:$|[|;&)\n])")
 
 
 def _print_refusal(cmd: Cmd, repository: env_reads.Repository, typed: bool = True) -> str | None:

@@ -668,6 +668,19 @@ class SessionRulesTest(Checkouts):
                 ("ssh -i ~/.ssh/k box \"grep -E 'OTEL|SERVICE' /srv/app/.env\"", "--file /srv/app/.env --match"),
                 ("grep '^SERVICE_SECRET=' .env", "--file .env SERVICE_SECRET"),
                 ("echo \"$(grep SERVICE .env)\"", "--file .env --match SERVICE"),
+                ("docker exec app-1 python3 -c 'import os; print({k:v for k,v in os.environ.items() if \"OTEL\" in k})'",
+                 "--container app-1"),
+                ("cat .env*", "--file <path>"), ("grep -A3 '^PORT=' .env", "--file .env"),
+                ("xargs -0 -n1 < /proc/12/environ", "--pid 12"), ("export | grep OTEL", "--self --match OTEL"),
+                ("docker compose run --rm bff env", "--container <container>"),
+                ("ssh box 'cd /srv/app && grep OTEL .env'", "--ssh box --file /srv/app/.env --match OTEL"),
+                ("cd packages/web && grep OTEL .env.local", "/lane/packages/web/.env.local --match OTEL"),
+                ("DOCKER_HOST=ssh://box docker exec app-1 env", "--ssh box --container app-1"),
+                ("docker --context prod exec app-1 env", '--ssh "<box>" --container app-1'),
+                ("ssh box 'sudo bash -s' <<'E'\ndocker exec app-1 env\nE", "--ssh box --sudo --container app-1"),
+                ("(env | sort)", "--self"), ("{ env; echo x; } | sort", "--self"), ("if true; then env; fi", "--self"),
+                ("show() { grep \"^$1=\" .env; }; show TOKEN", "--file .env`"), ("sudo env", "read --self`"),
+                ("cat /proc/self/environ", "read --self`"),
                 ("env | sort", "--self"), ("env", "--self"), ("printenv", "--self")):
             self.assertIn("pnpm settings:read ", self.refused(command, word=instead))
 
@@ -692,6 +705,14 @@ class SessionRulesTest(Checkouts):
                         "sed -n 's/^\\(DOC[A-Z_]*\\|AZURE[A-Z_]*\\)=.*/\\1/p' .env",
                         "case $1 in env | */env) shift ;; esac", "docker exec app-1 sh -c 'echo $(basename /a/b)'",
                         "ssh box 'grep \"KEY=\" .env | while IFS== read k v; do echo $k; done' | sort",
+                        "source <(grep -v '^#' .env)", "mapfile -t A < <(env)", "(env | sort) > ~/x.log",
+                        "while IFS='=' read -r k v; do export \"$k=$v\"; done < <(grep -v '^#' .env)",
+                        "get() { grep \"^$1=\" .env | cut -d= -f2-; }; T=$(get TOKEN) node x.mjs",
+                        "{ grep '^X=' .env; echo Y=1; } > .env.local", "for k in A B; do grep \"^$k=\" .env; done > ~/x",
+                        "printf '%s' \"$(grep '^TOKEN=' .env)\" | docker login -u x --password-stdin",
+                        "grep -oE '^[^=]+' .env", "sed -E 's/^([^=]+)=.*/\\1/' .env", "grep -m 1 '^PORT=' .env",
+                        "docker exec app-1 node -e 'spawnSync(\"x\",{env:{...process.env,A:1}})'",
+                        "command -v env", "env --version", "docker compose run --rm bff pnpm test",
                         "awk -F= '{print $1}' .env", "grep -o '^[A-Z_]*=' .env", "grep -rn process.env src",
                         "git commit -m 'env and printenv print the environment'"):
             self.allowed(command)
@@ -704,12 +725,16 @@ class SessionRulesTest(Checkouts):
         with open(path, "w", encoding="utf-8") as f:
             f.write(body)
         for command in (f"ssh deploy@box 'bash -s' < {path}", f"bash {path}", f"cat {path} | ssh deploy@box bash",
+                        f"chmod +x {path} && {path}", f"source {path}", f"cat > n.sh <<'EOF'\n{body}EOF\nbash ./n.sh",
                         f"cat > new.sh <<'EOF'\n{body}EOF\nssh deploy@box 'bash -s' < new.sh"):
             why = self.refused(command, word="line 3 of ")
             self.assertIn("--container app-1", why)
             self.assertNotIn("OTEL", why)  # never the script's own text
         self.assertIn("--ssh deploy@box", self.refusal(f"ssh deploy@box 'bash -s' < {path}"))
         self.allowed(f"bash {path} > {folder}/out.log")
+        os.chmod(path, 0)  # one that cannot be read leaves the other rules at work
+        self.refused(f"bash {path}; pkill node", word="pkill")
+        os.chmod(path, 0o600)
         self.allowed(f"cat > look.sh <<'EOF'\n{body}EOF")
         own = os.path.join(self.lane, "scripts", "look.sh")  # the repository's own scripts are reviewed there
         shutil.copy(path, own)

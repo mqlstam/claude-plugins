@@ -21,7 +21,7 @@ import os
 import re
 import shlex
 
-ENV_FILE = re.compile(r"^(?:\.env(?:\.[\w.-]+)?|operator\.env)$")
+ENV_FILE = re.compile(r"^(?:\.env(?:[.*?][\w.*?-]*)?|operator\.env)$")
 ENV_EXAMPLE = re.compile(r"\.(?:example|sample|template|dist|defaults)$")
 _PROCESS_ENV = re.compile(r"^/proc/([^/]+)/environ$")
 _READERS = {"cat", "bat", "less", "more", "head", "tail", "nl", "strings", "xxd", "od", "tac", "batcat", "grep",
@@ -41,10 +41,10 @@ _SINKS = {"ssh", "docker", "gh", "psql", "read", "source", ".", "wl-copy", "pbco
 _RUNTIMES = re.compile(r"^(?:node|bun|deno|tsx|ruby|python\d*(?:\.\d+)?)$")
 _IN_CODE = re.compile(r"\bprocess\.env\b|\bos\.environb?\b")
 _NAMES_IN_CODE = re.compile(r"(?:Object\.keys|sorted|list|len)\(\s*(?:process\.env|os\.environ)\s*\)"
-                            r"|(?:process\.env|os\.environ)\.keys\(\)|\bin\s+(?:process\.env|os\.environ)\b")
+                            r"|(?:process\.env|os\.environ)\.keys\(\)|\bin\s+(?:process\.env|os\.environ)\b(?!\s*\.)")
 # One variable of it, or the whole handed to a child process.
 _ONE_IN_CODE = re.compile(r"\bprocess\.env(?:\??\.\s*[A-Za-z_]|\s*(?:\?\.)?\[)|\bos\.environ(?:\[|\.get\b)"
-                          r"|\{[\w\s,:]+\}\s*=\s*process\.env\b|\benv\s*[:=]\s*(?:process\.env|os\.environ)\b")
+                          r"|\{[\w\s,:]+\}\s*=\s*process\.env\b|\benv\s*[:=]\s*(?:\{\s*(?:\.\.\.|\*\*))?(?:process\.env|os\.environ)\b")
 _BY_VARIABLE = re.compile(r"\bprocess\.env\s*(?:\?\.)?\[\s*[A-Za-z_]|\bos\.environ(?:\[|\.get\(\s*)\s*[A-Za-z_]")
 
 
@@ -91,8 +91,26 @@ def ssh_destination(words: list[str], at: int) -> str:
     return " ".join([*kept, *words[at:at + 1]])
 
 
+# `docker run`'s options that stand alone; any other takes the next word.
+_RUN_ALONE = re.compile(r"^(?:--(?:rm|init|privileged|no-deps|read-only|build|service-ports|interactive|tty|detach|"
+                        r"no-TTY|use-aliases|quiet)|-[itdTPq]+|--[\w-]+=.*)$")
+
+
+def docker_host(words: list[str], env: tuple[str, ...]) -> str:
+    """The box a docker command talks to when it is another one (`-H ssh://box`, `DOCKER_HOST=`, a context)."""
+    i, named = 1, next((e.split("=", 1)[1] for e in reversed(env) if e.startswith("DOCKER_HOST=")), "")
+    while i < len(words) and words[i].startswith("-"):
+        option, _, value = words[i].partition("=")
+        if option in ("-H", "--host", "--context", "-c"):
+            value = value or " ".join(words[i + 1:i + 2])
+            named = value if option in ("-H", "--host") else "<box>"
+        i += 2 if words[i] in _DOCKER_TAKES else 1
+    return "" if named.startswith("unix:") else named.removeprefix("ssh://") if "ssh://" in named or not named \
+        else "<box>"
+
+
 def container_command(words: list[str]) -> tuple[str, list[str]] | None:
-    """(container, the command run in it) of a `docker exec` or `docker compose exec`."""
+    """(container, the command run in it) of a `docker exec`, or of a `run` that hands an env file on."""
     prog = os.path.basename(words[0])
     if prog not in ("docker", "podman", "docker-compose"):
         return None
@@ -100,6 +118,11 @@ def container_command(words: list[str]) -> tuple[str, list[str]] | None:
     service = prog == "docker-compose" or rest[:1] == ["compose"]  # names a service, not its container
     if rest[:1] in (["compose"], ["container"]):
         rest = _skip_options(rest[1:], _DOCKER_TAKES)
+    if rest[:1] == ["run"] and (service or any(a.startswith("--env-file") for a in rest)):
+        i = 1
+        while i < len(rest) and rest[i].startswith("-"):
+            i += 1 if _RUN_ALONE.match(rest[i]) else 2
+        return ("$SUB", rest[i + 1:]) if rest[i + 1:] else None
     if rest[:1] != ["exec"]:
         return None
     rest = _skip_options(rest[1:], _EXEC_TAKES)
@@ -110,8 +133,12 @@ def container_command(words: list[str]) -> tuple[str, list[str]] | None:
 # What a stage of the pipeline lets through
 # ---------------------------------------------------------------------------
 
+_GREP_TAKES = re.compile(r"^(?:-[a-zA-Z]*[mABCfd]|--(?:max-count|context|after-context|before-context|file|include|exclude))$")
+
+
 def _patterns(args: list[str]) -> list[str]:
     """The patterns a grep is given: each `-e`, else its first plain word."""
+    args = [a for i, a in enumerate(args) if not (i and _GREP_TAKES.match(args[i - 1]))]
     named = [args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-e", "--regexp") or re.fullmatch(r"-[A-Za-z]+e", a)]
     named += [a.split("=", 1)[1] for a in args if a.startswith("--regexp=")]
     plain = [a for a in args if not a.startswith("-")]
@@ -131,7 +158,7 @@ def prints_no_value(stage: list[str]) -> bool:
         if _has(args, "cqlL", "--count", "--quiet", "--silent", "--files-with-matches"):
             return True
         # `-o` with a pattern that ends at the name: `^[A-Z_]*=`, `^STRIPE_[A-Z]*`.
-        found = _patterns(args)
+        found = [p.replace("[^=]", "N") for p in _patterns(args)]
         return _has(args, "o", "--only-matching") and bool(found) and all(
             p.startswith("^") and "." not in p.replace("\\.", "") and not re.search(r"=.", p.rstrip(")'\""))
             for p in found)
@@ -141,8 +168,8 @@ def prints_no_value(stage: list[str]) -> bool:
     if prog in ("sed", "gsed"):
         # `s/=.*//`, `s/=.*/=…/`: the value is gone whole, nothing of it put back.
         # `s/^\(PORT\|HOST\)=.*/\1/p` puts back the name alone.
-        return any(re.fullmatch(r"s(.)\^\\?\([^=]*\\?\)=\.\*\1\\1\1p?", a) for a in args) or any(
-            re.fullmatch(r"(?:/[^/]*/)?s(.)\\?\(?=\.\*\\?\)?\1[^&\\]*\1g?", a) for a in args)
+        return any(re.fullmatch(r"s(.)\^\\?\((?:\[\^=\]|[^=])*\\?\)=\.\*\$?\1\\1\1p?", a) for a in args) or any(
+            re.fullmatch(r"(?:/[^/]*/)?s(.)\\?\(?=\.\*\$?\\?\)?\1[^&\\]*\1g?", a) for a in args)
     if prog in ("awk", "gawk", "mawk"):
         return ("-F=" in args or "-F =" in joined) and any(re.fullmatch(r"\s*(?:/[^/]*/)?\s*\{\s*print \$1\s*;?\s*\}\s*", a) for a in args)
     return False
@@ -155,7 +182,8 @@ def settings_named(stage: list[str]) -> list[str] | None:
     if prog == "printenv":
         names = [a for a in args if not a.startswith("-")]
         return names if names and all(re.fullmatch(_NAME, n) for n in names) else None
-    if prog in _GREPS and not _has(args, "vi", "--invert-match", "--ignore-case"):
+    if prog in _GREPS and not _has(args, "vi", "--invert-match", "--ignore-case") and not any(
+            "context" in a or re.match(r"-[a-zA-Z]*[ABC]", a) for a in args):
         texts = _patterns(args)
     elif prog in ("sed", "gsed") and "-n" in args:
         texts = []
@@ -208,7 +236,7 @@ class Repository:
 def _source(cmd) -> tuple[str, str] | None:
     """(the kind of environment a command reads, which one) or None: `file`, `pid`, `self`."""
     prog, args = os.path.basename(cmd.words[0]), cmd.words[1:]
-    if prog == "printenv" or prog == "env" or prog in ("export", "declare", "typeset") and args in (["-p"], ["-x"]):
+    if prog in ("printenv", "env") or prog in ("export", "declare", "typeset", "set") and args in ([], ["-p"], ["-x"]):
         return "self", ""
     if prog in ("docker", "docker-compose"):
         text = " ".join(args)
@@ -235,7 +263,7 @@ def _source(cmd) -> tuple[str, str] | None:
             return "file", a
         found = _PROCESS_ENV.match(a)
         if found:
-            return "pid", found.group(1)
+            return ("self", "") if found.group(1) in ("self", "$$") else ("pid", found.group(1))
     return None
 
 
@@ -250,26 +278,35 @@ def _quoted(word: str) -> str:
 
 
 def helper(cmd, kind: str, which: str, stages: list[list[str]], typed: bool) -> str:
-    """The `settings:read` command that reads the same settings."""
+    """The `settings:read` command that reads the same settings. A word only the shell or the
+    script knows is a `<…>` to fill in."""
+    def known(word: str) -> bool:
+        return bool(word) and "$SUB" not in word and not re.search(r"[*?\[<]", word) and (typed or "$" not in word)
+
     words = ["pnpm settings:read"]
-    if cmd.host:
-        words.append(f"--ssh {_quoted(cmd.host)}")
-    if cmd.sudo:
-        words.append("--sudo")
-    unknown = not which or "$SUB" in which
     if kind == "self":
         words.append("--self")
     else:
-        words.append(f"--{kind} " + ({"container": "<container>", "pid": "<pid>"}.get(kind, "<path>") if unknown
-                                     else _quoted(which)))
+        if cmd.host:
+            words.append("--ssh " + (_quoted(cmd.host) if known(cmd.host) else '"<box>"'))
+        if cmd.sudo:
+            words.append("--sudo")
+        if kind == "file" and cmd.at and not which.startswith(("/", "~", "$")):
+            which = os.path.normpath(os.path.join(cmd.at, which))
+        words.append(f"--{kind} " + (_quoted(which) if known(which) else
+                                     {"container": "<container>", "pid": "<pid>"}.get(kind, "<path>")))
     names = next((n for n in map(settings_named, stages) if n), None)
     if names:
         words += list(dict.fromkeys(names))
     elif typed:  # a script's own text stays out of the message
         texts = [t for s in stages if os.path.basename(s[0]) in _GREPS and not _has(s[1:], "v", "--invert-match")
                  for t in _patterns(s[1:])[:1]]
-        if texts:
-            words.append("--match " + shlex.quote(re.sub(r"\\([|()+?])", r"\1", re.sub(r"=[^|)]*", "$", texts[0]))))
+        match = re.sub(r"\\([|()+?])", r"\1", re.sub(r"=[^|)]*", "$", texts[0])) if texts else ""
+        try:
+            words += ["--match " + shlex.quote(match)] if match and re.compile(match) and not re.search(
+                r"\$\w", match) else []
+        except re.error:
+            pass  # without a pattern it shows every setting
     return " ".join(words)
 
 
