@@ -41,8 +41,8 @@ Two layers, one script:
                            actions/workflows/W/dispatches, actions/runs/N/rerun
                dispatch-staging
                            exactly `gh workflow run deploy.yml --ref main -f
-                           target=staging [-f accept_off=<names>]` (below, A
-                           STAGING DISPATCH)
+                           target=staging [-f accept_off=<names>]
+                           [-f for_production=true]` (below, A STAGING DISPATCH)
                rerun      gh run rerun <id> --failed; gh api write to
                            actions/runs/N/rerun-failed-jobs
 
@@ -254,6 +254,9 @@ bare `target=staging` test also covered any workflow, any ref and any other inpu
   * `-f target=staging`, once;
   * at most one `-f accept_off=<names>`, the names a comma list in the grammar
     Endoxia's manifest reader holds a capability to (`[a-z][a-z0-9_]*`);
+  * at most one `-f for_production=true`, that word only: the run releases to staging
+    alone, then probes it and records the commit as proven there (Endoxia #5130). A
+    promote may start from that record and keeps its own approval and checks;
   * nothing else: no other field, no repeated field, no -F / --field /
     --raw-field / --json (a typed field can read a file or standard input), no
     -R / --repo on gh or the subcommand, and no GH_REPO reaching gh.
@@ -1165,7 +1168,8 @@ CAPABILITY_LIST = re.compile(r"[a-z][a-z0-9_]*(?:,[a-z][a-z0-9_]*)*")
 def _staging_only_dispatch(args: list[str]) -> bool:
     """True when `gh workflow run <args>` is exactly the staging deploy of main:
     `deploy.yml`, `--ref main` once, `-f target=staging` once, at most one
-    `-f accept_off=<capability names>`, in any order, and no other word. An
+    `-f accept_off=<capability names>` and at most one `-f for_production=true`, in any
+    order, and no other word. An
     allowlist: any other workflow, ref, flag, field or spelling is a plain dispatch."""
     workflow: list[str] = []
     refs: list[str] = []
@@ -1185,8 +1189,8 @@ def _staging_only_dispatch(args: list[str]) -> bool:
             i += 1
     if workflow != [STAGING_WORKFLOW] or refs != [STAGING_REF]:
         return False
-    offs = [f for f in fields if f != "target=staging"]
-    if fields.count("target=staging") != 1 or len(offs) > 1:
+    offs = [f for f in fields if f not in ("target=staging", "for_production=true")]
+    if fields.count("target=staging") != 1 or fields.count("for_production=true") > 1 or len(offs) > 1:
         return False
     return not offs or (offs[0].startswith("accept_off=")
                         and CAPABILITY_LIST.fullmatch(offs[0][len("accept_off="):]) is not None)
