@@ -121,7 +121,8 @@ class Resolver:
         self.guarded = _guarded_repos() if guarded is None else guarded
         self._cache: dict[str, Checkout | None] = {}
         # One command is read several times (`refusal`); a clone is asked once.
-        self.only_in_clone = functools.lru_cache(maxsize=None)(_only_in_clone)
+        self.only_in_clone = functools.lru_cache(maxsize=None)(self._only_in_clone)
+        self._clones_read_by: float | None = None
 
     def checkout(self, path: str | None) -> Checkout | None:
         if not path:
@@ -129,6 +130,11 @@ class Resolver:
         if path not in self._cache:
             self._cache[path] = self._read(path)
         return self._cache[path]
+
+    def _only_in_clone(self, root: str) -> list[str]:
+        if self._clones_read_by is None:
+            self._clones_read_by = time.monotonic() + _CLONES_READ_S
+        return _only_in_clone(root, self._clones_read_by)
 
     def _read(self, path: str) -> Checkout | None:
         d = _canon(path)
@@ -788,19 +794,20 @@ def _own_clone(co: Checkout) -> bool:
     return co.root == co.primary and os.path.join(co.root, "").startswith(_canon_roots(SCRATCH_ROOTS[:1]))
 
 
-# All of git's reads of one clone share the hook's 10 seconds; the slowest of 40 real
-# clones took 0.7 s (2026-12-25).
-_CLONE_READ_S = 6
+# For every clone one command names, together: a hook past its own 10 seconds refuses
+# nothing. The slowest of 40 real clones took 0.7 s (2026-12-25).
+_CLONES_READ_S = 6
 
 
-def _only_in_clone(root: str) -> list[str]:
+def _only_in_clone(root: str, deadline: float) -> list[str]:
     """What `rm -r` of the clone at `root` would lose for good, each as a phrase; ignored
-    files (packages, builds) do not count. What git does not answer counts as work."""
-    deadline = time.monotonic() + _CLONE_READ_S
-
+    files (packages, builds) do not count. What git does not answer by `deadline` counts as work."""
     def git(*words: str) -> str:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired("git", _CLONES_READ_S)
         out = subprocess.run(["git", "--no-optional-locks", "-C", root, *words], capture_output=True, text=True,
-                             errors="replace", timeout=max(deadline - time.monotonic(), 0.1), check=True)
+                             errors="replace", timeout=left, check=True)
         return out.stdout.strip("\n")
 
     held = []
@@ -814,8 +821,8 @@ def _only_in_clone(root: str) -> list[str]:
             held.append(f"{linked} linked worktree(s) (`git worktree list`)")
         if (n := git("rev-list", "--count", "HEAD", "--branches", "--not", "--remotes")) != "0":
             held.append(f"{n} commit(s) of its HEAD or branches that no remote branch of it has")
-        if (n := git("rev-list", "--count", "--tags", "--not", "HEAD", "--branches", "--remotes")) != "0":
-            held.append(f"{n} commit(s) that only its tags name (for tags the remote has too, `git fetch origin "
+        if (n := git("rev-list", "--count", "--all", "--not", "HEAD", "--branches", "--remotes")) != "0":
+            held.append(f"{n} commit(s) that only its tags or other refs name (for tags the remote has too, `git fetch origin "
                         f"'refs/tags/*:refs/remotes/origin/tags/*'` there shows that)")
     except (OSError, subprocess.SubprocessError) as exc:
         held.append(f"something git could not read there ({type(exc).__name__})")

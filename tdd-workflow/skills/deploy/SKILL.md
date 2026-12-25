@@ -163,7 +163,7 @@ Before joining or dispatching, read the newest health status for this exact SHA:
    slices. When another deploy run is `in_progress` ahead of `<id>`
    (step 3 listed one, or `<id>` is not `in_progress` itself), `<id>` starts
    only when that run ends, and the run ahead is a dispatch whose target may be
-   `both`: use `--deadline-min 2411`.
+   `both`: use `--deadline-min 2411`. So may the target of a run you joined: the same.
 
    The deadline counts from the run's own start (GitHub's `run_started_at`), so
    every slice measures against the same bound. The 649 minutes: the longest

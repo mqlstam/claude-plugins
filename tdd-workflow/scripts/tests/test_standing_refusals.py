@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.dirname(HERE)
@@ -310,9 +311,23 @@ class ForcedWorktreeRemovalTest(Checkouts):
         self.refused(remove, word="1 commit(s) of its HEAD or branches")
         git("tag", "t", "kept", cwd=clone)
         git("branch", "-qD", "kept", cwd=clone)
-        self.refused(remove, word="1 commit(s) that only its tags name")
+        self.refused(remove, word="1 commit(s) that only its tags or other refs name")
         git("update-ref", "refs/remotes/origin/tags/t", "t", cwd=clone)
         self.allowed(remove)
+
+        # The clones of one command share one deadline: a second one that git is too slow
+        # for is refused, where a hook that ran out of time would have let it go.
+        second = clone + "-2"
+        shutil.copytree(clone, second)
+        real = sr._only_in_clone
+
+        def slow(root, deadline):
+            return real(root, deadline if root.endswith("mine") else deadline - sr._CLONES_READ_S)
+
+        both = f"rm -rf {clone} {second}"
+        self.allowed(both)
+        with mock.patch.object(sr, "_only_in_clone", slow):
+            self.refused(both, word="TimeoutExpired")
 
         with open(os.path.join(clone, ".git", "HEAD"), "w") as f:
             f.write("ref: refs/heads/none\n")
