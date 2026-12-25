@@ -293,7 +293,9 @@ class ForcedWorktreeRemovalTest(Checkouts):
         open(note, "w").close()
         self.assertIn("`note.md`", self.refused(remove, word="1 uncommitted or untracked"))
         git("stash", "push", "-q", "-u", cwd=clone)
-        self.refused(remove, word="1 stash")
+        self.assertNotIn("only its tags", self.refused(remove, word="1 stash"))  # named once
+        git("reflog", "expire", "--expire=now", "--all", cwd=clone)
+        self.refused(remove, word="other refs name")  # in no list any more, still there
         git("stash", "drop", "-q", cwd=clone)
         self.allowed(remove)
 
@@ -555,7 +557,99 @@ class SessionRulesTest(Checkouts):
                         "cat .env.local > /tmp/copy"):
             self.allowed(command)
 
+    def test_docker_never_prints_a_containers_environment_or_commands(self):
+        for command in ("docker events", "docker events --since 10m --until 0s", "docker system events",
+                        "docker events --filter type=container --format '{{.Time}} {{.Action}}'",
+                        "docker events --filter event=start --filter event=exec_create",
+                        "timeout 60 docker events | head -50", "ssh box 'timeout 60 docker events --filter type=container'"):
+            self.refused(command, word="--filter event=start --filter event=die")
+        for command in ("docker inspect c", "docker container inspect c", "docker inspect c 2>/dev/null",
+                        "docker --context box inspect c", "docker inspect c | jq .", "docker inspect c | grep -A20 Env",
+                        "docker inspect -f json c", "docker inspect -f '{{json .}}' c", "docker inspect --format='{{.}}' c",
+                        "docker inspect -f '{{json $}}' c", "docker inspect -f '{{json .Config}}' c",
+                        "docker inspect -f '{{.Config.Env}}' c | grep '^PORT='",
+                        "docker inspect -f '{{json .Config.Healthcheck.Test}}' c", "docker inspect -f '{{.Path}} {{.Args}}' c",
+                        "docker inspect -f '{{index .Config \"Env\"}}' c",
+                        "docker inspect -f '{{if .State.Health}}x{{else}}{{json .Config.Healthcheck}}{{end}}' c",
+                        "docker inspect -f '{{range .Mounts}}{{if .RW}}{{.Name}}{{end}}{{end}}{{json .}}' c",
+                        "docker inspect -f '{{range .Mounts}}{{.Name}}{{end}} {{json .}}' c",
+                        "docker inspect c --format '{{json .Config.Cmd}} {{.HostConfig.Memory}}'",
+                        "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' c",
+                        "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' c | grep -v KEY",
+                        "docker ps -q | xargs docker inspect", "sudo docker inspect $(docker ps -q)",
+                        "ssh box \"docker inspect \\$(docker ps -q)\"", "bash scripts/wt.sh docker inspect c",
+                        "ssh -o BatchMode=yes box 'docker inspect c'", "ssh box bash -s <<'EOF'\ndocker inspect c\nEOF",
+                        "ssh box 'cd /srv && bash -s' <<'EOF'\ndocker inspect c\nEOF",
+                        "ssh box 'bash -euo pipefail' <<'EOF'\ndocker inspect c\nEOF",
+                        "ssh box 'docker inspect c | jq .'", "ssh box 'docker inspect c' | jq .",
+                        "docker inspect -f '{{json .Config.Env}}' c | jq .",
+                        "ssh box 'sudo bash -s -- x' <<'EOF'\ndocker inspect c\nEOF"):
+            self.refused(command, word="{{.State.Status}}")
+        for command in ("docker compose config", "docker compose -f a.yml --profile x config --format json | head -40",
+                        "docker compose config | grep -v KEY", "docker compose config | yq .",
+                        "docker compose config --format json | python3 -m json.tool",
+                        "docker compose config --format json | jq '.services.web'", "docker compose config --environment", "docker compose config --format json | jq .",
+                        "ssh box 'cd /srv && docker compose config'"):
+            self.refused(command, word="--no-interpolate")
+
+    def test_docker_reads_of_named_fields_pass(self):
+        for command in ("docker events --filter type=container --filter event=start --filter event=die --format "
+                        "'{{.Time}} {{.Action}} {{.Actor.Attributes.name}}'",
+                        "docker events --filter type=volume --filter volume=v", "docker events --help",
+                        "docker inspect c >/dev/null 2>&1 && echo there", "docker inspect c | grep -q healthy",
+                        "docker image inspect i", "docker network inspect n | jq .", "docker volume inspect v",
+                        "docker inspect --type image i", "docker inspect ghcr.io/o/i:tag", "docker inspect sha256:0a1b",
+                        "docker inspect -f '{{.Image}} {{.Config.Image}} {{.Config.Hostname}}' c",
+                        "docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' c",
+                        "docker inspect -f '{{with .State.Health}} {{.Status}}{{end}}' c",
+                        "docker inspect -f '{{json .State.Health.Log}}' c",
+                        "docker inspect -f '{{json .HostConfig.LogConfig.Config}}' c",
+                        "docker inspect -f '{{if .Config.Healthcheck}}{{.Config.Healthcheck.Interval}}{{end}}' c",
+                        "docker inspect sandbox:s1 --format '{{json .Config.Cmd}} {{.Config.User}}'",
+                        "docker inspect c --format '{{json .Config.Env}}' | tr ',' '\\n' | grep -c ^PORT=",
+                        "docker inspect c --format '{{.Config.Env}}' | grep -oE 'THREADS=[0-9]+'",
+                        "docker compose config --format json > ~/scratch/x/model.json 2>/dev/null",
+                        "docker inspect -f '{{index .Config.Labels \"com.docker.compose.project\"}}' c",
+                        "docker inspect -f '{{json .Config.StopTimeout}} {{json (index .Config \"StopTimeout\")}}' c",
+                        "docker inspect -f '{{range .Mounts}}{{json .}}{{\"\\n\"}}{{end}}' c",
+                        "docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{$v.IPAddress}}{{end}}' c",
+                        "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' \"$C\" | sed -n 's/^WORKERS=//p'",
+                        "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' c | cut -d= -f1",
+                        "ssh box \"docker inspect --format '{{.State.Status}} {{.RestartCount}}' c\"",
+                        "docker compose config --no-interpolate", "docker compose -f a.yml config -q",
+                        "docker compose config --services", "docker compose config | grep -A2 image", "docker compose config --format json | jq .services.a.image",
+                        "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' c | sort | grep '^PORT='",
+                        "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' c | awk -F= '$1==\"PORT\"{print $2}'",
+                        "docker inspect -f '{{json .Config.Env}}' c | jq -r '.[]' | grep '^PORT='",
+                        "docker inspect -f '{{range .Config.Env}}{{if eq (index (split . \"=\") 0) \"PORT\"}}{{.}}{{end}}{{end}}' c",
+                        "docker compose config --environment | sed -n 's/^VOLUME=//p'",
+                        "docker inspect c | jq . > ~/scratch/x/c.json", "docker inspect c | sha256sum",
+                        "ssh box 'docker inspect c | jq .' > ~/scratch/x/c.json",
+                        "ssh box 'git commit -m \"docs: \\`docker inspect c\\` prints the env\"'",
+                        "ssh box python3 - <<'EOF'\ndocker inspect c\nEOF",
+                        "ssh box \"docker inspect \\$(docker ps -q) -f '{{.State.Status}}'\"",
+                        "bash scripts/wt.sh docker compose config --format json > ~/scratch/x/model.json",
+                        "ssh box 'docker compose config --format json' | jq .services.a.image",
+                        "docker compose up -d", "docker ps", "git commit -m 'docker inspect c prints the environment'"):
+            self.allowed(command)
+
+    def test_a_text_for_another_shell_is_read_as_that_shell_gets_it(self):
+        # In single quotes "\\`" stays escaped there; in double quotes it is a substitution there.
+        self.allowed("bash -lc 'gh pr comment 1 --body \"never \\`cat .env\\` here\"'")
+        self.refused("ssh box 'echo \"a \\` b\"; cat .env'")
+        self.refused('ssh box "echo \\$(cat .env)"')
+        # The outer redirection holds for what the inner command prints, and for nothing else.
+        key = "az cognitiveservices account keys list -n x -g y"
+        self.refused(f"ssh box '{key}' > ~/k.json", word="operator-env")
+        self.refused(f"timeout 60 bash -c 'cd x; {key}' > ~/k.json")
+        for command in (f"ssh box 'KEY=$({key} -o tsv); curl -H \"api-key: $KEY\" https://x' > ~/out.json",
+                        f"timeout 600 bash -c 'export K=$({key} | head -1); node probe.mjs' > probe.log 2>&1",
+                        f"ssh box '{key} | jq length' > log", f"ssh box '{key} >/dev/null && echo ok' > log"):
+            self.allowed(command)
+        self.allowed("ssh box 'cat .env' | grep -c URL")
+
     def test_session_rules_need_a_guarded_session(self):
+        self.allowed("docker inspect c", cwd=self.other)
         self.allowed("docker system prune -af", cwd=self.other)
         self.allowed("cat .env", cwd=self.other)
         self.allowed("cat .env", cwd=os.path.join(self.tmp, "nowhere"))

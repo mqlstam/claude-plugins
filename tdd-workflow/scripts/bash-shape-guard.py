@@ -95,7 +95,7 @@ guarded repository's rules forbid outright (moving or emptying the primary check
 a forced worktree removal, a hook bypass on what is pushed, pattern pkill, `docker system prune`, a
 production secrets prune, an own `ssh -L` to the corpus box, removing the corpus
 cutover lock, writing the owner's approval file, a provider key fetched into a file,
-an env file printed whole). They live in
+an env file printed whole, a container's environment or commands printed whole). They live in
 standing_refusals.py, which says where each applies and why; this hook runs them so
 they cost no process of their own.
 
