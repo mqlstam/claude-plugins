@@ -577,10 +577,16 @@ class SessionRulesTest(Checkouts):
                         "docker ps -q | xargs docker inspect", "sudo docker inspect $(docker ps -q)",
                         "ssh box \"docker inspect \\$(docker ps -q)\"", "bash scripts/wt.sh docker inspect c",
                         "ssh -o BatchMode=yes box 'docker inspect c'", "ssh box bash -s <<'EOF'\ndocker inspect c\nEOF",
+                        "ssh box 'cd /srv && bash -s' <<'EOF'\ndocker inspect c\nEOF",
+                        "ssh box 'bash -euo pipefail' <<'EOF'\ndocker inspect c\nEOF",
+                        "ssh box 'docker inspect c | jq .'", "ssh box 'docker inspect c' | jq .",
+                        "docker inspect -f '{{json .Config.Env}}' c | jq .",
                         "ssh box 'sudo bash -s -- x' <<'EOF'\ndocker inspect c\nEOF"):
             self.refused(command, word="{{.State.Status}}")
         for command in ("docker compose config", "docker compose -f a.yml --profile x config --format json | head -40",
-                        "docker compose config | grep -v KEY", "docker compose config --format json | jq .",
+                        "docker compose config | grep -v KEY", "docker compose config | yq .",
+                        "docker compose config --format json | python3 -m json.tool",
+                        "docker compose config --format json | jq '.services.web'", "docker compose config --environment", "docker compose config --format json | jq .",
                         "ssh box 'cd /srv && docker compose config'"):
             self.refused(command, word="--no-interpolate")
 
@@ -610,12 +616,35 @@ class SessionRulesTest(Checkouts):
                         "ssh box \"docker inspect --format '{{.State.Status}} {{.RestartCount}}' c\"",
                         "docker compose config --no-interpolate", "docker compose -f a.yml config -q",
                         "docker compose config --services", "docker compose config | grep -A2 image", "docker compose config --format json | jq .services.a.image",
+                        "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' c | sort | grep '^PORT='",
+                        "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' c | awk -F= '$1==\"PORT\"{print $2}'",
+                        "docker inspect -f '{{json .Config.Env}}' c | jq -r '.[]' | grep '^PORT='",
+                        "docker inspect -f '{{range .Config.Env}}{{if eq (index (split . \"=\") 0) \"PORT\"}}{{.}}{{end}}{{end}}' c",
+                        "docker compose config --environment | sed -n 's/^VOLUME=//p'",
+                        "docker inspect c | jq . > ~/scratch/x/c.json", "docker inspect c | sha256sum",
+                        "ssh box 'docker inspect c | jq .' > ~/scratch/x/c.json",
+                        "ssh box 'git commit -m \"docs: \\`docker inspect c\\` prints the env\"'",
                         "ssh box python3 - <<'EOF'\ndocker inspect c\nEOF",
                         "ssh box \"docker inspect \\$(docker ps -q) -f '{{.State.Status}}'\"",
                         "bash scripts/wt.sh docker compose config --format json > ~/scratch/x/model.json",
                         "ssh box 'docker compose config --format json' | jq .services.a.image",
                         "docker compose up -d", "docker ps", "git commit -m 'docker inspect c prints the environment'"):
             self.allowed(command)
+
+    def test_a_text_for_another_shell_is_read_as_that_shell_gets_it(self):
+        # In single quotes "\\`" stays escaped there; in double quotes it is a substitution there.
+        self.allowed("bash -lc 'gh pr comment 1 --body \"never \\`cat .env\\` here\"'")
+        self.refused("ssh box 'echo \"a \\` b\"; cat .env'")
+        self.refused('ssh box "echo \\$(cat .env)"')
+        # The outer redirection holds for what the inner command prints, and for nothing else.
+        key = "az cognitiveservices account keys list -n x -g y"
+        self.refused(f"ssh box '{key}' > ~/k.json", word="operator-env")
+        self.refused(f"timeout 60 bash -c 'cd x; {key}' > ~/k.json")
+        for command in (f"ssh box 'KEY=$({key} -o tsv); curl -H \"api-key: $KEY\" https://x' > ~/out.json",
+                        f"timeout 600 bash -c 'export K=$({key} | head -1); node probe.mjs' > probe.log 2>&1",
+                        f"ssh box '{key} | jq length' > log", f"ssh box '{key} >/dev/null && echo ok' > log"):
+            self.allowed(command)
+        self.allowed("ssh box 'cat .env' | grep -c URL")
 
     def test_session_rules_need_a_guarded_session(self):
         self.allowed("docker inspect c", cwd=self.other)

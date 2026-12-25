@@ -186,6 +186,8 @@ class Cmd(NamedTuple):
     remote: bool  # inside a text an `ssh` runs on another host
     pipe_to: list[list[str]]  # the words of each later command in its pipeline
     env: tuple[str, ...] = ()  # the assignments before it (`X=1 git …`, `env X=1 git …`) and exported earlier
+    end: list[tuple[str, str]] = []  # the redirections of the last command in its pipeline
+    captured: bool = False  # inside a `$(…)`: its output does not join the output of the command around it
 
 
 _UNKNOWN = "\0unknown"
@@ -238,7 +240,13 @@ def _ssh_options(w: list[str]) -> tuple[bool, int, int]:
     return forwards, len(w) if host is None else host, i
 
 
+_QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\.", re.S)
+
+
 def _words(seg: str) -> tuple[list[str], list[tuple[str, str]]]:
+    # Inside double quotes the shell drops the backslash of `\$` and "\`"; shlex keeps it. In single quotes it stays.
+    seg = _QUOTED.sub(lambda m: re.sub(r"\\(.)", lambda e: e[1] if e[1] in "$`" else e[0], m[0], flags=re.S)
+                      if m[0][0] == '"' else m[0], seg)
     lexer = shlex.shlex(seg, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""  # comments are masked before this; `fix#42` is one word
@@ -273,6 +281,11 @@ def _to_stdout_file(redirects: list[tuple[str, str]]) -> bool:
         if op.lstrip("1") in (">", ">>", ">|") or op.startswith("&>") or op == ">&":
             return True
     return False
+
+
+def _stdout_moved(redirects: list[tuple[str, str]]) -> bool:
+    """Whether standard output goes anywhere else, /dev/null included."""
+    return _to_stdout_file([(op, "file" if target == "/dev/null" else target) for op, target in redirects])
 
 
 def _strip(words: list[str]) -> tuple[list[str], str | None, tuple[str, ...]]:
@@ -433,17 +446,23 @@ class CdReading:
         return taken
 
 
-def _unescaped(text: str) -> str:
-    """A text handed to another shell as that shell reads it: `"… \\$(id)"` runs `id` there (shlex keeps the
-    backslash that a double-quoted `\\$` loses)."""
-    return re.sub(r"\\([$`])", r"\1", text)
-
-
 def _reads_script(text: str) -> bool:
-    """Whether `text` is one shell that reads its commands from standard input (`bash -s`, `sudo bash`)."""
-    words = _strip(_words(text)[0])[0]
-    return bool(words) and os.path.basename(words[0]) in _SHELLS and (
-        "-s" in words or all(w.startswith(("-", "+")) and "c" not in w for w in words[1:]))
+    """Whether `text` runs a shell that reads its commands from standard input (`bash -s`, `cd x && sudo bash`)."""
+    for start, end, _sep in simple_commands(mask_inert(text)):
+        words = _strip(_words(text[start:end])[0])[0]
+        if not words or os.path.basename(words[0]) not in _SHELLS:
+            continue
+        args = iter(words[1:])
+        for w in args:
+            if not w.startswith(("-", "+")) or re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w):
+                break  # a script file, or its commands in the next word
+            if w == "-s":
+                return True
+            if re.fullmatch(r"[-+][A-Za-z]*[oO]", w):
+                next(args, None)  # the option's name (`-euo pipefail`)
+        else:
+            return True
+    return False
 
 
 def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
@@ -478,8 +497,9 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
         # A substitution runs first, in the directory its command runs in.
         for m in _PLACEHOLDER.finditer(text, start, end):
             if int(m.group(1)) == tag:
-                out += commands(substituted[int(m.group(2))], None if here == _UNKNOWN else here, remote, depth + 1,
-                                reading, envs[k])
+                out += [c._replace(captured=True) for c in commands(
+                    substituted[int(m.group(2))], None if here == _UNKNOWN else here, remote, depth + 1, reading,
+                    envs[k])]
         if not words:
             if sep == ")" and stack:
                 here, before = stack.pop()
@@ -510,13 +530,13 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
             run_dir = _resolve(here, moved) if moved else here
         else:
             run_dir = here
-        out.append(Cmd(words, redirects, run_dir, remote, pipe_to, envs[k]))
+        out.append(Cmd(words, redirects, run_dir, remote, pipe_to, envs[k], parsed[j][1]))
         # Texts this command hands to a shell.
         inner: list[tuple[str, bool]] = []
         if prog in _SHELLS:
             for i, w in enumerate(words[1:], 1):
                 if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w) and i + 1 < len(words):
-                    inner.append((_unescaped(words[i + 1]), remote))
+                    inner.append((words[i + 1], remote))
                     break
             else:
                 script = next((w for w in words[1:] if not w.startswith(("-", "+"))), None)
@@ -528,7 +548,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
             _forwards, _host, i = _ssh_options(words)
             rest = words[i:]
             if rest:
-                inner.append((_unescaped(" ".join(rest)), True))
+                inner.append((" ".join(rest), True))
             if not rest or _reads_script(" ".join(rest)):
                 inner += [(text[r.start:r.end], True) for r in heredocs if start <= r.anchor < end]
         elif prog == "eval":
@@ -540,9 +560,11 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
                 inner.append((shlex.join(words[k2 + 2:]), remote))
         for body, is_remote in inner:
             for c in commands(body, None if is_remote else run_dir, is_remote, depth + 1, reading, envs[k]):
-                # What it prints goes on to where the command that runs it sends its own output.
-                out.append(c if _to_stdout_file(c.redirects) else c._replace(
-                    pipe_to=c.pipe_to + pipe_to, redirects=c.redirects + redirects))
+                # What reaches its standard output goes where the command that runs it sends its own.
+                if not c.captured and not _stdout_moved(c.end):
+                    c = c._replace(pipe_to=c.pipe_to + pipe_to, end=c.end + parsed[j][1],
+                                   redirects=c.redirects + ([] if c.pipe_to or pipe_to else redirects))
+                out.append(c)
         if sep == ")" and stack:
             here, before = stack.pop()
     return out
@@ -1074,30 +1096,41 @@ def _values(args: list[str], short: str, long: str) -> list[str]:
     return out
 
 
-def _shown(cmd: Cmd) -> bool:
-    """Whether the command's output is read, not written to a file or thrown away."""
-    return not _to_stdout_file([(op, "f" if target == "/dev/null" else target) for op, target in cmd.redirects])
-
-
 def _next(cmd: Cmd) -> tuple[str, list[str]]:
     """The program the output is piped to, and its arguments."""
     return (os.path.basename(cmd.pipe_to[0][0]), cmd.pipe_to[0][1:]) if cmd.pipe_to else ("", [])
 
 
 def _counts_only(cmd: Cmd) -> bool:
-    """Whether the pipeline ends in a number or an exit code (`… | grep -c X`)."""
+    """Whether the pipeline ends in a number or an exit code (`… | grep -c X`) or a hash."""
     prog, args = (os.path.basename(cmd.pipe_to[-1][0]), cmd.pipe_to[-1][1:]) if cmd.pipe_to else ("", [])
-    return prog == "wc" or prog in ("grep", "egrep", "rg") and any(
+    return prog in ("wc", "sha256sum", "md5sum", "cksum") or prog in ("grep", "egrep", "rg") and any(
         a in ("--quiet", "--count") or re.fullmatch(r"-[A-Za-z]*[qc][A-Za-z]*", a) for a in args)
 
 
-def _picks_lines(cmd: Cmd) -> bool:
-    """Whether the next command keeps named lines (`grep '^PORT='`, `sed -n …p`) or names only (`cut -d= -f1`,
-    `sed 's/=.*//'`)."""
-    prog, args = _next(cmd)
+def _picks_lines(stage: list[str]) -> bool:
+    """Whether a command keeps named lines (`grep '^PORT='`, `sed -n …p`, `awk '$1=="PORT"'`) or names only
+    (`cut -d= -f1`, `sed 's/=.*//'`)."""
+    prog, args = os.path.basename(stage[0]), stage[1:]
     if prog in ("grep", "egrep", "rg"):
         return not any(a == "--invert-match" or re.fullmatch(r"-[A-Za-z]*v[A-Za-z]*", a) for a in args)
-    return prog == "sed" and ("-n" in args or "s/=.*//" in args) or prog == "cut" and "-d=" in args and "-f1" in args
+    return prog == "sed" and ("-n" in args or "s/=.*//" in args) or prog == "cut" and "-d=" in args and "-f1" in args \
+        or prog in ("awk", "gawk") and any("==" in a for a in args)
+
+
+def _splits_lines(stage: list[str]) -> bool:
+    prog = os.path.basename(stage[0])
+    return prog == "tr" or prog == "jq" and any(a.endswith(".[]") for a in stage[1:])
+
+
+def _prints_whole(cmd: Cmd) -> bool:
+    """Whether what reads a rendered compose file prints a service of it whole."""
+    prog, args = _next(cmd)
+    if prog in ("jq", "yq"):
+        return any(re.fullmatch(r"\.|(?:.*\|\s*)?\.services(?:\.[\w-]+|\[[^\]]*\])?|.*\.environment", a)
+                   for a in args)
+    return prog in _SHOWS_ALL or _PYTHON.match(prog) is not None and "json.tool" in args or \
+        prog in ("grep", "egrep", "rg") and not _picks_lines(cmd.pipe_to[0])
 
 
 def _picks_matches(cmd: Cmd) -> bool:
@@ -1133,7 +1166,8 @@ def docker_print_rule(cmd: Cmd) -> str | None:
     """A docker command that prints a container's environment or commands whole, where a password can stand."""
     w = cmd.words
     prog = os.path.basename(w[0])
-    if prog not in ("docker", "docker-compose") or _help(w) or not _shown(cmd) or _counts_only(cmd):
+    if prog not in ("docker", "docker-compose") or _help(w) or _stdout_moved(cmd.redirects) or _stdout_moved(cmd.end) or \
+            _counts_only(cmd):
         return None
     rest = ["compose", *w[1:]] if prog == "docker-compose" else _after_options(w[1:], _DOCKER_TAKES)
     if rest[:1] == ["compose"]:
@@ -1149,9 +1183,9 @@ def docker_print_rule(cmd: Cmd) -> str | None:
 
 def _compose_config(cmd: Cmd, args: list[str]) -> str | None:
     names_only = any(a.split("=", 1)[0] in _COMPOSE_NAMES_ONLY for a in args)
-    prog, given = _next(cmd)
-    whole = prog in _SHOWS_ALL or prog == "jq" and "." in given or prog in ("grep", "egrep", "rg") and not _picks_lines(cmd)
-    if names_only or prog and not whole:
+    if "--environment" in args and any(map(_picks_lines, cmd.pipe_to)):
+        return None
+    if names_only or cmd.pipe_to and not _prints_whole(cmd):
         return None  # a reader such as `jq '.services.x.image'` picks what it prints
     return ("`docker compose config` prints every value it fills in, secrets included. Use `docker compose config "
             "--no-interpolate`, or for one value `docker compose config --format json | jq '.services.<name>.image'`")
@@ -1179,10 +1213,12 @@ def _inspect(cmd: Cmd, args: list[str], kind: str) -> str | None:
     if not formats:
         what = "`docker inspect` without `--format`"
     else:
-        field = _unnamed_field(formats[-1])
-        by_line = field and ".Config.Env" in field and "json" not in formats[-1] and \
-            re.search(r"println|\\n", formats[-1])
-        if not field or by_line and _picks_lines(cmd) or _picks_matches(cmd):
+        # `{{range .Config.Env}}{{if eq … "PORT"}}` picks one value itself.
+        field = _unnamed_field(re.sub(r"range\s+\.Config\.Env\s*-?\}\}\s*(?=\{\{-?\s*if\b)", "range .Mounts}}",
+                                      formats[-1]))
+        by_line = field and ".Config.Env" in field and (re.search(r"println|\\n", formats[-1]) or any(
+            map(_splits_lines, cmd.pipe_to)))
+        if not field or by_line and any(map(_picks_lines, cmd.pipe_to)) or _picks_matches(cmd):
             return None
         what = f"`{field}` in this `docker inspect`"
     return (f"{what} prints a container's environment, command or health check, passwords in it included. Name the "
