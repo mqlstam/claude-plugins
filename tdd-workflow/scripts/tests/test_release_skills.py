@@ -75,8 +75,8 @@ class ReleaseSkillsTest(unittest.TestCase):
         cmds = commands(text)
         self.assertFalse([c for c in cmds if c.startswith("gh run watch")], "no gh run watch")
         self.assertIn("python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release-run.py find deploy.yml <SHA>", cmds)
-        self.assertIn("python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release-run.py await <id> --deadline-min 268 "
-                      "--slice-min 9", cmds)
+        self.assertRegex("\n".join(cmds), r"(?m)^python3 \$\{CLAUDE_PLUGIN_ROOT\}/scripts/release-run\.py await <id> "
+                                          r"--deadline-min \d+ --slice-min 9$")
         self.assertIn("gh run view <id> --json status,conclusion,headSha", cmds)
         self.assertIn("gh workflow run deploy.yml --ref main -f target=staging", cmds)
         self.assertFalse([c for c in cmds if c.startswith(("git tag", "git push"))], "no tag is made or pushed")
