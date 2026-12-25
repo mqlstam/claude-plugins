@@ -105,7 +105,8 @@ On a first round, work through the whole change, not until the first findings. O
 follow-up round, review the delta you are given, the earlier findings and the
 contracts the delta touches; earlier coverage stands for what did not change. Confirm a suspicion before
 you report it. Read the code that would prevent it. When a narrow command settles the
-question, run it: one test file, a grep, a query against the worktree's running stack.
+question, run it: one test file, a grep, a query against the worktree's running stack. A
+test runs only where the review tree is checked out; elsewhere it tests other code.
 Do not run the whole suite; the parent does that.
 
 ## What to report

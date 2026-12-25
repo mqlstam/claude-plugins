@@ -293,7 +293,7 @@ class ForcedWorktreeRemovalTest(Checkouts):
         open(note, "w").close()
         self.assertIn("`note.md`", self.refused(remove, word="1 uncommitted or untracked"))
         git("stash", "push", "-q", "-u", cwd=clone)
-        self.refused(remove, word="1 stash")
+        self.assertNotIn("only its tags", self.refused(remove, word="1 stash"))  # named once
         git("stash", "drop", "-q", cwd=clone)
         self.allowed(remove)
 

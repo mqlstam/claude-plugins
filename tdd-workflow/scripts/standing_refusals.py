@@ -859,7 +859,8 @@ def _only_in_clone(root: str, deadline: float) -> list[str]:
             held.append(f"{linked} linked worktree(s) (`git worktree list`)")
         if (n := git("rev-list", "--count", "HEAD", "--branches", "--not", "--remotes")) != "0":
             held.append(f"{n} commit(s) of its HEAD or branches that no remote branch of it has")
-        if (n := git("rev-list", "--count", "--all", "--not", "HEAD", "--branches", "--remotes")) != "0":
+        if (n := git("rev-list", "--count", "--exclude=refs/stash", "--all", "--not", "HEAD", "--branches",
+                     "--remotes")) != "0":
             held.append(f"{n} commit(s) that only its tags or other refs name (for tags the remote has too, `git fetch origin "
                         f"'refs/tags/*:refs/remotes/origin/tags/*'` there shows that)")
     except (OSError, subprocess.SubprocessError) as exc:

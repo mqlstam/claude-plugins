@@ -102,7 +102,8 @@ carries on, and the summary names each flow NOT RUN with that reason.
   `review-end` then names that reader itself.
   It fixes the contents under review as a git tree (untracked files included) and
   prints its id, the tree, the base and the `review-end` command with the script's
-  absolute path. Put that whole output in the brief. It and `review-end` answer `busy`
+  absolute path. Put that whole output in the brief. For a commit, add `--commit <SHA>`:
+  without it, `review-start` fixes the working files, uncommitted ones included. It and `review-end` answer `busy`
   (exit 9) while another command of this clone holds its lock: run the same command again
   when that one has ended. The reviewer reads the tree and
   ends the review itself; the VERIFY verdict is made only from its receipt (on
@@ -133,9 +134,13 @@ carries on, and the summary names each flow NOT RUN with that reason.
   }
   ```
 
-  `isolation: "shared"` because the reviewer must see uncommitted work. Add a
-  `clientRequestId` unique to this attempt (T3 keys a task by it: a second reader in the
-  same round gets a new one) and a title such as
+  `isolation: "shared"`: a reader gets a checkout of its own only when it has to run
+  something in it. Otherwise it reads the review tree with `git show` and `git diff` from
+  a checkout that is already there, whatever that has checked out, and changes nothing in
+  it. The commit is in that clone (`origin-commit.py --commit <SHA>` fetches it by its id),
+  and `review-start`, `review-end` and `publish` run in the same clone, from any worktree
+  of it. Add a `clientRequestId` unique to this attempt (T3 keys a task by it: a second
+  reader in the same round gets a new one) and a title such as
   `VERIFY review <slice> r1`. The task text is the body of
   `${CLAUDE_PLUGIN_ROOT}/agents/correctness-reviewer.md` without its frontmatter,
   followed by the review request and the review context. The provider and model given to
@@ -145,6 +150,10 @@ carries on, and the summary names each flow NOT RUN with that reason.
   question about the change, defects with a concrete failure scenario on a path a real
   caller reaches; never ask it to break, attack or exploit the change. Keep the
   returned `taskId`.
+  - **A reader on another machine** gets a new checkout from every `delegate_task`, also
+    with `isolation: "shared"`. Where a finished reader stands there that did not write the
+    change, on the model and effort of this review, send it the brief with `t3_thread_send`
+    and `freshContext: true`: a fresh read without a new checkout.
   - **A reader that cannot run** (the task fails to start, or ends at once for a
     reason of its account or provider: a usage limit, a quota, a disabled provider)
     is started again once under a new `clientRequestId`, on another provider instance
