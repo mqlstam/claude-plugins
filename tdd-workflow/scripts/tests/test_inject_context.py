@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -45,12 +46,29 @@ class InjectContextTest(unittest.TestCase):
         bash_commands = [h["command"] for entry in hooks["PreToolUse"]
                          if "Bash" in entry.get("matcher", "") for h in entry["hooks"]]
         self.assertTrue(any("bash-shape-guard.py" in c for c in bash_commands))
-        # 2026-12-12: no fetch at session start, no per-edit marker hook.
+        # 2026-12-12: no fetch at session start.
         self.assertEqual([h["command"] for entry in hooks["SessionStart"] for h in entry["hooks"]
                           if "inject-context.py" not in h["command"]], [])
-        self.assertNotIn("PostToolUse", hooks)
         for entry in hooks["SubagentStart"]:
             self.assertNotIn("matcher", entry, "every subagent type gets the text")
+
+    def test_the_hook_after_a_call_never_fails_it(self):
+        # It runs a script of another repository (Endoxia slice 1942) after every Bash call and Write.
+        # Exit 2, bash's own for a syntax error, would reach the agent as an error of its call.
+        with open(os.path.join(ROOT, "hooks", "hooks.json"), encoding="utf-8") as fh:
+            hooks = json.load(fh)["hooks"]
+        with tempfile.TemporaryDirectory() as home:
+            script = os.path.join(home, ".cache/endoxia/sweep-checkout/scripts/scratch-mark-hook.sh")
+            os.makedirs(os.path.dirname(script))
+            for text in (None, "if then", "cat; exit 2"):
+                if text:
+                    with open(script, "w", encoding="utf-8") as fh:
+                        fh.write(text)
+                for event in ("PostToolUse", "PostToolUseFailure"):
+                    command = hooks[event][0]["hooks"][0]["command"]
+                    out = subprocess.run(command, shell=True, input="{}", capture_output=True, text=True,
+                                         env={**os.environ, "HOME": home})
+                    self.assertEqual((out.returncode, out.stdout), (0, "{}" if text and "cat" in text else ""), text)
 
 
 if __name__ == "__main__":

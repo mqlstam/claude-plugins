@@ -73,6 +73,30 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash -c 'f=\"$HOME/.cache/endoxia/sweep-checkout/scripts/scratch-mark-hook.sh\"; [ ! -f \"$f\" ] || bash \"$f\" || :'",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash -c 'f=\"$HOME/.cache/endoxia/sweep-checkout/scripts/scratch-mark-hook.sh\"; [ ! -f \"$f\" ] || bash \"$f\" || :'",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

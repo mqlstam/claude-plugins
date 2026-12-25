@@ -3422,7 +3422,7 @@ REVIEWER_AGENT = "correctness-reviewer"
 # What may stand around `review-end`: a `cd` to a literal directory before it (it is run in
 # the clone that holds the review), its output into a file after it, and `; echo exit=$?`
 # last. That ending makes the call itself exit 0, and nothing reads that status: `publish` and
-# `withdraw` read the receipt `review-end` wrote, and the plugin has no hook after a call. A pipe
+# `withdraw` read the receipt `review-end` wrote, and no hook of the plugin judges it after the call. A pipe
 # would print the filter's status as the review's, and any other command would run on whatever
 # it answered. A blank starts every redirect: without it `>a2>a2` reads two ways at each `2`,
 # and the time to refuse a line of them doubles with each, past the hook's own deadline.
