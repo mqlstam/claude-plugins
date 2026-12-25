@@ -169,7 +169,7 @@ def prints_no_value(stage: list[str]) -> bool:
         # `s/=.*//`, `s/=.*/=…/`: the value is gone whole, nothing of it put back.
         # `s/^\(PORT\|HOST\)=.*/\1/p` puts back the name alone.
         return any(re.fullmatch(r"s(.)\^\\?\((?:\[\^=\]|[^=])*\\?\)=\.\*\$?\1\\1\1p?", a) for a in args) or any(
-            re.fullmatch(r"(?:/[^/]*/)?s(.)\\?\(?=\.\*\$?\\?\)?\1[^&\\]*\1g?", a) for a in args)
+            re.fullmatch(r"(?:/[^/]*/)?s(.)\\?\(?=\.\*\$?\\?\)?\1[^&\\]*\1[gp]*", a) for a in args)
     if prog in ("awk", "gawk", "mawk"):
         return ("-F=" in args or "-F =" in joined) and any(re.fullmatch(r"\s*(?:/[^/]*/)?\s*\{\s*print \$1\s*;?\s*\}\s*", a) for a in args)
     return False

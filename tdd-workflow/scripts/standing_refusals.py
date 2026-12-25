@@ -509,9 +509,20 @@ def _uncalled(text: str, programs: list[str]) -> list[tuple[int, int]]:
         while i < len(text) and depth:
             depth += {"{": 1, "}": -1}.get(text[i], 0)
             i += 1
-        if programs.count(m.group(1)) <= 1:  # its definition reads as one
+        shown = re.search(r"\b(?:echo|printf)\b[^\n;|&]*\$SUB\d+x\d+:" + re.escape(m.group(1)) + r"\b", text)
+        if programs.count(m.group(1)) <= 1 and not shown:  # its definition reads as one
             spans.append((m.start(), i))
     return spans
+
+
+def _echoes_lines(out: list[Cmd], loop: int) -> bool:
+    """Whether the `while read … line; do …; done` whose body starts at `out[loop]` prints the last variable it reads."""
+    read = out[loop - 1].words if 0 < loop <= len(out) else []
+    if not read or read[0] != "read":
+        return False
+    line = re.compile(r"\$\{?" + re.escape(read[-1]) + r"\b")
+    return any(c.words[0] in ("echo", "printf") and any(map(line.search, c.words)) and not _stdout_moved(c.redirects)
+               for c in out[loop:])
 
 
 _SCRIPT_MAX_BYTES = 64 * 1024  # an agent's own script is a few KB; a larger one is a tool or data, and slow to read
@@ -583,12 +594,14 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
     here, before = cwd, cwd
     stack: list[tuple[str | None, str | None, int, bool]] = []
     blocks: list[int] = []  # where in `out` each open `{`, `do` and `if` starts
+    loop, closed_at, reader = 0, -2, ""  # the last closed block and `(…)`, and what reads the open `<(…)`
     there = ""  # where a `cd` moved it, on the host it runs on
     bodies = _uncalled(text, [w[0] for w, *_rest in parsed if w])
 
     def regroup(first: int, k: int, own: list[tuple[str, str]]) -> None:
         """A group's own redirection and pipe (`{ …; } > f`, `(…) | sort`) hold for each command in it."""
         after = _pipeline(parsed, k)
+        own = [(op, target) for op, target in own if ">" in op]  # its input is read by whichever command asks first
         if after[0] or own or after[1]:
             for i, c in enumerate(out[first:], first):
                 if not c.captured and not _stdout_moved(c.end):
@@ -596,6 +609,8 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
                         [] if c.pipe_to or after[0] else own))
 
     def closed(group, k: int) -> tuple[str | None, str | None]:
+        nonlocal closed_at
+        closed_at = k
         if k + 1 < len(parsed) and not parsed[k + 1][0]:
             regroup(group[2], k + 1, parsed[k + 1][1])
         if group[3]:
@@ -605,21 +620,26 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
     for k, (words, redirects, moved, start, end, sep) in enumerate(parsed):
         if k and parsed[k - 1][5] == "(":
             # `source <(…)`, `done < <(…)`: what is in it is read, not printed, unless a printer reads it.
-            reader = os.path.basename(parsed[k - 1][0][0]) if parsed[k - 1][0] else ""
-            stack.append((here, before, len(out), text[:start].endswith("<(") and reader not in env_reads._READERS))
+            if parsed[k - 1][0]:
+                reader = os.path.basename(parsed[k - 1][0][0])
+            elif opened[k - 1] or closed_at != k - 2:  # else a second `<(…)` of the same command
+                reader = "echo" if text[:start].endswith("<(") and _echoes_lines(out, loop) else ""
+            stack.append((here, before, len(out), text[:start].endswith("<(") and reader not in {"echo", *env_reads._READERS}))
         pipe_to, last_end, j = _pipeline(parsed, k)
         for w in opened[k]:
             if w in ("{", "do", "if"):
                 blocks.append(len(out))
             elif blocks:
-                regroup(blocks.pop(), k, redirects)
+                loop = blocks.pop()
+                regroup(loop, k, redirects)
         line = 1 + bisect.bisect_left(breaks, start)
         # A substitution runs first, in the directory its command runs in.
         for m in _PLACEHOLDER.finditer(text, start, end):
             if int(m.group(1)) == tag:
-                out += [c._replace(captured=not (words and os.path.basename(words[0]) in ("echo", "printf")
-                                                 and not _stdout_moved(redirects)) or c.captured,
-                                   line=line, pipe_to=c.pipe_to + pipe_to) for c in commands(
+                # `echo "$(…)"` prints it, into its own pipe; any other command uses it.
+                shown = bool(words) and os.path.basename(words[0]) in ("echo", "printf") and not _stdout_moved(redirects)
+                out += [c._replace(captured=c.captured or not shown, line=line,
+                                   pipe_to=c.pipe_to + (pipe_to if shown else [])) for c in commands(
                     substituted[int(m.group(2))], None if here == _UNKNOWN else here, remote, depth + 1, reading,
                     envs[k])]
         if not words:
