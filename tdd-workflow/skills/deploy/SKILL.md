@@ -176,27 +176,27 @@ Before joining or dispatching, read the newest health status for this exact SHA:
 
 7. **The verdict, in this turn.** Run in the foreground, with the Bash tool's
    `timeout` at 600000 (its maximum):
-   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release-run.py await <id> --deadline-min 667 --slice-min 9`
+   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release-run.py await <id> --deadline-min 677 --slice-min 9`
    Exit 6 (`release_run_still_running`) means the slice ended and the run goes
    on: say in one line "run `<id>` is `<status>`, still watching" and run the
    same command again. No `sleep`, no run watch, and no end of the turn between
    slices. When another deploy run is `in_progress` ahead of `<id>`
    (step 3 listed one, or `<id>` is not `in_progress` itself), `<id>` starts
    only when that run ends, and the run ahead is a dispatch whose target may be
-   `both`: use `--deadline-min 2481`. So may the target of a run you joined: the same.
+   `both`: use `--deadline-min 2511`. So may the target of a run you joined: the same.
 
    The deadline counts from the run's own start (GitHub's `run_started_at`), so
-   every slice measures against the same bound. The 667 minutes: the longest
-   chain of job `timeout-minutes` from the dispatch to the run's end is 652
-   (deploy.yml: `changes` 16, the largest image build 51, `release-manifest` 11,
-   `cve-waivers` 11; then release.yml for staging, 550: `verify-images` 16, `deploy`
-   472, `verify` 16, `owed-restarts` 46; then `mark-staging` 13), plus 15 minutes for
+   every slice measures against the same bound. The 677 minutes: the longest
+   chain of job `timeout-minutes` from the dispatch to the run's end is 662
+   (deploy.yml: `cve-baseline` 21, the largest image build 51, `release-manifest` 11,
+   `cve-waivers` 11; then release.yml for staging, 555: `verify-images` 16, `deploy`
+   477, `verify` 16, `owed-restarts` 46; then `mark-staging` 13), plus 15 minutes for
    runners to pick the jobs up (a placeholder: GitHub does not bound queueing). A
    green deploy takes about an hour; the bound is what every job may use before
-   GitHub stops it. A run ahead holds this one for its whole chain, at most 1,814
-   with `target=both` and a standby box: 1,814 + 667 = 2,481. With more than one run
+   GitHub stops it. A run ahead holds this one for its whole chain, at most 1,834
+   with `target=both` and a standby box: 1,834 + 677 = 2,511. With more than one run
    ahead even that can pass; the NOT CONCLUDED line below covers it. Derived from
-   Endoxia #5130, #5503 and #5773 (slice 1893). With `for_production` use 720, and 2534 behind
+   Endoxia #5130, #5503, #5773, #5616 and #5806. With `for_production` use 730, and 2564 behind
    another run: after staging the probe (58) and the record (8) take the place of
    `mark-staging` as the longest path;
    re-derive when a timeout or concurrency group in either workflow changes. A
