@@ -73,6 +73,11 @@ NOT_STAGING_ONLY = (
     "gh workflow run deploy.yml --ref main -f target=both -f for_production=true",
     "gh workflow run deploy.yml --ref some-branch -f target=staging -f for_production=true",
     STAGING + " -f accept_off='a b'",
+    # A prepare writes to production's boxes (Endoxia #5706): the approval of a release there.
+    "gh workflow run deploy.yml --ref main -f target=production -f mode=prepare",
+    "gh workflow run deploy.yml --ref hotfix/x -f target=production -f mode=prepare",
+    "gh workflow run promote.yml -f sha=abc -f mode=prepare",
+    STAGING + " -f mode=prepare",
 )
 # A value in quotes is read as bash passes it on: a list of names is a staging dispatch,
 # and what is no such list needs the approval of a promotion.
