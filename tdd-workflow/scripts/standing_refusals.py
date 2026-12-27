@@ -456,10 +456,12 @@ MIXED_CDS = 4
 
 class CdReading:
     """Which `cd`s a reading takes physically (`cd -P`, `set -P`): bit i of `mask` for the
-    i-th cd met, nested readings included. `seen` counts the cds met."""
+    i-th cd met, nested readings included. `seen` counts the cds met, `missing` says that
+    one named a directory that is not there. With `fails` such a cd fails, as it does in
+    the shell: the commands after it run where the shell already was."""
 
-    def __init__(self, mask: int = 0):
-        self.mask, self.seen = mask, 0
+    def __init__(self, mask: int = 0, fails: bool = False):
+        self.mask, self.seen, self.fails, self.missing = mask, 0, fails, False
         self.scripts: list[Script] = []
 
     def physical(self) -> bool:
@@ -535,6 +537,48 @@ def _script_text(path: str, cwd: str | None, written: dict[str, str]) -> str | N
         return f.read()
 
 
+class _FailedCd:
+    """What still runs after a `cd` that failed. `cd x && a; b` skips a and runs b, `cd x ||
+    exit; b` runs nothing more. A level is the number of groups and blocks open around a command."""
+
+    def __init__(self):
+        self.errexit = False
+        self.cut: int | None = None  # the level of an `&&` chain that stopped
+        self.branch: int | None = None  # the level of a `|| …` that is running
+        self.gone: int | None = None  # the subshells open where the shell left
+
+    def skips(self, before: str, level: int, subshells: int) -> bool:
+        """Whether the command after the separator `before` does not run."""
+        if self.gone is not None and subshells < self.gone:
+            self.gone = None  # only the subshell left
+        if self.gone is not None:
+            return True
+        ends = before in (";", "\n", "&")
+        if self.branch is not None and (level < self.branch or level == self.branch and ends):
+            self.branch = None
+        if self.cut is not None:
+            if level < self.cut:
+                self.cut = level  # `(cd x && a) && b`: the group failed with it
+            elif level == self.cut and (ends or before == "||"):
+                self.cut = None
+        return self.cut is not None
+
+    def met(self, after: str, level: int, subshells: int) -> None:
+        """A cd failed, with the separator `after` behind it."""
+        if after == "&&":
+            self.cut = level
+        elif after == "||":
+            self.branch = level
+        elif self.errexit:
+            self.gone = subshells
+
+    def ran(self, words: list[str], subshells: int) -> None:
+        if words[0] == "set" and any(re.fullmatch(r"-[a-z]*e[a-z]*|errexit", w) for w in words[1:]):
+            self.errexit = True
+        elif self.branch is not None and words[0] in ("exit", "return", "continue", "break"):
+            self.gone = subshells
+
+
 def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
              reading: CdReading | None = None, env: tuple[str, ...] = ()) -> list[Cmd]:
     """Every simple command `text` runs, in order, with the directory it runs in, each `cd`
@@ -552,6 +596,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
     parsed: list[tuple[list[str], list[tuple[str, str]], str | None, int, int, str]] = []
     envs: list[tuple[str, ...]] = []
     sudos: list[bool] = []
+    tested: list[bool] = []  # an `if`, `while` or `!` reads how it ended
     opened: list[list[str]] = []  # the words that open or close a block before each command
     written: dict[str, str] = {}  # the files this text writes with a heredoc
     for start, end, sep in segs:
@@ -564,6 +609,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
         elif not words and before_it[-1:] != [] and "xargs" in before_it:
             words = typed[before_it.index("xargs"):]  # run without a command it prints what it reads
         sudos.append("sudo" in before_it)
+        tested.append(bool({"if", "elif", "while", "until", "!"} & set(typed[:len(typed) - len(words)])))
         opened.append([w for w in itertools.takewhile(lambda w: w in _CONTROL, typed) if w in _BLOCKS])
         parsed.append((words, redirects, moved, start, end, sep))
         if words and os.path.basename(words[0]) in ("cat", "tee"):
@@ -586,6 +632,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
     closed_at, reader = -2, ""  # the last closed `(…)`, and what reads the open `<(…)`
     there = ""  # where a `cd` moved it, on the host it runs on
     bodies = _uncalled(text, [w[0] for w, *_rest in parsed if w])
+    failed = _FailedCd()
 
     def regroup(first: int, k: int, own: list[tuple[str, str]]) -> None:
         """A group's own redirection and pipe (`{ …; } > f`, `(…) | sort`) hold for each command in it."""
@@ -615,11 +662,16 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
                 reader = ""
             stack.append((here, before, len(out), text[:start].endswith("<(") and reader not in env_reads._READERS))
         pipe_to, last_end, j = _pipeline(parsed, k)
+        skipped = reading.fails and k and failed.skips(parsed[k - 1][5], len(stack) + len(blocks), len(stack))
         for w in opened[k]:
             if w in ("{", "do", "if"):
                 blocks.append(len(out))
             elif blocks:
                 regroup(blocks.pop(), k, redirects)
+        if skipped:
+            if sep == ")" and stack:
+                here, before = closed(stack.pop(), k)
+            continue
         line = 1 + bisect.bisect_left(breaks, start)
         # A substitution runs first, in the directory its command runs in.
         for m in _PLACEHOLDER.finditer(text, start, end):
@@ -637,6 +689,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
         if words == ["env"] and (parsed[j][5] == ")" and not stack or text[:start].endswith("=(")):
             continue  # a pattern of a `case` (`env | */env)`) or a list's first word (`RUN=(env A=1)`), no command
         prog = os.path.basename(words[0])
+        failed.ran(words, len(stack))
         if prog in ("cd", "pushd") and not remote:
             if sep not in ("|", "|&", "&") and not (k and parsed[k - 1][5] in ("|", "|&")):
                 flags = list(itertools.takewhile(lambda w: w.startswith("-") and w not in ("-", "--"), words[1:]))
@@ -645,8 +698,13 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
                 target = rest[0] if rest else "~"
                 physical = reading.physical()
                 new = before if target == "-" else _resolve(here, target, logical=not physical)
-                # A physical `cd` leaves the shell in the link's target, so later `..` start there.
-                here, before = (_canon(new) if new and new != _UNKNOWN and physical else new) or _UNKNOWN, here
+                missing = bool(new) and new != _UNKNOWN and not tested[k] and not os.path.isdir(new)
+                reading.missing = reading.missing or missing
+                if missing and reading.fails:
+                    failed.met(sep, len(stack) + len(blocks), len(stack))
+                else:
+                    # A physical `cd` leaves the shell in the link's target, so later `..` start there.
+                    here, before = (_canon(new) if new and new != _UNKNOWN and physical else new) or _UNKNOWN, here
             if sep == ")" and stack:
                 here, before = closed(stack.pop(), k)
             continue
@@ -1430,12 +1488,17 @@ def refusal(command: str, cwd: str | None, resolver: Resolver | None = None) -> 
     readings += [commands(command, cwd, reading=CdReading(mask)) for mask in range(1, 2 ** mixed)]
     if first.seen > mixed:
         readings.append(commands(command, cwd, reading=CdReading(-1)))
-    for cmd in itertools.chain.from_iterable(readings):
+    # A cd to a directory that is not there now fails, unless the command makes it first:
+    # what then still runs, runs where the shell already was.
+    stayed = [commands(command, cwd, reading=CdReading(mask, fails=True)) for mask in (0, -1)] if first.missing else []
+    for cmd, stays in itertools.chain(((c, False) for r in readings for c in r), ((c, True) for r in stayed for c in r)):
         if cmd.container:
             continue
         why = git_rule(cmd, resolver, session) or worktree_rm_rule(cmd, resolver)
         if why:
-            return why
+            return why + (". This command first changes to a directory that does not exist now. When that `cd` "
+                          "fails, the rest runs in the directory the shell is already in: join them with "
+                          "`cd <directory> && …`, so that nothing runs when it fails") * stays
         if session_guarded:
             for rule in SESSION_RULES:
                 why = rule(cmd)

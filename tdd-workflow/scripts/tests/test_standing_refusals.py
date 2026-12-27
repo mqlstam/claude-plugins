@@ -96,6 +96,24 @@ class PrimaryCheckoutTest(Checkouts):
             self.allowed(command)
         self.allowed("git fetch origin main:refs/remotes/origin/main", cwd=self.clone)
 
+    def test_after_a_cd_that_fails_the_command_is_judged_where_the_shell_stayed(self):
+        # 2026-12-27: the worktree had been swept, and the switch moved the primary checkout.
+        gone = os.path.join(self.tmp, "home", ".t3", "worktrees", "Endoxia", "swept")
+        for command in (f"cd {gone}; M=$(git rev-parse main | head -1); git status -sb | head -4; git switch -q -c feat/x $M && git log -1",
+                        f"cd {gone}\ngit switch -c feat/x", f"cd {gone} && git status; git switch -c feat/x",
+                        f"cd {gone} || echo none; git switch -c feat/x", f"cd {gone} || git switch -c feat/x",
+                        f"(cd {gone}; git switch -c feat/x)", f"cd {gone} && {{ git status; git log; }}; git switch -c feat/x",
+                        f"(cd {gone} || exit 1; git status); git switch -c feat/x", f"bash -c 'cd {gone}; git switch -c feat/x'"):
+            self.refused(command, cwd=self.primary, word="git switch")
+        self.refused(f"cd {gone}; git switch -c feat/x", cwd=self.primary, word="does not exist now")
+        for command in (f"cd {gone} && git switch -c feat/x", f"cd {gone} && git fetch && git switch -c feat/x && git log",
+                        f"cd {gone} && {{ git fetch; git switch -c feat/x; }}", f"cd {gone} && (git fetch; git switch -c feat/x)",
+                        f"cd {gone} || exit 1; git switch -c feat/x", f"cd {gone} || {{ echo none; exit 1; }}\ngit switch -c feat/x",
+                        f"set -euo pipefail\ncd {gone}\ngit switch -c feat/x", f"if cd {gone}; then git switch -c feat/x; fi",
+                        f"cd {self.lane}; git switch -c feat/x", f"git worktree add {gone} && cd {gone} && git switch -c feat/x"):
+            self.allowed(command, cwd=self.primary)
+        self.allowed(f"cd {gone}; git switch -c feat/x", cwd=self.lane)
+
     def test_the_checkouts_are_read_from_git_files(self):
         r = sr.Resolver(GUARDED)
         lane, own, clone, primary = (r.checkout(p) for p in (self.lane, self.own, self.clone, self.primary))
