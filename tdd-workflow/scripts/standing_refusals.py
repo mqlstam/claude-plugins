@@ -57,6 +57,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import time
 from typing import NamedTuple
@@ -200,6 +201,7 @@ class Cmd(NamedTuple):
     script: str = ""  # the code a `node -e` in a container runs
     around: str = ""  # the whole text run in that container
     at: str = ""  # the directory a `cd` in the command moved it to, on the host it runs on
+    argument: bool = False  # the words after a script (`bash x.sh <words>`): perhaps a command, perhaps its data
     word_of: tuple[str, ...] = ()  # the command whose word it prints, as the `cat` in `ssh box "$(cat f)"`
 
 
@@ -731,6 +733,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
         ran: list[tuple[str, bool]] = []  # the script files it runs, and whether on another host
         # Texts this command hands to a shell.
         inner: list[tuple[str, bool]] = []
+        handed = None  # the one that is the words after a script
         if prog in _SHELLS:
             for i, w in enumerate(words[1:], 1):
                 if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w) and i + 1 < len(words):
@@ -744,7 +747,8 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
                 else:
                     ran.append((script, remote))
                 if script and len(words) > words.index(script) + 1:  # `bash scripts/wt.sh <command>`
-                    inner.append((shlex.join(words[words.index(script) + 1:]), remote))
+                    handed = shlex.join(words[words.index(script) + 1:])
+                    inner.append((handed, remote))
         elif prog in ("source", ".") and len(words) > 1 and not env_reads.is_env_file(words[1]) or (
                 "/" in words[0] and words[0].endswith(".sh")):
             ran.append((words[1] if prog in ("source", ".") else words[0], remote))
@@ -783,12 +787,13 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
                         end=c.end + ([] if moved_on else parsed[j][1]),
                         redirects=c.redirects + ([] if c.pipe_to or pipe_to else redirects)))
         for body, is_remote in inner:
-            for c in commands(body, None if is_remote else run_dir, is_remote, depth + 1, reading, envs[k]):
+            for n, c in enumerate(commands(body, None if is_remote else run_dir, is_remote, depth + 1, reading, envs[k])):
                 # What reaches its standard output goes where the command that runs it sends its own.
                 if not c.captured and not _stdout_moved(c.end):
                     c = c._replace(pipe_to=c.pipe_to + pipe_to, end=c.end + parsed[j][1],
                                    redirects=c.redirects + ([] if c.pipe_to or pipe_to else redirects))
                 out.append(c._replace(line=line, host=c.host or host, at=c.at or there,
+                                      argument=c.argument or not n and body is handed,
                                       captured=c.captured or this.captured,
                                       sudo=c.sudo or sudos[k] or elevated and body in stdin))
         if sep == ")" and stack:
@@ -1534,32 +1539,45 @@ def shared_tmp_rule(cmd: Cmd) -> str | None:
 
 _INTERPRETERS = re.compile(r"^(?:python[\d.]*|node|tsx|bun|deno|(?:ba|z|da|k)?sh)$")
 _RUNNERS = {"pnpm", "npx", "uv", "uvx", "corepack"}
-# The options of the interpreters that take the next word as their value, and those after which no file is run.
-_RUN_TAKES = {"-o", "-O", "+o", "+O", "--rcfile", "--init-file", "-X", "-W", "-r", "--require", "--import", "--loader",
-              "--experimental-loader", "-C", "--conditions", "--env-file", "--tsconfig"}
-_RUNS_NO_FILE = re.compile(r"^(?:-[A-Za-z]*[cn]|-[emp]|-pe|--eval|--print|--check)$")
+# Per interpreter: the options that take the next word as their value, and those after which no file is run
+# (a program in the command, a module, a check of the syntax).
+_SHELL_RUN = re.compile(r"^(?:[-+][A-Za-z]*[oO]|--rcfile|--init-file)$"), re.compile(r"^-[A-Za-z]*[cn][A-Za-z]*$")
+_PYTHON_RUN = re.compile(r"^-[A-Za-z]*[XW]$"), re.compile(r"^-[A-Za-z]*[cm]$")
+_NODE_RUN = (re.compile(r"^(?:-[rC]|--(?:require|import|loader|experimental-loader|conditions|env-file|tsconfig))$"),
+             re.compile(r"^(?:-[cep]|-pe|--(?:eval|print|check)(?:=.*)?)$", re.S))
 _REPLACERS = {"rm", "unlink", "mv", "ln", "install"}  # put another file in the place of one they cannot write
+_SUDO_WRITERS = _REPLACERS | {"cp", "tee", "chown", "chmod", "truncate", "dd", "sed"}
 
 
-def _script_run(cmd: Cmd, words: list[str]) -> str | None:
-    """The file whose text a command runs: `bash f`, `node --import tsx f`, `source f`, `python3 - < f`, `/tmp/f`."""
+def _scripts_run(cmd: Cmd, words: list[str]) -> list[str]:
+    """The files whose text a command runs: `bash f`, `node --import tsx f`, `source f`, `python3 - < f`, `./f`."""
     prog = os.path.basename(words[0])
     if prog in ("source", "."):
-        return next(iter(words[1:]), None)
-    if prog in _RUNNERS or prog.endswith(".sh") and len(words) > 1 and not _SHARED_TMP.match(words[0]):
-        k = next((i for i, w in enumerate(words) if i and _INTERPRETERS.match(os.path.basename(w))), None)
-        return _script_run(cmd, words[k:]) if k else None
+        return words[1:2]
     if not _INTERPRETERS.match(prog):
-        return words[0] if "/" in words[0] else None
+        # `slot.sh --hold 5 bash f`, `pnpm exec tsx f`: a file behind a wrapper counts when an interpreter is named.
+        wraps = cmd.argument or prog in _RUNNERS or prog.endswith(".sh")
+        k = next((i for i, w in enumerate(words) if i and _INTERPRETERS.match(os.path.basename(w))), None)
+        behind = _scripts_run(cmd, words[k:]) if wraps and k else []
+        return behind + ([words[0]] if "/" in words[0] and not cmd.argument and _executable(cmd, words[0]) else [])
+    takes, no_file = _SHELL_RUN if prog in _SHELLS else _PYTHON_RUN if prog.startswith("python") else _NODE_RUN
     args = iter(words[1:])
     for a in args:
-        if _RUNS_NO_FILE.match(a):
-            return None
-        if a in _RUN_TAKES:
+        if no_file.match(a):
+            return []
+        if a == "-" or prog in _SHELLS and a == "-s":
+            break  # the program is its standard input, what follows are arguments
+        if takes.match(a):
             next(args, None)
-        elif a[:1] not in ("-", "+"):
-            return a
-    return next((t for op, t in cmd.redirects if op in ("<", "0<")), None)
+        elif a[:1] not in ("-", "+") and (prog, a) not in (("deno", "run"), ("bun", "run"), ("tsx", "watch")):
+            return [a]
+    return [t for op, t in cmd.redirects if op in ("<", "0<")]
+
+
+def _executable(cmd: Cmd, word: str) -> bool:
+    """Whether a file named as a program can run as one; a list's first word (`F=(/tmp/a.txt …)`) cannot."""
+    path = _resolve(cmd.cwd, word, logical=True)
+    return bool(path) and os.access(path, os.X_OK)
 
 
 def _another_users(path: str) -> bool:
@@ -1568,6 +1586,16 @@ def _another_users(path: str) -> bool:
         return os.stat(path).st_uid != os.geteuid() and not os.access(path, os.W_OK)
     except OSError:
         return False
+
+
+def _replaceable(path: str) -> bool:
+    """Whether this user may remove or rename over another user's file: not in a sticky /tmp, as most are."""
+    folder = os.path.dirname(path)
+    try:
+        about = os.stat(folder)
+    except OSError:
+        return False
+    return os.access(folder, os.W_OK) and (about.st_uid == os.geteuid() or not about.st_mode & stat.S_ISVTX)
 
 
 def foreign_script(cmds: list[Cmd]) -> str | None:
@@ -1580,17 +1608,18 @@ def foreign_script(cmds: list[Cmd]) -> str | None:
         if cmd.remote or cmd.container:
             continue
         prog = os.path.basename(cmd.words[0])
-        script = _script_run(cmd, cmd.words)
-        path = _resolve(cmd.cwd, script, logical=True) if script else None
-        if path and _SHARED_TMP.match(path) and path not in replaced and (not cmd.sudo or path in denied) \
-                and _another_users(path):
-            return (f"this runs {path}, a file another user of this machine left there: you cannot write it, so your "
-                    "own script does not get there and the old one runs. Keep the script in a folder of your own: "
-                    "`node scripts/scratch-owner.mjs mark <name>` makes one and prints its path. Leave the old file "
-                    "where it is")
-        named = {_resolve(cmd.cwd, w, logical=True) for w in cmd.words[1:]}
-        if cmd.sudo or prog in _REPLACERS or prog == "cp" and _short_flags(cmd.words[1:]) & {"f"}:
-            replaced |= named - {None}
+        for path in (_resolve(cmd.cwd, f, logical=True) for f in _scripts_run(cmd, cmd.words)):
+            if path and _SHARED_TMP.match(path) and path not in replaced and (not cmd.sudo or path in denied) \
+                    and _another_users(path):
+                return (f"this runs {path}, a file another user of this machine left there: you cannot write it, so "
+                        "your own script does not get there and the old one runs. Keep the script in a folder of your "
+                        "own: `node scripts/scratch-owner.mjs mark <name>` makes one and prints its path. Leave the "
+                        "old file where it is")
+        named = {p for w in cmd.words[1:] if (p := _resolve(cmd.cwd, w, logical=True)) and _SHARED_TMP.match(p)}
+        if cmd.sudo:
+            replaced |= named if prog in _SUDO_WRITERS else set()
+        elif prog in _REPLACERS or prog == "cp" and _short_flags(cmd.words[1:]) & {"f"}:
+            replaced |= {p for p in named if _replaceable(p)}
         else:
             denied |= {_resolve(cmd.cwd, t, logical=True) for op, t in cmd.redirects if ">" in op} | (
                 named if prog in ("tee", "cp") else set())
@@ -1672,7 +1701,10 @@ def refusal(command: str, cwd: str | None, resolver: Resolver | None = None) -> 
                     return why
     if not session_guarded:
         return None
-    why = foreign_script(readings[0]) if "tmp" in command else None
+    try:
+        why = foreign_script(readings[0]) if "tmp" in command else None
+    except Exception:  # noqa: BLE001  a crash here leaves the environment rule to read the command
+        why = None
     if why:
         return why
     repository = env_reads.Repository(session.root)

@@ -627,7 +627,9 @@ class SessionRulesTest(Checkouts):
         """On 2026-12-29 a lane's script was denied by root's old file of that name, and root's ran. `old.sh`
         stands for such a file, `mine.sh` for one of this user. Texts only: nothing here is run."""
         write = "cat > /tmp/old.sh <<E\necho hi\nE\n"
-        with mock.patch.object(sr, "_another_users", lambda p: os.path.basename(p).startswith("old")):
+        with mock.patch.object(sr, "_another_users", lambda p: os.path.basename(p).startswith("old")), \
+                mock.patch.object(sr, "_executable", lambda _c, w: w.endswith("old.sh")), \
+                mock.patch.object(sr, "_replaceable", lambda _p: True):
             for command in (
                     write + "bash ~/.ops/short-slot.sh bash /tmp/old.sh > /tmp/wd.log 2>&1; echo $?",
                     write + "bash /tmp/old.sh",
@@ -645,6 +647,15 @@ class SessionRulesTest(Checkouts):
                     "x=$(node /tmp/old.mjs)",
                     "node --conditions=x --import tsx /tmp/old.mts",
                     "pnpm exec tsx /tmp/old.ts",
+                    "bash -e /tmp/old.sh",
+                    "bash -euo pipefail /tmp/old.sh",
+                    "bash ~/.ops/slot.sh --hold 30 bash /tmp/old.sh",
+                    "bash ~/.ops/slot.sh -- timeout 60 python3 /tmp/old.py",
+                    "cd /tmp && ./old.sh up",
+                    "deno run -A /tmp/old.ts",
+                    "bun run /tmp/old.ts",
+                    "sudo cat /tmp/old.sh; bash /tmp/old.sh",
+                    "bash -s -- x < /tmp/old.sh",
                     "bash -c 'python3 /tmp/old.py'"):
                 with self.subTest(command=command):
                     self.refused(command, self.lane, "a file another user of this machine left there")
@@ -659,12 +670,23 @@ class SessionRulesTest(Checkouts):
                     "cd /tmp && old=1 ls",
                     "node scripts/x.mjs /tmp/old.json",
                     "python3 -c 'print(1)' /tmp/old.py",
+                    "python3 -m json.tool /tmp/old.json",
+                    "node --eval='1' /tmp/old.json",
+                    "python3 - /tmp/old.txt <<'E'\nprint(1)\nE",
+                    "python3 - /tmp/old.txt < ~/mine.py",
+                    "bash -s -- /tmp/old.txt <<'E'\necho $1\nE",
+                    "bash ~/scratch/t/parse.sh /tmp/old.txt out",
+                    "./scripts/x.sh /tmp/old.txt",
+                    "FILES=(/tmp/old.txt /tmp/old.log)",
+                    "sudo cp ~/a.sh /tmp/old.sh; bash /tmp/old.sh",
                     "bash -n /tmp/old.sh",
                     "ssh box 'bash /tmp/old.sh'",
                     "docker exec c sh /tmp/old.sh"):
                 with self.subTest(command=command):
                     self.assertIsNone(self.refusal(command, self.lane))
             self.assertIsNone(self.refusal("bash /tmp/old.sh", self.other))
+            with mock.patch.object(sr, "_replaceable", lambda _p: False):  # a sticky /tmp: the rm fails too
+                self.refused("rm -f /tmp/old.sh; " + write + "bash /tmp/old.sh", self.lane, "another user")
 
     def test_only_a_file_this_user_neither_owns_nor_may_write_is_another_users(self):
         own = os.path.join(self.real, "own.sh")
@@ -676,6 +698,12 @@ class SessionRulesTest(Checkouts):
         with mock.patch.object(sr.os, "geteuid", return_value=os.geteuid() + 1), \
                 mock.patch.object(sr.os, "access", return_value=False):
             self.assertTrue(sr._another_users(own))
+        shared = os.path.join(self.real, "shared")
+        os.mkdir(shared)
+        self.assertTrue(sr._replaceable(os.path.join(shared, "f")))
+        os.chmod(shared, 0o1777)
+        with mock.patch.object(sr.os, "geteuid", return_value=os.geteuid() + 1):
+            self.assertFalse(sr._replaceable(os.path.join(shared, "f")))
 
     def test_a_program_that_reads_a_file_in_a_substitution_is_no_cat(self):
         self.assertIsNone(self.refusal('echo "$(<.env cut -d= -f1)"', self.lane))
