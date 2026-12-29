@@ -97,6 +97,7 @@ production secrets prune, an own `ssh -L` to the corpus box, removing the corpus
 cutover lock, writing the owner's approval file, a provider key fetched into a file,
 a file directly under /tmp sent to a server, another user's file there run,
 an rsync that gives /tmp or another system folder its source's owner or mode,
+a delete of files directly under /tmp by a short wildcard,
 an environment read by value: an env file, a container, a process; a container's commands printed whole). They live in
 standing_refusals.py, which says where each applies and why; this hook runs them so
 they cost no process of their own.

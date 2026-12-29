@@ -1595,6 +1595,49 @@ def system_folder_rule(cmd: Cmd) -> str | None:
             "(before it, they do nothing)")
 
 
+_TMP_FOLDER = re.compile(r"^(?:/private)?/(?:var/)?tmp$")
+
+
+def _broad(name: str) -> bool:
+    """Whether a file name with a wildcard starts with too little to be one chat's own: `x.*`, `p5*`, `*`. Two
+    characters is where the record put it: of 40 such deletes the three that matched another chat's files had one
+    or two before the wildcard, and none of three or more did. A name with an expansion (`x.$$*`) is not judged."""
+    fixed = re.split(r"[*?\[]", name)[0]
+    return fixed != name and len(fixed) <= 2 and not re.search(r"[$`\0]", name)
+
+
+def wide_tmp_delete_rule(cmd: Cmd) -> str | None:
+    """A delete of files directly under /tmp by a short wildcard. Every chat of a machine writes there under one
+    user, so on 2026-12-29 one lane's `rm /tmp/x.*` took other lanes' files along."""
+    prog, args = os.path.basename(cmd.words[0]), cmd.words[1:]
+    base = (cmd.at if cmd.remote else cmd.cwd) or ""
+
+    def under_tmp(path: str) -> str | None:
+        folder, name = os.path.split(os.path.join(base, path).rstrip("/"))
+        return name if _TMP_FOLDER.match(os.path.normpath(folder)) else None
+
+    if prog == "rm":
+        wide = [a for a in args if not a.startswith("-") and _broad(under_tmp(a) or "")]
+    elif prog == "find" and ("-delete" in args or any(
+            a in ("-exec", "-execdir") and os.path.basename(b) == "rm" for a, b in zip(args, args[1:]))):
+        tests = list(itertools.dropwhile(lambda a: a in ("-L", "-H", "-P"), args))
+        roots = list(itertools.takewhile(lambda a: not a.startswith(("-", "(", "!")), tests)) or ["."]
+        wide = [a for a in roots if _broad(under_tmp(a) or "")]
+        if any(_TMP_FOLDER.match(os.path.normpath(os.path.join(base, a))) for a in roots):
+            # What `! -name` names is spared. The names of one find all have to hold, so one of one's own is enough.
+            names = [v for before, a, v in zip(["", *tests], tests, tests[1:])
+                     if a in ("-name", "-iname") and before not in ("!", "-not")]
+            short = [v for v in names if _broad(v)]
+            wide += short if len(short) == len(names) or {"-o", "-or"} & set(tests) else []
+    else:
+        return None
+    if not wide:
+        return None
+    return (f"`{wide[0]}` directly under /tmp can also match files of other chats, which work there under the same "
+            "user. Delete your own files by their full name, or by a wildcard that starts with a name only you use. "
+            "Next time keep them in a folder of your own (`mktemp -d`), and delete that folder")
+
+
 _INTERPRETERS = re.compile(r"^(?:python[\d.]*|node|tsx|bun|deno|(?:ba|z|da|k)?sh)$")
 _RUNNERS = {"pnpm", "npx", "uv", "uvx", "corepack"}
 # Per interpreter: the options that take the next word as their value, and those after which no file is run
@@ -1685,7 +1728,7 @@ def foreign_script(cmds: list[Cmd]) -> str | None:
 
 
 SESSION_RULES = (pkill_rule, secrets_prune_rule, docker_prune_rule, ssh_forward_rule, cutover_lock_rule,
-                 approval_file_rule, key_to_disk_rule, shared_tmp_rule, system_folder_rule)
+                 approval_file_rule, key_to_disk_rule, shared_tmp_rule, system_folder_rule, wide_tmp_delete_rule)
 
 # Words without which no rule can fire: a command naming none of them is not read.
 _TRIGGER = re.compile(r"git|\brm\b|pkill|killall|secrets|docker|ssh|corpus-cutover|release-approval|keys|"
@@ -1754,8 +1797,8 @@ def refusal(command: str, cwd: str | None, resolver: Resolver | None = None) -> 
                           "`cd <directory> && …`, so that nothing runs when it fails") * stays
         if session_guarded:
             for rule in SESSION_RULES:
-                if stays and rule is system_folder_rule:
-                    continue  # `mkdir x; cd x; rsync -a ~/y/ .` runs in x: only an absolute target counts, read above
+                if stays and rule in (system_folder_rule, wide_tmp_delete_rule):
+                    continue  # `mkdir x; cd x; rm *` runs in x: only an absolute path counts, read above
                 why = rule(cmd)
                 if why:
                     return why

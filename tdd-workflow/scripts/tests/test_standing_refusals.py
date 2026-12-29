@@ -679,6 +679,51 @@ class SessionRulesTest(Checkouts):
                 self.assertIsNone(self.refusal(command, self.lane))
         self.assertIsNone(self.refusal("rsync -a x/ box:/tmp/", self.other))
 
+    def test_a_short_wildcard_never_deletes_files_directly_under_tmp(self):
+        """`rm /tmp/x.*` took other lanes' files. Texts only: nothing here is run."""
+        for command in (
+                "rm /tmp/x.*",
+                "rm -f ~/a.txt /tmp/p5* && git status",
+                "rm -rf /tmp/*",
+                "rm -f /tmp/f[0-9]*.log",
+                "rm -f /tmp/[hb].npm /tmp/own.txt",
+                "rm -rf /private/tmp/zz*/",
+                "cd /tmp && rm -f x.*",
+                "sudo rm -rf /var/tmp/??",
+                "ssh box 'rm -f /tmp/x.*'",
+                "ssh box 'cd /tmp && rm -f x.*'",
+                "find /tmp -maxdepth 1 -name 'x*' -delete",
+                "find /tmp/ -type f -iname '*.log' -exec rm -f {} +",
+                "find /tmp -name 'x*' -exec rm {} \\;",
+                "find /tmp -name 'x*' ! -name 'x.keep' -delete",
+                "find /tmp -name 's2093-*' -o -name 'x*' -delete",
+                "cd /tmp && find -L -name 'x*' -delete",
+                "find /tmp/x* -delete"):
+            with self.subTest(command=command):
+                self.refused(command, self.lane, "can also match files of other chats")
+        for command in (
+                "rm -f /tmp/x.log",
+                "rm -f /tmp/s1942-* /tmp/2093-*.json /tmp/ck-*.log",
+                "rm -f /tmp/b-*.$$ /tmp/$n*",
+                "rm -rf /tmp/lane-7/*",
+                "cd /tmp/lane-7 && rm -f *",
+                "cd /tmp\nmkdir -p zz-none\ncd zz-none\nrm -f *",
+                "cd /tmp && ssh box 'rm -f *'",
+                "rm -f ~/tmp/x* ./tmp/x* tmp/*",
+                "find /tmp/lane-7 -name '*.log' -delete",
+                "find /tmp -maxdepth 1 -name '2057f-*' -delete",
+                "find /tmp -maxdepth 1 -name 's2093-*' ! -name '*.keep' -delete",
+                "find /tmp -name 's2093-*' -not -iname '*.md' -name '*.log' -delete",
+                "find /tmp -name '*.log'",
+                "find /tmp -name '*.log' -exec grep -l rm {} +",
+                "ls /tmp/x.*; cat /tmp/x.*",
+                "docker exec c rm -f /tmp/x.*",
+                "echo 'rm /tmp/x.*'",
+                "git commit -m 'never rm /tmp/x.*'"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.refusal(command, self.lane))
+        self.assertIsNone(self.refusal("rm /tmp/x.*", self.other))
+
     def test_another_users_file_directly_under_tmp_is_never_run(self):
         """On 2026-12-29 a lane's script was denied by root's old file of that name, and root's ran. `old.sh`
         stands for such a file, `mine.sh` for one of this user. Texts only: nothing here is run."""
