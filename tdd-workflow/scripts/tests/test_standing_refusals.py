@@ -623,6 +623,60 @@ class SessionRulesTest(Checkouts):
                 self.assertIsNone(self.refusal(command, self.lane))
         self.assertIsNone(self.refusal("ssh box bash -s < /tmp/r.sh", self.other))
 
+    def test_another_users_file_directly_under_tmp_is_never_run(self):
+        """On 2026-12-29 a lane's script was denied by root's old file of that name, and root's ran. `old.sh`
+        stands for such a file, `mine.sh` for one of this user. Texts only: nothing here is run."""
+        write = "cat > /tmp/old.sh <<E\necho hi\nE\n"
+        with mock.patch.object(sr, "_another_users", lambda p: os.path.basename(p).startswith("old")):
+            for command in (
+                    write + "bash ~/.ops/short-slot.sh bash /tmp/old.sh > /tmp/wd.log 2>&1; echo $?",
+                    write + "bash /tmp/old.sh",
+                    write + "sudo bash /tmp/old.sh",
+                    "timeout 60 bash -eux /tmp/old.sh B",
+                    "bash -o pipefail /tmp/old.sh",
+                    "~/.ops/slot.sh --hold 5 bash /tmp/old.sh",
+                    "cd /tmp && sh old.sh",
+                    "cd /tmp && ./old.sh",
+                    "chmod +x /tmp/old.sh; /tmp/old.sh up",
+                    "source /tmp/old.sh",
+                    "bash < /tmp/old.sh",
+                    "python3 - < /tmp/old.py",
+                    "python3 -I /tmp/old.py x && git status",
+                    "x=$(node /tmp/old.mjs)",
+                    "node --conditions=x --import tsx /tmp/old.mts",
+                    "pnpm exec tsx /tmp/old.ts",
+                    "bash -c 'python3 /tmp/old.py'"):
+                with self.subTest(command=command):
+                    self.refused(command, self.lane, "a file another user of this machine left there")
+            for command in (
+                    "cat > /tmp/mine.sh <<E\necho hi\nE\nbash /tmp/mine.sh",
+                    "bash ~/scratch/task/old.sh > /tmp/old.log 2>&1; cat /tmp/old.log",
+                    "bash /tmp/lane-7/old.sh",
+                    "rm -f /tmp/old.sh; " + write + "bash /tmp/old.sh",
+                    "mv ~/a.sh /tmp/old.sh && bash /tmp/old.sh",
+                    "sudo bash /tmp/old.sh",  # root's own script, run as root on purpose
+                    "cat /tmp/old.sh; ls -la /tmp/old.sh",
+                    "cd /tmp && old=1 ls",
+                    "node scripts/x.mjs /tmp/old.json",
+                    "python3 -c 'print(1)' /tmp/old.py",
+                    "bash -n /tmp/old.sh",
+                    "ssh box 'bash /tmp/old.sh'",
+                    "docker exec c sh /tmp/old.sh"):
+                with self.subTest(command=command):
+                    self.assertIsNone(self.refusal(command, self.lane))
+            self.assertIsNone(self.refusal("bash /tmp/old.sh", self.other))
+
+    def test_only_a_file_this_user_neither_owns_nor_may_write_is_another_users(self):
+        own = os.path.join(self.real, "own.sh")
+        with open(own, "w"):
+            pass
+        os.chmod(own, 0o500)
+        self.assertFalse(sr._another_users(own))
+        self.assertFalse(sr._another_users(own + ".none"))
+        with mock.patch.object(sr.os, "geteuid", return_value=os.geteuid() + 1), \
+                mock.patch.object(sr.os, "access", return_value=False):
+            self.assertTrue(sr._another_users(own))
+
     def test_a_program_that_reads_a_file_in_a_substitution_is_no_cat(self):
         self.assertIsNone(self.refusal('echo "$(<.env cut -d= -f1)"', self.lane))
         self.refused('echo "$(<.env)"', self.lane)

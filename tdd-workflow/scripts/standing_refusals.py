@@ -1532,12 +1532,77 @@ def shared_tmp_rule(cmd: Cmd) -> str | None:
             "and prints its path")
 
 
+_INTERPRETERS = re.compile(r"^(?:python[\d.]*|node|tsx|bun|deno|(?:ba|z|da|k)?sh)$")
+_RUNNERS = {"pnpm", "npx", "uv", "uvx", "corepack"}
+# The options of the interpreters that take the next word as their value, and those after which no file is run.
+_RUN_TAKES = {"-o", "-O", "+o", "+O", "--rcfile", "--init-file", "-X", "-W", "-r", "--require", "--import", "--loader",
+              "--experimental-loader", "-C", "--conditions", "--env-file", "--tsconfig"}
+_RUNS_NO_FILE = re.compile(r"^(?:-[A-Za-z]*[cn]|-[emp]|-pe|--eval|--print|--check)$")
+_REPLACERS = {"rm", "unlink", "mv", "ln", "install"}  # put another file in the place of one they cannot write
+
+
+def _script_run(cmd: Cmd, words: list[str]) -> str | None:
+    """The file whose text a command runs: `bash f`, `node --import tsx f`, `source f`, `python3 - < f`, `/tmp/f`."""
+    prog = os.path.basename(words[0])
+    if prog in ("source", "."):
+        return next(iter(words[1:]), None)
+    if prog in _RUNNERS or prog.endswith(".sh") and len(words) > 1 and not _SHARED_TMP.match(words[0]):
+        k = next((i for i, w in enumerate(words) if i and _INTERPRETERS.match(os.path.basename(w))), None)
+        return _script_run(cmd, words[k:]) if k else None
+    if not _INTERPRETERS.match(prog):
+        return words[0] if "/" in words[0] else None
+    args = iter(words[1:])
+    for a in args:
+        if _RUNS_NO_FILE.match(a):
+            return None
+        if a in _RUN_TAKES:
+            next(args, None)
+        elif a[:1] not in ("-", "+"):
+            return a
+    return next((t for op, t in cmd.redirects if op in ("<", "0<")), None)
+
+
+def _another_users(path: str) -> bool:
+    """Whether a file stands there that is not this user's and that this user cannot write."""
+    try:
+        return os.stat(path).st_uid != os.geteuid() and not os.access(path, os.W_OK)
+    except OSError:
+        return False
+
+
+def foreign_script(cmds: list[Cmd]) -> str | None:
+    """Running a file directly under /tmp that another user left there. On 2026-12-29 `cat > /tmp/wd.sh` was
+    denied by an old file of root, and the next line ran that one. Only the file's owner is asked: which of this
+    user's chats wrote a file stands in transcripts of up to 390 MB, too slow to read before every command."""
+    replaced: set[str] = set()  # by an earlier command, so what runs is no longer what stands there now
+    denied: set[str] = set()
+    for cmd in cmds:
+        if cmd.remote or cmd.container:
+            continue
+        prog = os.path.basename(cmd.words[0])
+        script = _script_run(cmd, cmd.words)
+        path = _resolve(cmd.cwd, script, logical=True) if script else None
+        if path and _SHARED_TMP.match(path) and path not in replaced and (not cmd.sudo or path in denied) \
+                and _another_users(path):
+            return (f"this runs {path}, a file another user of this machine left there: you cannot write it, so your "
+                    "own script does not get there and the old one runs. Keep the script in a folder of your own: "
+                    "`node scripts/scratch-owner.mjs mark <name>` makes one and prints its path. Leave the old file "
+                    "where it is")
+        named = {_resolve(cmd.cwd, w, logical=True) for w in cmd.words[1:]}
+        if cmd.sudo or prog in _REPLACERS or prog == "cp" and _short_flags(cmd.words[1:]) & {"f"}:
+            replaced |= named - {None}
+        else:
+            denied |= {_resolve(cmd.cwd, t, logical=True) for op, t in cmd.redirects if ">" in op} | (
+                named if prog in ("tee", "cp") else set())
+    return None
+
+
 SESSION_RULES = (pkill_rule, secrets_prune_rule, docker_prune_rule, ssh_forward_rule, cutover_lock_rule,
                  approval_file_rule, key_to_disk_rule, shared_tmp_rule)
 
 # Words without which no rule can fire: a command naming none of them is not read.
 _TRIGGER = re.compile(r"git|\brm\b|pkill|killall|secrets|docker|ssh|corpus-cutover|release-approval|keys|"
-                      r"psql|\bscp\b|rsync|corpus:ask|get-secret-value|create-access-key|\.env|operator\.env|\b(?:print)?env\b|environ|"
+                      r"/tmp/|psql|\bscp\b|rsync|corpus:ask|get-secret-value|create-access-key|\.env|operator\.env|\b(?:print)?env\b|environ|"
                       r"\b(?:export|declare|typeset) -[px]\b|\b(?:ba|z|da|k)?sh\b|"
                       r"\b(?:export|set|declare)\s*(?:$|[|;&)\n])")
 
@@ -1607,6 +1672,9 @@ def refusal(command: str, cwd: str | None, resolver: Resolver | None = None) -> 
                     return why
     if not session_guarded:
         return None
+    why = foreign_script(readings[0]) if "tmp" in command else None
+    if why:
+        return why
     repository = env_reads.Repository(session.root)
     # A crash on an odd command lets that command go on: this guards against a slip, and must not stop
     # work it cannot read. The rules above have had their say by then.
