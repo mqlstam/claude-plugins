@@ -580,6 +580,13 @@ class SessionRulesTest(Checkouts):
                 "docker compose exec -T pg psql < /tmp/q1.sql",
                 "psql -h box -f /tmp/q1.sql",
                 "psql --file=/tmp/q1.sql",
+                "psql \"$URL\" -Atf /tmp/q1.sql",
+                "pnpm operator-env exec -- psql -f /tmp/q1.sql",
+                "ssh box \"$(cat /tmp/r.sh)\"",
+                "docker exec pg psql -c \"$(</tmp/q1.sql)\"",
+                "docker compose run --rm -T pg psql < /tmp/q1.sql",
+                "scp -i ~/.ssh/key /tmp/r.sh box:x/",
+                "rsync /tmp/r.sh box:x/ --chmod 644",
                 "pnpm -s corpus:ask - < /tmp/q1.sql",
                 "scp -q /tmp/r.sh me@box:/tmp/r.sh",
                 "rsync -a /tmp/r.sh box:x/"):
@@ -594,6 +601,15 @@ class SessionRulesTest(Checkouts):
                 "f=$(mktemp); ssh box psql < \"$f\"",
                 "scp box:/tmp/report.csv /tmp/report.csv",
                 "rsync -a box:x/ /tmp/x",
+                "rsync -a /tmp/lane-7/ box:x/",
+                "mkdir -p /tmp/lane-7 && cp a.sh /tmp/lane-7 && scp -r /tmp/lane-7 box:x/",
+                "scp -i /tmp/key ~/scratch/t/a.sh box:x/",
+                "rsync -a --exclude-from /tmp/ex.txt ./dist/ box:x/",
+                "cat /tmp/hosts | xargs -I{} ssh {} uptime",
+                "grep -v /tmp/foo list.txt | ssh box cat",
+                "ssh box 'cat \"$(cat /tmp/name)\"'",  # read on that box
+                "psql -c 'select 1' -o /tmp/out.txt",
+                "x=$(cat /tmp/a.log); ssh box uptime",
                 "ssh box 'psql -f /tmp/q1.sql'",  # a file of that box
                 "docker exec pg psql -f /tmp/q1.sql",  # a file in the container
                 "while read -r b; do ssh -n \"$b\" uptime; done < /tmp/boxes.txt",

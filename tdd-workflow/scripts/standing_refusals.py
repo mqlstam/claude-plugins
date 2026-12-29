@@ -200,6 +200,7 @@ class Cmd(NamedTuple):
     script: str = ""  # the code a `node -e` in a container runs
     around: str = ""  # the whole text run in that container
     at: str = ""  # the directory a `cd` in the command moved it to, on the host it runs on
+    word_of: tuple[str, ...] = ()  # the command whose word it prints, as the `cat` in `ssh box "$(cat f)"`
 
 
 class Script(NamedTuple):
@@ -678,9 +679,10 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
             if int(m.group(1)) == tag:
                 # `echo "$(…)"` prints it, into its own pipe; any other command uses it.
                 shown = bool(words) and os.path.basename(words[0]) in ("echo", "printf") and not _stdout_moved(redirects)
-                out += [c._replace(captured=c.captured or not shown, line=line,
+                body = re.sub(r"^\s*<\s*(?=[^<(\s])", "cat ", substituted[int(m.group(2))])  # `$(<f)` is `$(cat f)`
+                out += [c._replace(captured=c.captured or not shown, line=line, word_of=c.word_of or tuple(words),
                                    pipe_to=c.pipe_to + (pipe_to if shown else [])) for c in commands(
-                    substituted[int(m.group(2))], None if here == _UNKNOWN else here, remote, depth + 1, reading,
+                    body, None if here == _UNKNOWN else here, remote, depth + 1, reading,
                     envs[k])]
         if not words:
             if sep == ")" and stack:
@@ -1434,24 +1436,64 @@ def _inspect(cmd: Cmd, args: list[str], kind: str) -> str | None:
 # A name of every lane's: a file directly under the system's /tmp. `$$` or another expansion in
 # the name is not read, and passes.
 _SHARED_TMP = re.compile(r"^(?:/private)?/tmp/[^/$`*?]+$")
-_FEEDERS = env_reads._READERS | {"envsubst", "zcat", "gzip", "gunzip", "tar"}  # hand a file on through a pipe
+_FEEDERS = {"cat", "sed", "head", "tail", "envsubst", "zcat", "gunzip", "gzip", "base64"}  # print a file on into a pipe
 _REMOTE_PATH = re.compile(r"^(?:rsync://|[^/:]+:)")
+# The options that take the next word as their value, of scp(1), rsync(1) and psql(1).
+_COPY_TAKES = {"scp": ("cDFiJloPSX", set()), "rsync": ("efTBM", {"--" + o for o in (
+    "exclude include exclude-from include-from files-from filter rsh rsync-path password-file log-file chmod chown "
+    "bwlimit timeout partial-dir backup-dir compare-dest copy-dest link-dest temp-dir max-size min-size port info "
+    "out-format suffix").split()})}
+_PSQL_TAKES = "cdfFhLopPRTUv"
 
 
-def _sender(words: list[str]) -> str | None:
-    """The program among these that runs what it is given on a server or in a database, also behind a
-    wrapper script (`bash scripts/x.sh ssh box`)."""
+def _sender(words: list[str]) -> list[str]:
+    """The words from the program on that runs what it is given on a server or in a database, also behind
+    a wrapper script or `pnpm … exec` (`bash scripts/x.sh ssh box`); empty when there is none."""
+    if not words:
+        return []
     prog = os.path.basename(words[0])
-    if prog in ("ssh", "psql"):
-        return prog
-    if prog in ("docker", "podman", "docker-compose") and env_reads.container_command(words) and "exec" in words:
-        return f"{prog} exec"
-    if prog == "pnpm" and "corpus:ask" in words:
-        return "corpus:ask"
-    if prog in _SHELLS or prog.endswith(".sh"):
+    if prog in ("ssh", "psql") or prog == "pnpm" and "corpus:ask" in words or \
+            prog in ("docker", "podman", "docker-compose") and env_reads.container_command(words):
+        return words
+    if prog in _SHELLS or prog.endswith(".sh") or prog == "pnpm" and "exec" in words:
         k = next((i for i, w in enumerate(words) if i and os.path.basename(w) in ("ssh", "psql", "docker")), None)
-        return _sender(words[k:]) if k else None
-    return None
+        return _sender(words[k:]) if k else []
+    return []
+
+
+def _psql_files(args: list[str]) -> list[str]:
+    """The files of `-f f`, `-Atf f`, `-ff` and `--file=f`."""
+    out = _values(args, "", "--file")
+    for i, a in enumerate(args):
+        taker = re.match(rf"-[^-{_PSQL_TAKES}]*([{_PSQL_TAKES}])(.*)", a, re.S)
+        if taker and taker[1] == "f":
+            out += [taker[2]] if taker[2] else args[i + 1:i + 2]
+    return out
+
+
+def _copied_to_a_host(prog: str, args: list[str], cwd: str | None) -> list[str]:
+    """The files an scp or rsync copies to a host. A folder is no shared name: agents keep one of their own."""
+    letters, long = _COPY_TAKES[prog]
+    operands, flags, i = [], "", 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("--"):
+            i += a in long
+        elif a.startswith("-") and len(a) > 1:
+            taker = re.search(f"[{letters}]", a)
+            flags += a[1:taker.start() if taker else None]
+            i += bool(taker) and taker.end() == len(a)
+        else:
+            operands.append(a)
+        i += 1
+    if not operands or not _REMOTE_PATH.match(operands[-1]):
+        return []
+
+    def folder(a: str) -> bool:
+        path = _resolve(cwd, a) or a
+        return a.endswith("/") or os.path.isdir(path) or not os.path.exists(path) and (
+            prog == "rsync" or "r" in flags) and not os.path.splitext(a)[1]
+    return [a for a in operands[:-1] if not folder(a)]
 
 
 def shared_tmp_rule(cmd: Cmd) -> str | None:
@@ -1460,25 +1502,28 @@ def shared_tmp_rule(cmd: Cmd) -> str | None:
     So a write of the file in the same command does not make it one's own."""
     if cmd.remote:
         return None
-    w, prog = cmd.words, os.path.basename(cmd.words[0])
+    prog = os.path.basename(cmd.words[0])
     read = [t for op, t in cmd.redirects if op in ("<", "0<")]
-    to = _sender(w)
-    if prog == "psql":
-        read += _values(w[1:], "-f", "--file")
-    elif prog in ("scp", "rsync"):
-        operands = [a for a in w[1:] if not a.startswith("-")]
-        if operands and _REMOTE_PATH.match(operands[-1]):
-            to, read = prog, operands[:-1]
-    elif not to:
-        to = next(filter(None, map(_sender, cmd.pipe_to)), None)
-        read += w[1:] if prog in _FEEDERS else []
+    to = _sender(cmd.words)
+    if prog in _COPY_TAKES:
+        to, read = cmd.words, _copied_to_a_host(prog, cmd.words[1:], cmd.cwd)
+    elif to and os.path.basename(to[0]) == "psql":
+        read += _psql_files(to[1:])
+    elif not to and prog in _FEEDERS:
+        # `xargs -I{} ssh {}` takes words from the pipe, not a script.
+        to = next(filter(None, (_sender(w) for w in cmd.pipe_to if not any("{}" in a for a in w))), [])
+        to = to or (_sender(list(cmd.word_of)) if prog in ("cat", "envsubst") and not cmd.pipe_to else [])
+        read += cmd.words[1:]
     if not to:
         return None
     path = next((p for p in (_resolve(cmd.cwd, t, logical=True) for t in read) if p and _SHARED_TMP.match(p)), None)
     if not path:
         return None
-    inline = "" if to in ("scp", "rsync") else f"give the content inline (`{to} … <<'EOF'`), or "
-    return (f"this gives {path} to `{to}`, and a name directly under /tmp is shared by every chat on this machine: "
+    name = os.path.basename(to[0])
+    name = "corpus:ask" if name == "pnpm" else f"{name} {'exec' if 'exec' in to else 'run'}" if name in (
+        "docker", "podman", "docker-compose") else name
+    inline = "" if prog in _COPY_TAKES else f"write the content in the command (`{name} … <<'EOF'`), or "
+    return (f"this gives {path} to `{name}`, and a name directly under /tmp is shared by every chat on this machine: "
             "when another one's file already has it, your write is denied and the next command sends theirs. Instead, "
             f"{inline}keep the file in a folder of your own: `node scripts/scratch-owner.mjs mark <name>` makes one "
             "and prints its path")
