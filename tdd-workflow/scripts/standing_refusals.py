@@ -792,7 +792,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
                 if not c.captured and not _stdout_moved(c.end):
                     c = c._replace(pipe_to=c.pipe_to + pipe_to, end=c.end + parsed[j][1],
                                    redirects=c.redirects + ([] if c.pipe_to or pipe_to else redirects))
-                out.append(c._replace(line=line, host=c.host or host, at=c.at or there,
+                out.append(c._replace(line=line, host=c.host or host, at=c.at or ("" if prog == "ssh" else there),
                                       argument=c.argument or not n and body is handed,
                                       captured=c.captured or this.captured,
                                       sudo=c.sudo or sudos[k] or elevated and body in stdin))
@@ -1545,12 +1545,14 @@ def shared_tmp_rule(cmd: Cmd) -> str | None:
 
 
 _SYSTEM_FOLDER = re.compile(r"^(?:/private)?/(?:tmp|var|var/tmp|etc|usr|home|opt)$|^/$")
-# What an rsync option switches on or off, in the order given: p(erms), o(wner), g(roup), r(ecursion).
-_RSYNC_KEEPS = {"a": "pogr", "--archive": "pogr", "p": "p", "--perms": "p", "A": "p", "--acls": "p", "o": "o",
+# What an rsync option switches on or off, in the order given: p(erms), o(wner), g(roup), A(CLs), r(ecursion).
+_RSYNC_KEEPS = {"a": "pogr", "--archive": "pogr", "p": "p", "--perms": "p", "A": "pA", "--acls": "pA", "o": "o",
                 "--owner": "o", "g": "g", "--group": "g", "r": "r", "--recursive": "r", "d": "r", "--dirs": "r"}
-_RSYNC_DROPS = {"--no-perms": "p", "--no-p": "p", "--no-owner": "o", "--no-o": "o", "--no-group": "g", "--no-g": "g"}
-# With these the target itself is not touched: nothing is written, or the source's path is made under it.
-_RSYNC_SPARES = {"n", "--dry-run", "--list-only", "R", "--relative", "--files-from", "--server"}
+_RSYNC_DROPS = {"--no-perms": "p", "--no-p": "p", "--no-owner": "o", "--no-o": "o", "--no-group": "g", "--no-g": "g",
+                "--no-acls": "A", "--no-A": "A"}
+_RSYNC_SPARES = {"n", "--dry-run", "--list-only", "--files-from", "--server"}  # nothing written, or only listed files
+# The sources that stand for the target folder itself; with -R, which makes the source's path under it, only these.
+_RSYNC_ONTO, _RSYNC_ONTO_RELATIVE = re.compile(r"(?:^|[/:])\.{0,2}$"), re.compile(r"^(?:[^/:]+:)?\.(?:/|$)|/\./$")
 
 
 def system_folder_rule(cmd: Cmd) -> str | None:
@@ -1559,12 +1561,14 @@ def system_folder_rule(cmd: Cmd) -> str | None:
     if os.path.basename(cmd.words[0]) != "rsync":
         return None
     operands, options = _copy_words("rsync", cmd.words[1:])
-    if len(operands) < 2 or _RSYNC_SPARES & {o.split("=")[0] for o in options}:
+    named = {o.split("=")[0] for o in options}
+    if len(operands) < 2 or _RSYNC_SPARES & named:
         return None
     keeps: set[str] = set()
     for o in options:
         keeps = (keeps | set(_RSYNC_KEEPS.get(o, ""))) - set(_RSYNC_DROPS.get(o, ""))
-    source = next((s for s in operands[:-1] if re.search(r"(?:^|[/:])\.{0,2}$", s)), None)
+    onto = _RSYNC_ONTO_RELATIVE if named & {"R", "--relative"} else _RSYNC_ONTO
+    source = next((s for s in operands[:-1] if onto.search(s)), None)
     if source is None or "r" not in keeps or keeps == {"r"}:
         return None
     host = _REMOTE_PATH.match(operands[-1])
@@ -1576,9 +1580,9 @@ def system_folder_rule(cmd: Cmd) -> str | None:
     if not _SYSTEM_FOLDER.match(re.sub(r"^//+", "/", os.path.normpath(to))):
         return None
     return (f"this rsync gives {operands[-1]} itself the owner, group or mode of {source}: a source ending in `/` "
-            "stands for the target folder, and -a, -p, -o, -g and -A keep those. A shared system folder with another "
+            "(with -R, one that starts with `./`) stands for the target folder, and -a, -p, -o, -g and -A keep those. A shared system folder with another "
             "owner or mode breaks what relies on it, such as the system's updates. Copy into a folder of your own "
-            "under it, or put `--no-perms --no-owner --no-group --omit-dir-times` after the option that keeps them "
+            f"under it, or put `--no-perms --no-owner --no-group{' --no-acls' * ('A' in keeps)} --omit-dir-times` after the option that keeps them "
             "(before it, they do nothing)")
 
 
@@ -1741,6 +1745,8 @@ def refusal(command: str, cwd: str | None, resolver: Resolver | None = None) -> 
                           "`cd <directory> && …`, so that nothing runs when it fails") * stays
         if session_guarded:
             for rule in SESSION_RULES:
+                if stays and rule is system_folder_rule:
+                    continue  # `mkdir x; cd x; rsync -a ~/y/ .` runs in x: only an absolute target counts, read above
                 why = rule(cmd)
                 if why:
                     return why

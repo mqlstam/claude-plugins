@@ -641,6 +641,10 @@ class SessionRulesTest(Checkouts):
                 "rsync --no-perms --no-owner --no-group -a x/ box:/tmp/",  # -a after them switches them on again
                 "rsync -a --no-perms x/ box:/tmp/",
                 "bash ~/.ops/slot.sh rsync -a x/ box:/tmp/",
+                "cd rootfs && rsync -aR . box:/",
+                "rsync -aR ./etc/x box:/",
+                "rsync -aA --no-perms --no-owner --no-group --omit-dir-times x/ box:/tmp/",  # the ACLs still go along
+                "cd /tmp\nmkdir -p zz-none; cd zz-none; rsync -a ~/x/ box:/tmp/",
                 "ssh box 'cd /tmp && rsync -a /srv/x/ .'",
                 "ssh box 'sudo rsync -a /srv/x/ /var/'"):
             with self.subTest(command=command):
@@ -654,7 +658,10 @@ class SessionRulesTest(Checkouts):
                 "rsync -a --no-p --no-o --no-g bin/ box:/tmp/",
                 "rsync -rtz bin/ box:/tmp/",
                 "rsync -an bin/ box:/tmp/",
-                "rsync -aR ./x/ box:/tmp/",
+                "rsync -aR x/ box:/tmp/",
+                "rsync -aA --no-perms --no-owner --no-group --no-acls --omit-dir-times x/ box:/tmp/",
+                "cd /tmp\nmkdir -p zz-none\ncd zz-none\nrsync -a ~/x/ .",
+                "cd /tmp && ssh box 'rsync -a /srv/x/ ./'",
                 "rsync -a --files-from=l.txt x/ box:/etc/",
                 "rsync -a /tmp/ ~/scratch/t/",
                 "rsync -a x/ box:tmp/",
