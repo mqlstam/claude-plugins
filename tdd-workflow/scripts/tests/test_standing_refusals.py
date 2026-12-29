@@ -562,6 +562,71 @@ class SessionRulesTest(Checkouts):
         self.allowed("az cognitiveservices account keys list -n x -g y --query key1 -o tsv > /dev/null")
         self.allowed("aws iam list-access-keys --user-name u > /tmp/meta.json")
 
+    def test_a_file_directly_under_tmp_is_never_sent_to_a_server(self):
+        """On 2026-12-29 two lanes sent another lane's file: theirs could not be written under its name."""
+        write = "cat > /tmp/q1.sql <<'E'\nselect 1;\nE\n"
+        for command in (
+                write + "timeout 45 ssh -o ConnectTimeout=10 me@box \"docker exec -i pg psql -At\" < /tmp/q1.sql; echo exit=$?",
+                write + "timeout 50 ssh box 'docker exec -i pg psql' < ~/q.sql > /tmp/ev.csv; "
+                        "timeout 50 ssh -o BatchMode=yes box bash -s < /tmp/r.sh > /tmp/runs.csv",
+                write + "ssh box psql < /tmp/q1.sql",
+                "cat /tmp/r.sh | ssh box bash -s",
+                "sed s/a/b/ /tmp/r.sh | sudo ssh box 'bash -s'",
+                "cd /tmp && ssh box 'bash -s' < r.sh",
+                "ssh box 'bash -s' < /private/tmp/r.sh",
+                "bash -c 'ssh box bash -s < /tmp/r.sh'",
+                "~/scratch/x/read.sh timeout 60 ssh box bash -s < /tmp/r.sh",
+                "docker exec -i pg psql -U me < /tmp/q1.sql",
+                "docker compose exec -T pg psql < /tmp/q1.sql",
+                "psql -h box -f /tmp/q1.sql",
+                "psql --file=/tmp/q1.sql",
+                "psql \"$URL\" -Atf /tmp/q1.sql",
+                "pnpm operator-env exec -- psql -f /tmp/q1.sql",
+                "ssh box \"$(cat /tmp/r.sh)\"",
+                "docker exec pg psql -c \"$(</tmp/q1.sql)\"",
+                "ssh box \"echo $(base64 -w0 /tmp/r.sh) | base64 -d | bash\"",
+                "ssh box \"echo $(cat /tmp/r.sh | base64) | base64 -d | bash\"",
+                "docker compose run --rm -T pg psql < /tmp/q1.sql",
+                "scp -i ~/.ssh/key /tmp/r.sh box:x/",
+                "rsync /tmp/r.sh box:x/ --chmod 644",
+                "pnpm -s corpus:ask - < /tmp/q1.sql",
+                "scp -q /tmp/r.sh me@box:/tmp/r.sh",
+                "rsync -a /tmp/r.sh box:x/"):
+            with self.subTest(command=command):
+                self.refused(command, self.lane, "a name directly under /tmp is shared")
+        for command in (
+                "ssh box 'bash -s' > /tmp/out.log 2>&1 <<'E'\nuptime\nE\ntail -5 /tmp/out.log",
+                "ssh box uptime | tee /tmp/up.log; cat /tmp/up.log | grep load",
+                "ssh box 'bash -s' < ~/scratch/task/r.sh",
+                "ssh box 'bash -s' < /tmp/lane-7/r.sh",
+                "cat > /tmp/q.$$ <<'E'\nselect 1\nE\nssh box psql < /tmp/q.$$; rm -f /tmp/q.$$",
+                "f=$(mktemp); ssh box psql < \"$f\"",
+                "scp box:/tmp/report.csv /tmp/report.csv",
+                "rsync -a box:x/ /tmp/x",
+                "rsync -a /tmp/lane-7/ box:x/",
+                "mkdir -p /tmp/lane-7 && cp a.sh /tmp/lane-7 && scp -r /tmp/lane-7 box:x/",
+                "scp -i /tmp/key ~/scratch/t/a.sh box:x/",
+                "rsync -a --exclude-from /tmp/ex.txt ./dist/ box:x/",
+                "cat /tmp/hosts | xargs -I{} ssh {} uptime",
+                "grep -v /tmp/foo list.txt | ssh box cat",
+                "ssh box 'cat \"$(cat /tmp/name)\"'",  # read on that box
+                "psql -c 'select 1' -o /tmp/out.txt",
+                "x=$(cat /tmp/a.log); ssh box uptime",
+                "PGPASSWORD=$(cat /tmp/pw) psql -h box -c 'select 1'",
+                "ssh box \"echo $(</tmp/a.log wc -l) $(cat /tmp/a.log | wc -l)\"",
+                "ssh box 'psql -f /tmp/q1.sql'",  # a file of that box
+                "docker exec pg psql -f /tmp/q1.sql",  # a file in the container
+                "while read -r b; do ssh -n \"$b\" uptime; done < /tmp/boxes.txt",
+                "grep -c x < /tmp/a.log; docker ps",
+                "git commit -m 'never ssh box < /tmp/r.sh'"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.refusal(command, self.lane))
+        self.assertIsNone(self.refusal("ssh box bash -s < /tmp/r.sh", self.other))
+
+    def test_a_program_that_reads_a_file_in_a_substitution_is_no_cat(self):
+        self.assertIsNone(self.refusal('echo "$(<.env cut -d= -f1)"', self.lane))
+        self.refused('echo "$(<.env)"', self.lane)
+
     def test_an_env_file_printed_whole(self):
         self.refused("cat ~/scratch/qw/app/.env", word="cut -d= -f1")
         self.allowed("tail -3 packages/web/.env.local | sed 's/=.*/=…/'")
