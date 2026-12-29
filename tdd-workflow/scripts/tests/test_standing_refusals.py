@@ -639,6 +639,7 @@ class SessionRulesTest(Checkouts):
                     "~/.ops/slot.sh --hold 5 bash /tmp/old.sh",
                     "cd /tmp && sh old.sh",
                     "cd /tmp && ./old.sh",
+                    "cd /tmp && python3 old.py",
                     "chmod +x /tmp/old.sh; /tmp/old.sh up",
                     "source /tmp/old.sh",
                     "bash < /tmp/old.sh",

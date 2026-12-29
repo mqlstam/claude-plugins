@@ -1631,7 +1631,7 @@ SESSION_RULES = (pkill_rule, secrets_prune_rule, docker_prune_rule, ssh_forward_
 
 # Words without which no rule can fire: a command naming none of them is not read.
 _TRIGGER = re.compile(r"git|\brm\b|pkill|killall|secrets|docker|ssh|corpus-cutover|release-approval|keys|"
-                      r"/tmp/|psql|\bscp\b|rsync|corpus:ask|get-secret-value|create-access-key|\.env|operator\.env|\b(?:print)?env\b|environ|"
+                      r"/tmp\b|psql|\bscp\b|rsync|corpus:ask|get-secret-value|create-access-key|\.env|operator\.env|\b(?:print)?env\b|environ|"
                       r"\b(?:export|declare|typeset) -[px]\b|\b(?:ba|z|da|k)?sh\b|"
                       r"\b(?:export|set|declare)\s*(?:$|[|;&)\n])")
 
