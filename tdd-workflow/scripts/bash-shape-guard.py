@@ -96,6 +96,7 @@ a forced worktree removal, a hook bypass on what is pushed, pattern pkill, `dock
 production secrets prune, an own `ssh -L` to the corpus box, removing the corpus
 cutover lock, writing the owner's approval file, a provider key fetched into a file,
 a file directly under /tmp sent to a server, another user's file there run,
+an rsync that gives /tmp or another system folder its source's owner or mode,
 an environment read by value: an env file, a container, a process; a container's commands printed whole). They live in
 standing_refusals.py, which says where each applies and why; this hook runs them so
 they cost no process of their own.

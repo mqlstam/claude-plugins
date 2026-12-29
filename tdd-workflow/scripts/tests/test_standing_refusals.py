@@ -623,6 +623,62 @@ class SessionRulesTest(Checkouts):
                 self.assertIsNone(self.refusal(command, self.lane))
         self.assertIsNone(self.refusal("ssh box bash -s < /tmp/r.sh", self.other))
 
+    def test_an_rsync_never_gives_a_system_folder_its_sources_owner_or_mode(self):
+        """`rsync -a bin/ host:/tmp/` as root made /tmp the source's owner's, mode 755. What each option does to the
+        target folder was read from rsync 3.5.2 on test folders. Texts only: nothing here is run."""
+        for command in (
+                "rsync -a bin/ arms/ box:/tmp/",
+                "sudo rsync -avz --delete ./out/. root@box:/tmp",
+                "rsync --archive -e 'ssh -p 22' \"$D/\" \"$H:/var/tmp/\"",
+                "cd ~/x && rsync -a . /tmp/",
+                "cd /tmp && rsync -a ~/x/ ./",
+                "rsync -rp x/ /etc/",
+                "rsync -rA x/ box:/opt",
+                "rsync -r --owner x/ box:/home/",
+                "rsync -a rootfs/ box:/",
+                "rsync -a box:x/ /private/tmp/",
+                "rsync -a a.txt x/ box:/usr/",
+                "rsync --no-perms --no-owner --no-group -a x/ box:/tmp/",  # -a after them switches them on again
+                "rsync -a --no-perms x/ box:/tmp/",
+                "bash ~/.ops/slot.sh rsync -a x/ box:/tmp/",
+                "cd rootfs && rsync -aR . box:/",
+                "rsync -aR ./etc/x box:/",
+                "rsync -aR rootfs/./ box:/",
+                "rsync -aR --no-implied-dirs . box:/",
+                "rsync -aA --no-perms --no-owner --no-group --omit-dir-times x/ box:/tmp/",  # the ACLs still go along
+                "cd /tmp\nmkdir -p zz-none; cd zz-none; rsync -a ~/x/ box:/tmp/",
+                "ssh box 'cd /tmp && rsync -a /srv/x/ .'",
+                "ssh box 'sudo rsync -a /srv/x/ /var/'"):
+            with self.subTest(command=command):
+                self.refused(command, self.lane, "itself the owner, group or mode of")
+        for command in (
+                "rsync -a bin/ box:/tmp/lane-7/",
+                "rsync -a bin/ /var/www/",
+                "rsync -a bin box:/tmp/",  # makes /tmp/bin
+                "rsync -a bin/* box:/opt/",
+                "rsync -a --no-perms --no-owner --no-group --omit-dir-times bin/ box:/tmp/",
+                "rsync -a --no-p --no-o --no-g bin/ box:/tmp/",
+                "rsync -rtz bin/ box:/tmp/",
+                "rsync -an bin/ box:/tmp/",
+                "rsync -aR x/ box:/tmp/",
+                "rsync -aR ./build/./etc/nginx box:/",
+                "rsync -aR --no-implied-dirs ./etc/x box:/",
+                "cd /tmp && bash ~/.ops/slot.sh ssh box 'rsync -a /srv/x/ ./'",
+                "rsync -aA --no-perms --no-owner --no-group --no-acls --omit-dir-times x/ box:/tmp/",
+                "cd /tmp\nmkdir -p zz-none\ncd zz-none\nrsync -a ~/x/ .",
+                "cd /tmp && ssh box 'rsync -a /srv/x/ ./'",
+                "rsync -a --files-from=l.txt x/ box:/etc/",
+                "rsync -a /tmp/ ~/scratch/t/",
+                "rsync -a x/ box:tmp/",
+                "rsync -a x/ box::tmp/",
+                "rsync -a --exclude /tmp/ x/ box:y/",
+                "rsync -a box:/etc/",
+                "echo 'rsync -a x/ box:/tmp/'",
+                "git commit -m 'never rsync -a x/ box:/tmp/'"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.refusal(command, self.lane))
+        self.assertIsNone(self.refusal("rsync -a x/ box:/tmp/", self.other))
+
     def test_another_users_file_directly_under_tmp_is_never_run(self):
         """On 2026-12-29 a lane's script was denied by root's old file of that name, and root's ran. `old.sh`
         stands for such a file, `mine.sh` for one of this user. Texts only: nothing here is run."""

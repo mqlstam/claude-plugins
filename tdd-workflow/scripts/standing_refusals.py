@@ -792,7 +792,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
                 if not c.captured and not _stdout_moved(c.end):
                     c = c._replace(pipe_to=c.pipe_to + pipe_to, end=c.end + parsed[j][1],
                                    redirects=c.redirects + ([] if c.pipe_to or pipe_to else redirects))
-                out.append(c._replace(line=line, host=c.host or host, at=c.at or there,
+                out.append(c._replace(line=line, host=c.host or host, at=c.at or ("" if prog == "ssh" or c.remote and not remote else there),
                                       argument=c.argument or not n and body is handed,
                                       captured=c.captured or this.captured,
                                       sudo=c.sudo or sudos[k] or elevated and body in stdin))
@@ -1477,21 +1477,28 @@ def _psql_files(args: list[str]) -> list[str]:
     return out
 
 
-def _copied_to_a_host(prog: str, args: list[str], cwd: str | None) -> list[str]:
-    """The files an scp or rsync copies to a host. A folder is no shared name: agents keep one of their own."""
+def _copy_words(prog: str, args: list[str]) -> tuple[list[str], list[str]]:
+    """The operands of an scp or rsync, and its options in their order: each letter, and each long one in full."""
     letters, long = _COPY_TAKES[prog]
-    operands, flags, i = [], "", 0
+    operands, options, i = [], [], 0
     while i < len(args):
         a = args[i]
         if a.startswith("--"):
+            options.append(a)
             i += a in long
         elif a.startswith("-") and len(a) > 1:
             taker = re.search(f"[{letters}]", a)
-            flags += a[1:taker.start() if taker else None]
+            options += a[1:taker.start() if taker else None]
             i += bool(taker) and taker.end() == len(a)
         else:
             operands.append(a)
         i += 1
+    return operands, options
+
+
+def _copied_to_a_host(prog: str, args: list[str], cwd: str | None) -> list[str]:
+    """The files an scp or rsync copies to a host. A folder is no shared name: agents keep one of their own."""
+    operands, flags = _copy_words(prog, args)
     if not operands or not _REMOTE_PATH.match(operands[-1]):
         return []
 
@@ -1535,6 +1542,57 @@ def shared_tmp_rule(cmd: Cmd) -> str | None:
             "when another chat has a file of that name, its content can go out in place of yours. Instead, "
             f"{inline}keep the file in a folder of your own: `node scripts/scratch-owner.mjs mark <name>` makes one "
             "and prints its path")
+
+
+_SYSTEM_FOLDER = re.compile(r"^(?:/private)?/(?:tmp|var|var/tmp|etc|usr|home|opt)$|^/$")
+# What an rsync option switches on or off, in the order given: p(erms), o(wner), g(roup), A(CLs), r(ecursion).
+_RSYNC_KEEPS = {"a": "pogr", "--archive": "pogr", "p": "p", "--perms": "p", "A": "pA", "--acls": "pA", "o": "o",
+                "--owner": "o", "g": "g", "--group": "g", "r": "r", "--recursive": "r", "d": "r", "--dirs": "r"}
+_RSYNC_DROPS = {"--no-perms": "p", "--no-p": "p", "--no-owner": "o", "--no-o": "o", "--no-group": "g", "--no-g": "g",
+                "--no-acls": "A", "--no-A": "A", "--no-recursive": "r", "--no-r": "r"}
+_RSYNC_SPARES = {"n", "--dry-run", "--list-only", "--files-from", "--server"}  # nothing written, or only listed files
+
+
+def _onto_the_target(source: str, options: set[str]) -> bool:
+    """Whether an rsync source stands for the target folder itself: `x/`, `x/.`, `.`. With -R its path is made
+    under the target, from the last `/./` on, so there only `.` does, and the `.` that `./x` starts with."""
+    path = _REMOTE_PATH.sub("", source)
+    if not options & {"R", "--relative"}:
+        return bool(re.search(r"(?:^|/)\.{0,2}$", path))
+    _, marked, rest = path.rpartition("/./")
+    if marked:
+        return rest in ("", ".")
+    return path in (".", "./") or path.startswith("./") and "--no-implied-dirs" not in options
+
+
+def system_folder_rule(cmd: Cmd) -> str | None:
+    """An rsync that gives a shared system folder the owner or mode of its source. On 2026-12-07 `rsync -a bin/
+    host:/tmp/`, as root, very likely did so to a server's /tmp: apt could not check a signature for three weeks."""
+    if os.path.basename(cmd.words[0]) != "rsync":
+        return None
+    operands, options = _copy_words("rsync", cmd.words[1:])
+    named = {o.split("=")[0] for o in options}
+    if len(operands) < 2 or _RSYNC_SPARES & named:
+        return None
+    keeps: set[str] = set()
+    for o in options:
+        keeps = (keeps | set(_RSYNC_KEEPS.get(o, ""))) - set(_RSYNC_DROPS.get(o, ""))
+    source = next((s for s in operands[:-1] if _onto_the_target(s, named)), None)
+    if source is None or "r" not in keeps or keeps == {"r"}:
+        return None
+    host = _REMOTE_PATH.match(operands[-1])
+    to = operands[-1][host.end():] if host else operands[-1]
+    if operands[-1].startswith("rsync://") or to.startswith(":"):  # a module of an rsync server, not a path
+        return None
+    if not to.startswith("/"):
+        to = "" if host else os.path.join(cmd.at if cmd.remote else cmd.cwd or "", to)
+    if not _SYSTEM_FOLDER.match(re.sub(r"^//+", "/", os.path.normpath(to))):
+        return None
+    return (f"this rsync gives {operands[-1]} itself the owner, group or mode of {source}: a source ending in `/` "
+            "(with -R, one that starts with `./`) stands for the target folder, and -a, -p, -o, -g and -A keep those. A shared system folder with another "
+            "owner or mode breaks what relies on it, such as the system's updates. Copy into a folder of your own "
+            f"under it, or put `--no-perms --no-owner --no-group{' --no-acls' * ('A' in keeps)} --omit-dir-times` after the option that keeps them "
+            "(before it, they do nothing)")
 
 
 _INTERPRETERS = re.compile(r"^(?:python[\d.]*|node|tsx|bun|deno|(?:ba|z|da|k)?sh)$")
@@ -1627,7 +1685,7 @@ def foreign_script(cmds: list[Cmd]) -> str | None:
 
 
 SESSION_RULES = (pkill_rule, secrets_prune_rule, docker_prune_rule, ssh_forward_rule, cutover_lock_rule,
-                 approval_file_rule, key_to_disk_rule, shared_tmp_rule)
+                 approval_file_rule, key_to_disk_rule, shared_tmp_rule, system_folder_rule)
 
 # Words without which no rule can fire: a command naming none of them is not read.
 _TRIGGER = re.compile(r"git|\brm\b|pkill|killall|secrets|docker|ssh|corpus-cutover|release-approval|keys|"
@@ -1696,6 +1754,8 @@ def refusal(command: str, cwd: str | None, resolver: Resolver | None = None) -> 
                           "`cd <directory> && …`, so that nothing runs when it fails") * stays
         if session_guarded:
             for rule in SESSION_RULES:
+                if stays and rule is system_folder_rule:
+                    continue  # `mkdir x; cd x; rsync -a ~/y/ .` runs in x: only an absolute target counts, read above
                 why = rule(cmd)
                 if why:
                     return why
