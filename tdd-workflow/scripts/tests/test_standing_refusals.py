@@ -695,9 +695,12 @@ class SessionRulesTest(Checkouts):
                 "find /tmp -maxdepth 1 -name 'x*' -delete",
                 "find /tmp/ -type f -iname '*.log' -exec rm -f {} +",
                 "find /tmp -name 'x*' -exec rm {} \\;",
+                "find /tmp -name 'x*' ! -name 'x.keep' -delete",
+                "find /tmp -name 's2093-*' -o -name 'x*' -delete",
+                "cd /tmp && find -L -name 'x*' -delete",
                 "find /tmp/x* -delete"):
             with self.subTest(command=command):
-                self.refused(command, self.lane, "also matches files of other chats")
+                self.refused(command, self.lane, "can also match files of other chats")
         for command in (
                 "rm -f /tmp/x.log",
                 "rm -f /tmp/s1942-* /tmp/2093-*.json /tmp/ck-*.log",
@@ -709,6 +712,8 @@ class SessionRulesTest(Checkouts):
                 "rm -f ~/tmp/x* ./tmp/x* tmp/*",
                 "find /tmp/lane-7 -name '*.log' -delete",
                 "find /tmp -maxdepth 1 -name '2057f-*' -delete",
+                "find /tmp -maxdepth 1 -name 's2093-*' ! -name '*.keep' -delete",
+                "find /tmp -name 's2093-*' -not -iname '*.md' -name '*.log' -delete",
                 "find /tmp -name '*.log'",
                 "find /tmp -name '*.log' -exec grep -l rm {} +",
                 "ls /tmp/x.*; cat /tmp/x.*",

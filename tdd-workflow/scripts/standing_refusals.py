@@ -1620,15 +1620,20 @@ def wide_tmp_delete_rule(cmd: Cmd) -> str | None:
         wide = [a for a in args if not a.startswith("-") and _broad(under_tmp(a) or "")]
     elif prog == "find" and ("-delete" in args or any(
             a in ("-exec", "-execdir") and os.path.basename(b) == "rm" for a, b in zip(args, args[1:]))):
-        roots = list(itertools.takewhile(lambda a: not a.startswith(("-", "(", "!")), args))
+        tests = list(itertools.dropwhile(lambda a: a in ("-L", "-H", "-P"), args))
+        roots = list(itertools.takewhile(lambda a: not a.startswith(("-", "(", "!")), tests)) or ["."]
         wide = [a for a in roots if _broad(under_tmp(a) or "")]
         if any(_TMP_FOLDER.match(os.path.normpath(os.path.join(base, a))) for a in roots):
-            wide += [v for v in _values(args, "-name", "-iname") if _broad(v)]
+            # What `! -name` names is spared. The names of one find all have to hold, so one of one's own is enough.
+            names = [v for before, a, v in zip(["", *tests], tests, tests[1:])
+                     if a in ("-name", "-iname") and before not in ("!", "-not")]
+            short = [v for v in names if _broad(v)]
+            wide += short if len(short) == len(names) or {"-o", "-or"} & set(tests) else []
     else:
         return None
     if not wide:
         return None
-    return (f"`{wide[0]}` directly under /tmp also matches files of other chats, which work there under the same "
+    return (f"`{wide[0]}` directly under /tmp can also match files of other chats, which work there under the same "
             "user. Delete your own files by their full name, or by a wildcard that starts with a name only you use. "
             "Next time keep them in a folder of your own (`mktemp -d`), and delete that folder")
 
