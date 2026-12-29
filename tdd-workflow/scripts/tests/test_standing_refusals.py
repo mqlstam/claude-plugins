@@ -643,6 +643,8 @@ class SessionRulesTest(Checkouts):
                 "bash ~/.ops/slot.sh rsync -a x/ box:/tmp/",
                 "cd rootfs && rsync -aR . box:/",
                 "rsync -aR ./etc/x box:/",
+                "rsync -aR rootfs/./ box:/",
+                "rsync -aR --no-implied-dirs . box:/",
                 "rsync -aA --no-perms --no-owner --no-group --omit-dir-times x/ box:/tmp/",  # the ACLs still go along
                 "cd /tmp\nmkdir -p zz-none; cd zz-none; rsync -a ~/x/ box:/tmp/",
                 "ssh box 'cd /tmp && rsync -a /srv/x/ .'",
@@ -659,6 +661,9 @@ class SessionRulesTest(Checkouts):
                 "rsync -rtz bin/ box:/tmp/",
                 "rsync -an bin/ box:/tmp/",
                 "rsync -aR x/ box:/tmp/",
+                "rsync -aR ./build/./etc/nginx box:/",
+                "rsync -aR --no-implied-dirs ./etc/x box:/",
+                "cd /tmp && bash ~/.ops/slot.sh ssh box 'rsync -a /srv/x/ ./'",
                 "rsync -aA --no-perms --no-owner --no-group --no-acls --omit-dir-times x/ box:/tmp/",
                 "cd /tmp\nmkdir -p zz-none\ncd zz-none\nrsync -a ~/x/ .",
                 "cd /tmp && ssh box 'rsync -a /srv/x/ ./'",

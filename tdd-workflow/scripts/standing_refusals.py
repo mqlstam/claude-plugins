@@ -792,7 +792,7 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
                 if not c.captured and not _stdout_moved(c.end):
                     c = c._replace(pipe_to=c.pipe_to + pipe_to, end=c.end + parsed[j][1],
                                    redirects=c.redirects + ([] if c.pipe_to or pipe_to else redirects))
-                out.append(c._replace(line=line, host=c.host or host, at=c.at or ("" if prog == "ssh" else there),
+                out.append(c._replace(line=line, host=c.host or host, at=c.at or ("" if prog == "ssh" or c.remote and not remote else there),
                                       argument=c.argument or not n and body is handed,
                                       captured=c.captured or this.captured,
                                       sudo=c.sudo or sudos[k] or elevated and body in stdin))
@@ -1549,10 +1549,20 @@ _SYSTEM_FOLDER = re.compile(r"^(?:/private)?/(?:tmp|var|var/tmp|etc|usr|home|opt
 _RSYNC_KEEPS = {"a": "pogr", "--archive": "pogr", "p": "p", "--perms": "p", "A": "pA", "--acls": "pA", "o": "o",
                 "--owner": "o", "g": "g", "--group": "g", "r": "r", "--recursive": "r", "d": "r", "--dirs": "r"}
 _RSYNC_DROPS = {"--no-perms": "p", "--no-p": "p", "--no-owner": "o", "--no-o": "o", "--no-group": "g", "--no-g": "g",
-                "--no-acls": "A", "--no-A": "A"}
+                "--no-acls": "A", "--no-A": "A", "--no-recursive": "r", "--no-r": "r"}
 _RSYNC_SPARES = {"n", "--dry-run", "--list-only", "--files-from", "--server"}  # nothing written, or only listed files
-# The sources that stand for the target folder itself; with -R, which makes the source's path under it, only these.
-_RSYNC_ONTO, _RSYNC_ONTO_RELATIVE = re.compile(r"(?:^|[/:])\.{0,2}$"), re.compile(r"^(?:[^/:]+:)?\.(?:/|$)|/\./$")
+
+
+def _onto_the_target(source: str, options: set[str]) -> bool:
+    """Whether an rsync source stands for the target folder itself: `x/`, `x/.`, `.`. With -R its path is made
+    under the target, from the last `/./` on, so there only `.` does, and the `.` that `./x` starts with."""
+    path = _REMOTE_PATH.sub("", source)
+    if not options & {"R", "--relative"}:
+        return bool(re.search(r"(?:^|/)\.{0,2}$", path))
+    _, marked, rest = path.rpartition("/./")
+    if marked:
+        return rest in ("", ".")
+    return path in (".", "./") or path.startswith("./") and "--no-implied-dirs" not in options
 
 
 def system_folder_rule(cmd: Cmd) -> str | None:
@@ -1567,8 +1577,7 @@ def system_folder_rule(cmd: Cmd) -> str | None:
     keeps: set[str] = set()
     for o in options:
         keeps = (keeps | set(_RSYNC_KEEPS.get(o, ""))) - set(_RSYNC_DROPS.get(o, ""))
-    onto = _RSYNC_ONTO_RELATIVE if named & {"R", "--relative"} else _RSYNC_ONTO
-    source = next((s for s in operands[:-1] if onto.search(s)), None)
+    source = next((s for s in operands[:-1] if _onto_the_target(s, named)), None)
     if source is None or "r" not in keeps or keeps == {"r"}:
         return None
     host = _REMOTE_PATH.match(operands[-1])
