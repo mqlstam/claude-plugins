@@ -1431,12 +1431,65 @@ def _inspect(cmd: Cmd, args: list[str], kind: str) -> str | None:
             "image, network or volume: `docker image|network|volume inspect <name>`")
 
 
+# A name of every lane's: a file directly under the system's /tmp. `$$` or another expansion in
+# the name is not read, and passes.
+_SHARED_TMP = re.compile(r"^(?:/private)?/tmp/[^/$`*?]+$")
+_FEEDERS = env_reads._READERS | {"envsubst", "zcat", "gzip", "gunzip", "tar"}  # hand a file on through a pipe
+_REMOTE_PATH = re.compile(r"^(?:rsync://|[^/:]+:)")
+
+
+def _sender(words: list[str]) -> str | None:
+    """The program among these that runs what it is given on a server or in a database, also behind a
+    wrapper script (`bash scripts/x.sh ssh box`)."""
+    prog = os.path.basename(words[0])
+    if prog in ("ssh", "psql"):
+        return prog
+    if prog in ("docker", "podman", "docker-compose") and env_reads.container_command(words) and "exec" in words:
+        return f"{prog} exec"
+    if prog == "pnpm" and "corpus:ask" in words:
+        return "corpus:ask"
+    if prog in _SHELLS or prog.endswith(".sh"):
+        k = next((i for i, w in enumerate(words) if i and os.path.basename(w) in ("ssh", "psql", "docker")), None)
+        return _sender(words[k:]) if k else None
+    return None
+
+
+def shared_tmp_rule(cmd: Cmd) -> str | None:
+    """A file directly under /tmp sent to a server. Two lanes sent another lane's file on 2026-12-29: it stood
+    there under the same name as another user's, so `cat > /tmp/q1.sql` was denied and the next line sent it.
+    So a write of the file in the same command does not make it one's own."""
+    if cmd.remote:
+        return None
+    w, prog = cmd.words, os.path.basename(cmd.words[0])
+    read = [t for op, t in cmd.redirects if op in ("<", "0<")]
+    to = _sender(w)
+    if prog == "psql":
+        read += _values(w[1:], "-f", "--file")
+    elif prog in ("scp", "rsync"):
+        operands = [a for a in w[1:] if not a.startswith("-")]
+        if operands and _REMOTE_PATH.match(operands[-1]):
+            to, read = prog, operands[:-1]
+    elif not to:
+        to = next(filter(None, map(_sender, cmd.pipe_to)), None)
+        read += w[1:] if prog in _FEEDERS else []
+    if not to:
+        return None
+    path = next((p for p in (_resolve(cmd.cwd, t, logical=True) for t in read) if p and _SHARED_TMP.match(p)), None)
+    if not path:
+        return None
+    inline = "" if to in ("scp", "rsync") else f"give the content inline (`{to} … <<'EOF'`), or "
+    return (f"this gives {path} to `{to}`, and a name directly under /tmp is shared by every chat on this machine: "
+            "when another one's file already has it, your write is denied and the next command sends theirs. Instead, "
+            f"{inline}keep the file in a folder of your own: `node scripts/scratch-owner.mjs mark <name>` makes one "
+            "and prints its path")
+
+
 SESSION_RULES = (pkill_rule, secrets_prune_rule, docker_prune_rule, ssh_forward_rule, cutover_lock_rule,
-                 approval_file_rule, key_to_disk_rule)
+                 approval_file_rule, key_to_disk_rule, shared_tmp_rule)
 
 # Words without which no rule can fire: a command naming none of them is not read.
 _TRIGGER = re.compile(r"git|\brm\b|pkill|killall|secrets|docker|ssh|corpus-cutover|release-approval|keys|"
-                      r"get-secret-value|create-access-key|\.env|operator\.env|\b(?:print)?env\b|environ|"
+                      r"psql|\bscp\b|rsync|corpus:ask|get-secret-value|create-access-key|\.env|operator\.env|\b(?:print)?env\b|environ|"
                       r"\b(?:export|declare|typeset) -[px]\b|\b(?:ba|z|da|k)?sh\b|"
                       r"\b(?:export|set|declare)\s*(?:$|[|;&)\n])")
 

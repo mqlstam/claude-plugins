@@ -562,6 +562,47 @@ class SessionRulesTest(Checkouts):
         self.allowed("az cognitiveservices account keys list -n x -g y --query key1 -o tsv > /dev/null")
         self.allowed("aws iam list-access-keys --user-name u > /tmp/meta.json")
 
+    def test_a_file_directly_under_tmp_is_never_sent_to_a_server(self):
+        """On 2026-12-29 two lanes sent another lane's file: theirs could not be written under its name."""
+        write = "cat > /tmp/q1.sql <<'E'\nselect 1;\nE\n"
+        for command in (
+                write + "timeout 45 ssh -o ConnectTimeout=10 me@box \"docker exec -i pg psql -At\" < /tmp/q1.sql; echo exit=$?",
+                write + "timeout 50 ssh box 'docker exec -i pg psql' < ~/q.sql > /tmp/ev.csv; "
+                        "timeout 50 ssh -o BatchMode=yes box bash -s < /tmp/r.sh > /tmp/runs.csv",
+                write + "ssh box psql < /tmp/q1.sql",
+                "cat /tmp/r.sh | ssh box bash -s",
+                "sed s/a/b/ /tmp/r.sh | sudo ssh box 'bash -s'",
+                "cd /tmp && ssh box 'bash -s' < r.sh",
+                "ssh box 'bash -s' < /private/tmp/r.sh",
+                "bash -c 'ssh box bash -s < /tmp/r.sh'",
+                "~/scratch/x/read.sh timeout 60 ssh box bash -s < /tmp/r.sh",
+                "docker exec -i pg psql -U me < /tmp/q1.sql",
+                "docker compose exec -T pg psql < /tmp/q1.sql",
+                "psql -h box -f /tmp/q1.sql",
+                "psql --file=/tmp/q1.sql",
+                "pnpm -s corpus:ask - < /tmp/q1.sql",
+                "scp -q /tmp/r.sh me@box:/tmp/r.sh",
+                "rsync -a /tmp/r.sh box:x/"):
+            with self.subTest(command=command):
+                self.refused(command, self.lane, "a name directly under /tmp is shared")
+        for command in (
+                "ssh box 'bash -s' > /tmp/out.log 2>&1 <<'E'\nuptime\nE\ntail -5 /tmp/out.log",
+                "ssh box uptime | tee /tmp/up.log; cat /tmp/up.log | grep load",
+                "ssh box 'bash -s' < ~/scratch/task/r.sh",
+                "ssh box 'bash -s' < /tmp/lane-7/r.sh",
+                "cat > /tmp/q.$$ <<'E'\nselect 1\nE\nssh box psql < /tmp/q.$$; rm -f /tmp/q.$$",
+                "f=$(mktemp); ssh box psql < \"$f\"",
+                "scp box:/tmp/report.csv /tmp/report.csv",
+                "rsync -a box:x/ /tmp/x",
+                "ssh box 'psql -f /tmp/q1.sql'",  # a file of that box
+                "docker exec pg psql -f /tmp/q1.sql",  # a file in the container
+                "while read -r b; do ssh -n \"$b\" uptime; done < /tmp/boxes.txt",
+                "grep -c x < /tmp/a.log; docker ps",
+                "git commit -m 'never ssh box < /tmp/r.sh'"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.refusal(command, self.lane))
+        self.assertIsNone(self.refusal("ssh box bash -s < /tmp/r.sh", self.other))
+
     def test_an_env_file_printed_whole(self):
         self.refused("cat ~/scratch/qw/app/.env", word="cut -d= -f1")
         self.allowed("tail -3 packages/web/.env.local | sed 's/=.*/=…/'")
