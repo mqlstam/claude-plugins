@@ -679,8 +679,9 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
             if int(m.group(1)) == tag:
                 # `echo "$(…)"` prints it, into its own pipe; any other command uses it.
                 shown = bool(words) and os.path.basename(words[0]) in ("echo", "printf") and not _stdout_moved(redirects)
-                body = re.sub(r"^\s*<\s*(?=[^<(\s])", "cat ", substituted[int(m.group(2))])  # `$(<f)` is `$(cat f)`
-                out += [c._replace(captured=c.captured or not shown, line=line, word_of=c.word_of or tuple(words),
+                body = re.sub(r"^\s*<\s*([^<(\s]\S*)\s*$", r"cat \1", substituted[int(m.group(2))])  # `$(<f)` is `$(cat f)`
+                out += [c._replace(captured=c.captured or not shown, line=line, word_of=c.word_of or tuple(
+                    words if any(m.group(0) in w for w in words) else ()),
                                    pipe_to=c.pipe_to + (pipe_to if shown else [])) for c in commands(
                     body, None if here == _UNKNOWN else here, remote, depth + 1, reading,
                     envs[k])]
@@ -1512,7 +1513,9 @@ def shared_tmp_rule(cmd: Cmd) -> str | None:
     elif not to and prog in _FEEDERS:
         # `xargs -I{} ssh {}` takes words from the pipe, not a script.
         to = next(filter(None, (_sender(w) for w in cmd.pipe_to if not any("{}" in a for a in w))), [])
-        to = to or (_sender(list(cmd.word_of)) if prog in ("cat", "envsubst") and not cmd.pipe_to else [])
+        # As a word: its whole content (`$(cat f)`, `$(cat f | base64)`), not a line or a count of it.
+        whole = all(os.path.basename(w[0]) in ("cat", "envsubst", "base64", "gzip") for w in [cmd.words, *cmd.pipe_to])
+        to = to or (_sender(list(cmd.word_of)) if whole else [])
         read += cmd.words[1:]
     if not to:
         return None
@@ -1524,7 +1527,7 @@ def shared_tmp_rule(cmd: Cmd) -> str | None:
         "docker", "podman", "docker-compose") else name
     inline = "" if prog in _COPY_TAKES else f"write the content in the command (`{name} … <<'EOF'`), or "
     return (f"this gives {path} to `{name}`, and a name directly under /tmp is shared by every chat on this machine: "
-            "when another one's file already has it, your write is denied and the next command sends theirs. Instead, "
+            "when another chat has a file of that name, its content can go out in place of yours. Instead, "
             f"{inline}keep the file in a folder of your own: `node scripts/scratch-owner.mjs mark <name>` makes one "
             "and prints its path")
 

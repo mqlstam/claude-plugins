@@ -584,6 +584,8 @@ class SessionRulesTest(Checkouts):
                 "pnpm operator-env exec -- psql -f /tmp/q1.sql",
                 "ssh box \"$(cat /tmp/r.sh)\"",
                 "docker exec pg psql -c \"$(</tmp/q1.sql)\"",
+                "ssh box \"echo $(base64 -w0 /tmp/r.sh) | base64 -d | bash\"",
+                "ssh box \"echo $(cat /tmp/r.sh | base64) | base64 -d | bash\"",
                 "docker compose run --rm -T pg psql < /tmp/q1.sql",
                 "scp -i ~/.ssh/key /tmp/r.sh box:x/",
                 "rsync /tmp/r.sh box:x/ --chmod 644",
@@ -610,6 +612,8 @@ class SessionRulesTest(Checkouts):
                 "ssh box 'cat \"$(cat /tmp/name)\"'",  # read on that box
                 "psql -c 'select 1' -o /tmp/out.txt",
                 "x=$(cat /tmp/a.log); ssh box uptime",
+                "PGPASSWORD=$(cat /tmp/pw) psql -h box -c 'select 1'",
+                "ssh box \"echo $(</tmp/a.log wc -l) $(cat /tmp/a.log | wc -l)\"",
                 "ssh box 'psql -f /tmp/q1.sql'",  # a file of that box
                 "docker exec pg psql -f /tmp/q1.sql",  # a file in the container
                 "while read -r b; do ssh -n \"$b\" uptime; done < /tmp/boxes.txt",
@@ -618,6 +622,10 @@ class SessionRulesTest(Checkouts):
             with self.subTest(command=command):
                 self.assertIsNone(self.refusal(command, self.lane))
         self.assertIsNone(self.refusal("ssh box bash -s < /tmp/r.sh", self.other))
+
+    def test_a_program_that_reads_a_file_in_a_substitution_is_no_cat(self):
+        self.assertIsNone(self.refusal('echo "$(<.env cut -d= -f1)"', self.lane))
+        self.refused('echo "$(<.env)"', self.lane)
 
     def test_an_env_file_printed_whole(self):
         self.refused("cat ~/scratch/qw/app/.env", word="cut -d= -f1")
