@@ -76,22 +76,22 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Bash|Read|Grep|mcp__.*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/run-cached.py\" secret-output-mask.py",
-            "timeout": 10
-          }
-        ]
-      },
-      {
         "matcher": "Bash|Write",
         "hooks": [
           {
             "type": "command",
             "command": "bash -c 'f=\"$HOME/.cache/endoxia/sweep-checkout/scripts/scratch-mark-hook.sh\"; [ ! -f \"$f\" ] || bash \"$f\" || :'",
             "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|Read|Grep|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/run-cached.py\" secret-output-mask.py || exit 1",
+            "timeout": 10
           }
         ]
       }
