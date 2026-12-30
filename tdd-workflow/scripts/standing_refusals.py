@@ -1781,13 +1781,17 @@ def _script_refusal(script: Script, repository: env_reads.Repository, depth: int
     return None
 
 
-_TO_FILE = (">", ">>", ">|", "1>", "1>>", "&>", "&>>")
+_TO_FILE = (">", ">>", ">|", "1>", "1>>", "&>", "&>>", ">&")
 _SHOWS_FILE = env_reads._READERS | {"jq", "yq", "gojq"}
 
 
 def _rendered_to(cmd: Cmd) -> tuple[Cmd, str] | None:
     """A command that writes its output to a file, as it would run without that, and the file."""
-    target = next((t for op, t in reversed(cmd.end if cmd.pipe_to else cmd.redirects) if op in _TO_FILE), None)
+    for i, stage in enumerate(cmd.pipe_to):  # `… | tee f >/dev/null`
+        files = [w for w in stage[1:] if not w.startswith("-")]
+        if os.path.basename(stage[0]) == "tee" and files:
+            return cmd._replace(pipe_to=cmd.pipe_to[:i], redirects=[], end=[]), files[0]
+    target = next((t for op, t in reversed(cmd.end if cmd.pipe_to else cmd.redirects) if op in _TO_FILE and not t.isdigit()), None)
     if target:
         return cmd._replace(redirects=[], end=[]), target
     if "compose" in cmd.words[0:4] or os.path.basename(cmd.words[0]) == "docker-compose":
@@ -1816,9 +1820,13 @@ def _shown_after(cmds: list[Cmd], scripts: list[Script], repository: env_reads.R
         for reader in cmds[k + 1:]:
             if reader.words in cmd.pipe_to and reader.line == cmd.line and reader.end == cmd.end:
                 continue  # its own pipeline
-            if any(op in _TO_FILE and ">>" not in op and same(t, reader.cwd) for op, t in reader.redirects):
+            into = [r for r in reader.redirects if r[0] in _TO_FILE and ">>" not in r[0] and same(r[1], reader.cwd)]
+            # `{ env; date; } > f` is one redirection, the same object in each command of the group.
+            if any(r is not own for r in into for own in cmd.redirects if own[1] == target) and \
+                    not any(r is own for r in into for own in cmd.redirects):
                 break  # written anew: what is shown after this is another output
-            if os.path.basename(reader.words[0]) not in _SHOWS_FILE or reader.host != cmd.host or \
+            shows = os.path.basename(reader.words[0]) in _SHOWS_FILE or reader.words[1:3] == ["-m", "json.tool"]
+            if not shows or reader.host != cmd.host or \
                     reader.captured or _stdout_moved(reader.redirects) or _stdout_moved(reader.end):
                 continue
             left = [w for w in reader.words[1:] if not same(w, reader.cwd)]

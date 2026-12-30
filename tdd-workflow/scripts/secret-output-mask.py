@@ -154,7 +154,8 @@ def held_values(files: list[str]) -> dict[str, str]:
                 value = login[1]
             elif not secret and not (whole and random_looking(value) and not _NO_SECRET.search(name.upper())):
                 continue
-            if len(value) < HELD_MIN or re.match(r"[~/$]|\w+://", value) or " " in value:
+            if len(value) < HELD_MIN or re.match(r"[~$]|\w+://", value) or " " in value or \
+                    value.startswith("/") and not random_looking(value):  # a path
                 continue
             out.setdefault(value, name)
             raw = value.encode()

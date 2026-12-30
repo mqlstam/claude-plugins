@@ -55,11 +55,12 @@ class SecretOutputMask(unittest.TestCase):
                 self.assertIn("[masked: ACME_", shown)
 
     def test_a_value_with_a_comment_and_one_in_a_folders_env_file_are_held(self):
-        a, b, c = made_up(40, "a"), made_up(40, "b"), made_up(40, "c")
+        a, b, c = made_up(40, "a"), "/" + made_up(40, "b"), made_up(40, "c")
         os.makedirs(os.path.join(self.repo, "packages", "core"))
-        self.write(os.path.join(self.repo, ".env"), f"A_API_KEY={a} # a note\nB_API_KEY=\"{b}\" # a note\n")
+        self.write(os.path.join(self.repo, ".env"), f"D_API_KEY=/etc/acme/client.key\nA_API_KEY={a} # a note\nB_API_KEY=\"{b}\" # a note\n")
         self.write(os.path.join(self.repo, "packages", "core", ".env.old"), f"C_API_KEY={c}\n")
         self.assertEqual(self.stdout(f"{a} {b} {c}"), "[masked: A_API_KEY] [masked: B_API_KEY] [masked: C_API_KEY]")
+        self.assertEqual(self.stdout("reads /etc/acme/client.key"), "reads /etc/acme/client.key")
 
     def test_a_value_the_repository_publishes_stays_readable(self):
         self.write(os.path.join(self.repo, ".env"), "DEV_PASSWORD=local-development-1\n")

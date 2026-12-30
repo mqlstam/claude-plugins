@@ -21,12 +21,15 @@ import os
 import re
 import shlex
 
+import program_prints
+
 ENV_FILE = re.compile(r"^(?:\.env(?:[.*?][\w.*?-]*)?|operator\.env)$")
 ENV_EXAMPLE = re.compile(r"\.(?:example|sample|template|dist|defaults)$")
 _PROCESS_ENV = re.compile(r"^/proc/([^/]+)/environ$")
 _READERS = {"cat", "bat", "less", "more", "head", "tail", "nl", "strings", "xxd", "od", "tac", "batcat", "grep",
             "egrep", "fgrep", "rg", "zgrep", "sed", "awk", "gawk", "mawk", "cut", "sort", "tr", "diff", "comm",
             "base64", "column", "paste", "uniq", "xargs"}
+_SHOWS_ALL = {"cat", "less", "more", "head", "tail", "sort", "tee", "nl", "column"}
 _GREPS = {"grep", "egrep", "fgrep", "rg", "zgrep"}
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 _HELPER = os.path.join("scripts", "settings-read.mjs")
@@ -45,12 +48,6 @@ _NAMES_IN_CODE = re.compile(r"(?:Object\.keys|sorted|list|len)\(\s*(?:process\.e
 # One variable of it, or the whole handed to a child process.
 _ONE_IN_CODE = re.compile(r"\bprocess\.env(?:\??\.\s*[A-Za-z_]|\s*(?:\?\.)?\[)|\bos\.environ(?:\[|\.get\b)"
                           r"|\{[\w\s,:]+\}\s*=\s*process\.env\b|\benv\s*[:=]\s*(?:\{\s*(?:\.\.\.|\*\*))?(?:process\.env|os\.environ)\b")
-_WHOLE = r"(?:process\.env|os\.environb?)\b"
-_PRINTS = re.compile(r"\b(?:p?print|console\.\w+|stdout\.write)\s*\(")
-# The environment a child process gets: `env=dict(os.environ, A="1")`, `env: Object.assign({}, process.env)`.
-_CHILD_ENV = re.compile(r"\benv\s*[:=]\s*(?=\{|dict\(|Object\.assign\()")
-_LOOP = re.compile(rf"\bfor\b\s*\(?\s*(?:const|let|var)?\s*([\w\[\](), ]+?)\s+(?:in|of)\s+[^\n]*?{_WHOLE}")
-_ALIAS = re.compile(rf"(?<![\w.])(\w+)\s*=\s*(?:dict\(\s*)?{_WHOLE}(?:\.copy\(\))?\s*\)?\s*(?=[;\n]|$)")
 _BY_VARIABLE = re.compile(r"\bprocess\.env\s*(?:\?\.)?\[\s*[A-Za-z_]|\bos\.environ(?:\[|\.get\(\s*)\s*[A-Za-z_]")
 
 
@@ -73,37 +70,6 @@ def takes_whole(code: str) -> bool:
     return bool(_IN_CODE.search(rest) or names and _BY_VARIABLE.search(code))
 
 
-def _inside(code: str, at: int) -> str:
-    """What stands between the bracket at `at` and the one that closes it."""
-    depth = 0
-    for i in range(at, min(len(code), at + 5000)):
-        depth += (code[i] in "([{") - (code[i] in ")]}")
-        if not depth:
-            return code[at + 1:i]
-    return code[at + 1:at + 5000]
-
-
-def shows_whole(code: str) -> bool:
-    """Whether a program on this machine prints the environment as a whole. Here a program often copies it for a
-    child, so only what stands inside a print counts, or a loop over it that prints what it loops over."""
-    code = re.sub(r"(?<![\w.])environ\b", "os.environ", code) if re.search(r"\bfrom os import\b[^\n;]*\benviron\b", code) else code
-    for name in {m[1] for m in _ALIAS.finditer(code)}:
-        code = re.sub(rf"(?<![\w.]){re.escape(name)}(?![\w]|\s*[=:](?!=))", "process.env", code)
-    while (child := _CHILD_ENV.search(code)):
-        at = re.compile(r"[({]").search(code, child.end()).start()
-        code = code[:child.start()] + "CHILD" + code[at + len(_inside(code, at)) + 2:]
-    prints = [_inside(code, m.end() - 1) for m in _PRINTS.finditer(code)]
-    if any(_IN_CODE.search(_ONE_IN_CODE.sub("", _NAMES_IN_CODE.sub("", p))) for p in prints):
-        return True
-    if re.search(r"Object\.(?:entries|values)\(\s*process\.env\s*\)[^;\n]*?\.(?:forEach|map)\(", code) and prints:
-        return any(re.search(r"Object\.(?:entries|values)\(\s*process\.env\s*\)[^;\n]*?\.(?:forEach|map)\([^;\n]*?" + _PRINTS.pattern, part)
-                   for part in code.split("\n"))
-    looped = [n for m in _LOOP.finditer(code) for n in re.findall(r"\w+", m[1])[-1:]]
-    values = re.search(r"\.(?:items|values)\(\)|Object\.(?:entries|values)\(", code)
-    return any(values and re.search(rf"\b{n}\b", p) or re.search(rf"{_WHOLE}\s*\[\s*{n}\b|{_WHOLE}\.get\(\s*{n}\b", p)
-               for n in looped for p in prints)
-
-
 def whole_print(stages: list[list[str]]) -> str | None:
     """A system command that shows the environment of other processes or of a service."""
     prog, args = os.path.basename(stages[0][0]), stages[0][1:]
@@ -118,7 +84,8 @@ def whole_print(stages: list[list[str]]) -> str | None:
     if prog == "systemctl":
         named = re.findall(r"(?:^| )(?:-p ?|-P ?|--property[= ]|--value=)(\S+)", " ".join(args))
         if "show-environment" in args or "show" in args and (any("Environment" in n.split(",") for n in named)
-                                                             or not named and len(stages) == 1):
+                                                             or not named and (len(stages) == 1 or
+                                                                               os.path.basename(stages[1][0]) in _SHOWS_ALL)):
             return "this prints a service's environment; name the properties you need: `systemctl show <unit> -p ActiveState,ExecMainStatus`"
     return None
 
@@ -407,7 +374,7 @@ def refusal(cmd, repository: Repository, typed: bool = True) -> str | None:
         if whole and not any(map(prints_no_value, stages)):
             return whole
         if cmd.script:
-            if not shows_whole(cmd.script) or any(map(prints_no_value, stages)):
+            if not program_prints.shows_whole(cmd.script, prog.startswith("python")) or any(map(prints_no_value, stages)):
                 return None
             return (f"this `{prog}` program prints its whole environment, secrets included. Print names only "
                     "(`Object.keys(process.env)`, `sorted(os.environ)`) or one variable by its name")

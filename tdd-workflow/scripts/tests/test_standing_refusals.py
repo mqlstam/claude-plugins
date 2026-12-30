@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -863,7 +864,12 @@ class SessionRulesTest(Checkouts):
                         "docker compose config | sort > r.yml; cat ./r.yml", "docker compose config --format json > r.json; jq . r.json"):
             self.refused(command, word="an env file" if "--environment" in command else "--no-interpolate")
         for command, word in (("env > e.txt; cat e.txt", "then shows it"),
-                              ("docker inspect a > i.json; cat i.json", "then shows it")):
+                              ("docker inspect a > i.json; cat i.json", "then shows it"),
+                              ("{ docker inspect a; date; } > i.json; cat i.json", "then shows it"),
+                              ("(env; date) > e.txt; cat e.txt", "then shows it"),
+                              ("docker inspect a >& i.json; cat i.json", "then shows it"),
+                              ("docker inspect a | tee i.json >/dev/null; cat i.json", "then shows it"),
+                              ("docker inspect a > i.json; python3 -m json.tool i.json", "then shows it")):
             self.refused(command, word=word)
 
     def test_docker_reads_of_named_fields_pass(self):
@@ -1051,7 +1057,9 @@ class SessionRulesTest(Checkouts):
                         "node -e 'Object.entries(process.env).forEach(([k,v])=>console.log(k,v))'",
                         "python3 -c 'import os,pprint; pprint.pprint(dict(os.environ))'", "ps -p 12 e", "ps -wwE -p 12", "systemctl show app",
                         "ps eww -p 12", "ps auxeww | grep node", "systemctl show app -p Environment",
-                        "systemctl --user show-environment"):
+                        "systemctl --user show-environment", "systemctl show app | cat",
+                        "python3 -c 'import os\nfor k in sorted(os.environ): print(k, os.environ[k])'",
+                        "node -e 'const e=process.env; console.log(Object.keys(e).map(k=>k+e[k]).join())'"):
             self.refused(command)
         for command in ("node -e 'console.log(process.env.PORT)'", "node -p 'Object.keys(process.env).join()'",
                         "node -e 'require(\"child_process\").spawnSync(\"ls\", {env: {...process.env, A: 1}})'",
@@ -1062,8 +1070,23 @@ class SessionRulesTest(Checkouts):
                         "python3 -c 'import os, subprocess; print(1); e=dict(os.environ); subprocess.run([\"ls\"], env=e)'",
                         "node -e 'console.log(1); const c={...process.env,A:1}; run(c)'",
                         "ps -u miquel -o pid,etime", "ps axo etime", "systemctl show app | grep ActiveState",
-                        "ps -eo pid,etime,args", "ps -ef", "ps aux", "ps axo pid,command", "systemctl show app -p ActiveState"):
+                        "ps -eo pid,etime,args", "ps -ef", "ps aux", "ps axo pid,command", "systemctl show app -p ActiveState",
+                        # The environment copied, named in a text, or a name used again: none of these prints it.
+                        "node -e 'console.log(\"process.env is used here\")'",
+                        "node -e 'console.log(execFileSync(\"ls\", {env: {...process.env, A: 1}}).toString())'",
+                        "node -e 'for (const [k,v] of Object.entries(process.env)) o[k]=v; for (const [k,v] of r) console.log(k,v)'",
+                        "python3 -c 'import os\nprint(\"start (\")\nenv = {**os.environ}\nprint(\"env ready\")'",
+                        "python3 -c 'import os\ne = os.environ\ntry: x()\nexcept Exception as e: print(e)'",
+                        "python3 -c 'import os; print([k for k, v in os.environ.items() if v])'"):
             self.allowed(command)
+
+    def test_a_long_program_takes_no_longer_than_its_length(self):
+        start = time.monotonic()
+        for code, python in (("os.environ\n# wait for" + " " * 150_000 + "x", True), ("os.environ;" + "for x in y " * 15_000, True),
+                             ("process.env;" + "console.log(" * 16_000, False), ("const e=process.env\n" + "f(e," * 40_000, False),
+                             ("for(const [k,v] of Object.entries(process.env)) " * 3_500, False), ("process.env" + "'" * 180_000, False)):
+            self.assertFalse(sr.env_reads.program_prints.shows_whole(code, python))
+        self.assertLess(time.monotonic() - start, 10)
 
     def test_a_crash_of_the_environment_rule_stops_no_command_and_no_other_rule(self):
         with mock.patch.object(sr.env_reads, "refusal", side_effect=RuntimeError):
