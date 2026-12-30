@@ -28,8 +28,9 @@ import os
 import re
 import sys
 
-SECRET_NAME = re.compile(r"^(?:PASSWORD|SECRET|TOKEN)$|_(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?|DSN|PAT)$|"
-                         r"_ACCESS_KEY_ID$|_(?:KEY|SECRET|TOKEN|PASSWORD)_(?:B64|BASE64|PREVIOUS|OLD|NEW)$")
+SECRET_NAME = re.compile(r"^(?:PASSWORD|SECRET|TOKEN|PGPASSWORD)$|_ACCESS_KEY_ID$|"
+                         r"_(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|PASS|PWD|CREDENTIALS?|DSN|PAT)"
+                         r"(?:_(?:B64|BASE64|BASE|PREVIOUS|OLD|NEW|[0-9]))?$")
 # Names that end like a secret and never hold one.
 _PLAIN_NAME = re.compile(r"(?:PUBLIC|PUBLISHABLE|CACHE|SORT|PARTITION|PRIMARY|FOREIGN|IDEMPOTENCY|SITE|PROJECT_API|GPG)_KEY$|^GPG_KEY$")
 ENV_NAME = re.compile(r"^\.env(?:\.[\w-]+)*$")
@@ -39,28 +40,35 @@ _NO_SECRET = re.compile(r"(?<!ACCESS_KEY)_ID$|_(?:TEAM|USER|EMAIL|URL|API|HOST|R
 # Shorter values are ports, flags and words: masking them would hide ordinary text.
 HELD_MIN = 16
 FORMS = re.compile(
-    r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----(?:\\[nr]|\s)*[A-Za-z0-9+/=]{40}.*?(?:-----END (?:[A-Z]+ )*PRIVATE KEY-----|\Z)|"
+    # With its end line, or as far as its base64 lines go when the end was cut off.
+    r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----(?=(?:\\[nr]|\s)*[A-Za-z0-9+/=]{40})(?:[^-]{40,10000}-----END (?:[A-Z]+ )*PRIVATE KEY-----|"
+    r"(?:(?:\\[nr]|\s)+[A-Za-z0-9+/=]{40,})+)|"
+    # Not after `-` or `_`: a run of such starts would be read to its end once per start.
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{15,}\.eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{20,}|"
     r"(?<![A-Za-z0-9])(?:"
     r"sk-(?:proj-|svcacct-|admin-|ant-[a-z0-9]+-|lf-|or-v1-)?[A-Za-z0-9_-]{32,}|"
     r"[sr]k_(?:live|test)_[A-Za-z0-9]{20,}|whsec_[A-Za-z0-9+/=]{24,}|"
     r"gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|glpat-[A-Za-z0-9_-]{20,}|"
     r"xox[abeoprs]-[A-Za-z0-9-]{20,}|xapp-[A-Za-z0-9-]{20,}|AIza[A-Za-z0-9_-]{35}|"
-    r"phx_[A-Za-z0-9]{30,}|npm_[A-Za-z0-9]{30,}|tskey-[a-z]+-[A-Za-z0-9-]{20,}|"
-    r"eyJ[A-Za-z0-9_-]{15,}\.eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{20,}"
+    r"phx_[A-Za-z0-9]{30,}|npm_[A-Za-z0-9]{30,}|tskey-[a-z]+-[A-Za-z0-9-]{20,}"
     r")", re.S)
-NAMED = re.compile(r"(?<![A-Za-z0-9_$])([A-Z][A-Z0-9_]{2,})(\\?[\"']?[ \t]*[=:][ \t]*\\?[\"']?)([^\s\"'\\,;)}\]\x00-\x1f]{16,})")
+# As an environment prints it. `NAME = '…'` with spaces is a program's own constant, mostly a test's.
+NAMED = re.compile(r"(?<![A-Za-z0-9_$])([A-Z][A-Z0-9_]{2,})(\\?[\"']?(?:=|[ \t]*:[ \t]*)\\?[\"']?)([^\s\"'\\,;)}\]\x00-\x1f]{16,})")
 USERINFO = re.compile(r"(://[^\s/:@\"']*:)([^\s/@\"']{12,})(@)")
 
 
 def random_looking(value: str) -> bool:
     """Whether a value is one a generator made: letters and digits mixed, no words, no placeholder."""
-    if re.search(r"[$<>{}()*…|]|\.\.\.|^/|^~|://", value) or not re.search(r"\d", value) or not re.search(r"[A-Za-z]", value):
+    if re.search(r"[<>{}()*…|]|^\$|\.\.\.|^/[a-z][\w.-]+/|^~|://", value) or not re.search(r"\d", value) or not re.search(r"[A-Za-z]", value):
         return False
     if re.fullmatch(r"[\w.-]+\.(?:ts|js|mjs|py|md|json|ya?ml|sh|sql|env)(?::\d+)*", value):
         return False
     if re.match(r"[a-z][\w.-]*(?:/[\w.-]+){2,}$", value):  # a path or a cache entry
         return False
-    parts = re.split(r"[-_.]", value)
+    if re.match(r"(?:process|import|os|env|this|self|config|settings|cfg|vars)\.[A-Za-z_]", value) or \
+            re.fullmatch(r"(?:0x[0-9a-fA-F_]+|[0-9_]+)n?", value):  # code that names a setting, or a number
+        return False
+    parts = re.split(r"[-_.:]", value)
     if sum(len(p) for p in parts if re.fullmatch(r"[a-z]{2,}", p)) * 2 > len(value):  # `your-key-goes-here-1`
         return False
     words = sum(len(w) for w in re.findall(r"[a-z]{5,}|[A-Z]{5,}", value))
@@ -75,13 +83,12 @@ def _pairs(text: str):
     for line in text.splitlines():
         m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$", line)
         if m:
-            value = m[2]
-            if value[:1] in ("'", '"') and value.endswith(value[0]) and len(value) > 1:
-                value = value[1:-1]
-            yield m[1], value
+            quoted = re.match(r"(['\"])(.*?)\1\s*(?:#.*)?$", m[2])
+            yield m[1], quoted[2] if quoted else re.sub(r"\s+#.*$", "", m[2])
 
 
-def env_files(cwd: str | None, home: str) -> list[str]:
+def env_files(cwd: str | None, home: str) -> tuple[list[str], list[str]]:
+    """The env files a session here can reach, and the checkouts they belong to."""
     found = glob.glob(os.path.join(home, ".config", "*", "operator.env")) + glob.glob(os.path.join(home, ".*.env"))
     roots = []
     at = cwd or ""
@@ -95,9 +102,39 @@ def env_files(cwd: str | None, home: str) -> list[str]:
             break
         at = os.path.dirname(at)
     for root in roots:
-        for folder in (root, *glob.glob(os.path.join(glob.escape(root), "*", "*", ""))):
-            found += [os.path.join(folder, n) for n in (".env", ".env.local")]
-    return [p for p in dict.fromkeys(found) if not EXAMPLE.search(p)]
+        for folder in _folders(root, 2):
+            found += [e.path for e in _entries(folder) if ENV_NAME.match(e.name) and not e.is_dir()]
+    return [p for p in dict.fromkeys(found) if not EXAMPLE.search(p)], roots
+
+
+def _entries(folder: str) -> list[os.DirEntry]:
+    try:
+        with os.scandir(folder) as found:
+            return list(found)
+    except OSError:
+        return []
+
+
+def _folders(root: str, depth: int) -> list[str]:
+    """The folder and those below it, `depth` deep, without packages and hidden folders."""
+    below = [e.path for e in _entries(root) if e.name != "node_modules" and not e.name.startswith(".")
+             and e.is_dir(follow_symlinks=False)] if depth else []
+    return [root, *(f for b in below for f in _folders(b, depth - 1))]
+
+
+def published(roots: list[str]) -> str:
+    """The files of a checkout that give a setting its public default: such a value is no secret, and the
+    documents that name it (a development login) must stay readable."""
+    out = []
+    for root in roots:
+        for path in (os.path.join(root, ".env.example"), *glob.glob(os.path.join(glob.escape(root), "*compose*.y*ml")),
+                     *glob.glob(os.path.join(glob.escape(root), "docker", "*compose*.y*ml"))):
+            try:
+                with open(path, errors="ignore") as f:
+                    out.append(f.read())
+            except OSError:
+                pass
+    return "\n".join(out)
 
 
 def held_values(files: list[str]) -> dict[str, str]:
@@ -131,8 +168,13 @@ def held_values(files: list[str]) -> dict[str, str]:
 
 
 class Masker:
-    def __init__(self, held: dict[str, str]):
-        self.held, self.names = held, []
+    def __init__(self, held: dict[str, str], roots: list[str] = ()):
+        self.held, self.names, self.roots, self.public = held, [], roots, None
+
+    def _published(self, value: str) -> bool:
+        if self.public is None:  # read only once an output holds one of the values
+            self.public = published(self.roots)
+        return value in self.public
 
     def _mark(self, name: str) -> str:
         if name not in self.names:
@@ -143,7 +185,7 @@ class Masker:
         if len(s) < HELD_MIN:
             return s
         for value, name in self.held.items():
-            if value in s:
+            if value in s and not self._published(value):
                 s = s.replace(value, self._mark(name))
         s = FORMS.sub(lambda m: self._mark("a provider key") if _real_form(m[0]) else m[0], s)
         s = NAMED.sub(lambda m: m[1] + m[2] + self._mark(m[1]) if SECRET_NAME.search(m[1]) and not
@@ -172,7 +214,8 @@ def main() -> int:
     response = data.get("tool_response")
     if response is None:
         return 0
-    masker = Masker(held_values(env_files(data.get("cwd"), os.path.expanduser("~"))))
+    files, roots = env_files(data.get("cwd"), os.path.expanduser("~"))
+    masker = Masker(held_values(files), roots)
     masked = masker.walk(response)
     if masked == response:
         return 0

@@ -54,6 +54,28 @@ class SecretOutputMask(unittest.TestCase):
                 self.assertNotIn(self.held, shown)
                 self.assertIn("[masked: ACME_", shown)
 
+    def test_a_value_with_a_comment_and_one_in_a_folders_env_file_are_held(self):
+        a, b, c = made_up(40, "a"), made_up(40, "b"), made_up(40, "c")
+        os.makedirs(os.path.join(self.repo, "packages", "core"))
+        self.write(os.path.join(self.repo, ".env"), f"A_API_KEY={a} # a note\nB_API_KEY=\"{b}\" # a note\n")
+        self.write(os.path.join(self.repo, "packages", "core", ".env.old"), f"C_API_KEY={c}\n")
+        self.assertEqual(self.stdout(f"{a} {b} {c}"), "[masked: A_API_KEY] [masked: B_API_KEY] [masked: C_API_KEY]")
+
+    def test_a_value_the_repository_publishes_stays_readable(self):
+        self.write(os.path.join(self.repo, ".env"), "DEV_PASSWORD=local-development-1\n")
+        self.write(os.path.join(self.repo, ".env.example"), "DEV_PASSWORD=local-development-1\n")
+        self.assertIsNone(self.hook({"stdout": "sign in with local-development-1", "stderr": ""}))
+
+    def test_a_cut_private_key_leaves_the_lines_below_it(self):
+        key = made_up(64)
+        self.assertEqual(self.stdout(f"-----BEGIN PRIVATE KEY-----\n{key}\nan ordinary line, still here"),
+                         "[masked: a provider key]\nan ordinary line, still here")
+
+    def test_hostile_text_takes_no_longer_than_its_length(self):
+        for piece in ("-eyJ", "eyJ", "://a", "A_KEY=", "-sk-", "-----BEGIN PRIVATE KEY-----\n"):
+            with self.subTest(piece=piece):  # the hook's own limit is 10 s; a quadratic read took 7 s at a tenth of this
+                self.stdout(piece * (1_000_000 // len(piece)))
+
     def test_a_worktree_masks_the_main_checkouts_values(self):
         tree = os.path.join(self.home.name, "tree")
         os.makedirs(tree)
@@ -90,7 +112,9 @@ class SecretOutputMask(unittest.TestCase):
                      "MAX_TOKENS=200000", "commit 3f0e5a9c1b2d4e6f8a7b9c0d1e2f3a4b5c6d7e8f", "CACHE_KEY=linux-node-22-3f0e5a9c1b2d4e6f",
                      "SOME_KEY=your-key-goes-here-1", "SIGNING_KEY_ID=0d1e2f3a-4b5c-6d7e-8f90-a1b2c3d4e5f6",
                      "MODEL=some-long-model-name-1", "sk-learn-something-with-a-long-hyphenated-name", "PORT=3000",
-                     "TOKEN_FILE=/run/secrets/some/long/path1", "sha256:3f0e5a9c1b2d4e6f8a7b9c0d1e2f3a4b"):
+                     "TOKEN_FILE=/run/secrets/some/long/path1",
+                     "const API_KEY = process.env.AZURE_V2_KEY", "SECRET_KEY: process.env.S3_KEY_2", "LOCK_KEY = 4915727389012345678n",
+                     "REDIS_KEY=user:1234:sessions:abc", f"const TEST_PASSWORD = '{made_up(24)}';", "sha256:3f0e5a9c1b2d4e6f8a7b9c0d1e2f3a4b"):
             with self.subTest(text=text):
                 self.assertIsNone(self.hook({"stdout": text, "stderr": ""}))
 

@@ -1734,7 +1734,7 @@ SESSION_RULES = (pkill_rule, secrets_prune_rule, docker_prune_rule, ssh_forward_
 # Words without which no rule can fire: a command naming none of them is not read.
 _TRIGGER = re.compile(r"git|\brm\b|pkill|killall|secrets|docker|ssh|corpus-cutover|release-approval|keys|"
                       r"/tmp\b|psql|\bscp\b|rsync|corpus:ask|get-secret-value|create-access-key|\.env|operator\.env|\b(?:print)?env\b|environ|"
-                      r"\b(?:export|declare|typeset) -[px]\b|\b(?:ba|z|da|k)?sh\b|\bps\s+(?:-E|[a-zA-Z]*e)|\bsystemctl\b|"
+                      r"\b(?:export|declare|typeset) -[px]\b|\b(?:ba|z|da|k)?sh\b|\bps\s|\bsystemctl\b|"
                       r"\b(?:export|set|declare)\s*(?:$|[|;&)\n])")
 
 
@@ -1748,13 +1748,14 @@ def _print_refusal(cmd: Cmd, repository: env_reads.Repository, typed: bool = Tru
 
 def _with_arguments(cmd: Cmd, script: Script) -> Cmd:
     """`docker compose "$@"` in a script with the words the script was given."""
-    if not {"$@", "$*"} & set(cmd.words):
-        return cmd
+    given_here = ("$@", "$*", "${@}", "${*}")
+    if cmd.words[0] in given_here or not set(given_here) & set(cmd.words):
+        return cmd  # `exec "$@"`: the command it was given is read where it was typed
     given = script.runs.words
     at = next((i for i, w in enumerate(given) if os.path.basename(w) == os.path.basename(script.path)), None)
     if at is None:
         return cmd
-    words = [a for w in cmd.words for a in (given[at + 1:] if w in ("$@", "$*") else [w])]
+    words = [a for w in cmd.words for a in (given[at + 1:] if w in given_here else [w])]
     return cmd._replace(words=words) if words else cmd
 
 
@@ -1780,11 +1781,15 @@ def _script_refusal(script: Script, repository: env_reads.Repository, depth: int
     return None
 
 
+_TO_FILE = (">", ">>", ">|", "1>", "1>>", "&>", "&>>")
+_SHOWS_FILE = env_reads._READERS | {"jq", "yq", "gojq"}
+
+
 def _rendered_to(cmd: Cmd) -> tuple[Cmd, str] | None:
     """A command that writes its output to a file, as it would run without that, and the file."""
-    target = next((t for op, t in reversed(cmd.redirects) if op in (">", ">>", ">|", "1>", "1>>", "&>", "&>>")), None)
+    target = next((t for op, t in reversed(cmd.end if cmd.pipe_to else cmd.redirects) if op in _TO_FILE), None)
     if target:
-        return cmd._replace(redirects=[]), target
+        return cmd._replace(redirects=[], end=[]), target
     if "compose" in cmd.words[0:4] or os.path.basename(cmd.words[0]) == "docker-compose":
         named = _values(cmd.words, "-o", "--output")
         if named and {"config", "convert"} & set(cmd.words):
@@ -1804,15 +1809,23 @@ def _shown_after(cmds: list[Cmd], scripts: list[Script], repository: env_reads.R
             continue
         plain, target = written
         file = _resolve(cmd.cwd, target)
+
+        def same(w: str, cwd: str | None) -> bool:
+            return os.path.normpath(w) == os.path.normpath(target) or bool(file) and _resolve(cwd, w) == file
+
         for reader in cmds[k + 1:]:
-            if os.path.basename(reader.words[0]) not in env_reads._READERS or reader.host != cmd.host or \
+            if reader.words in cmd.pipe_to and reader.line == cmd.line and reader.end == cmd.end:
+                continue  # its own pipeline
+            if any(op in _TO_FILE and ">>" not in op and same(t, reader.cwd) for op, t in reader.redirects):
+                break  # written anew: what is shown after this is another output
+            if os.path.basename(reader.words[0]) not in _SHOWS_FILE or reader.host != cmd.host or \
                     reader.captured or _stdout_moved(reader.redirects) or _stdout_moved(reader.end):
                 continue
-            left = [w for w in reader.words[1:] if w != target and (not file or _resolve(reader.cwd, w) != file)]
-            fed = any(op == "<" and t == target for op, t in reader.redirects)
+            left = [w for w in reader.words[1:] if not same(w, reader.cwd)]
+            fed = any(op == "<" and same(t, reader.cwd) for op, t in reader.redirects)
             if len(left) == len(reader.words) - 1 and not fed:
                 continue
-            piped = [[reader.words[0], *left], *reader.pipe_to]
+            piped = [*plain.pipe_to, [reader.words[0], *left], *reader.pipe_to]
             why = _print_refusal(plain._replace(pipe_to=piped, end=[]), repository)
             for runs, script in by_command if not why else ():
                 if runs.redirects == cmd.redirects and runs.line == cmd.line:

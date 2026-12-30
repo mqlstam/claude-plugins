@@ -45,10 +45,12 @@ _NAMES_IN_CODE = re.compile(r"(?:Object\.keys|sorted|list|len)\(\s*(?:process\.e
 # One variable of it, or the whole handed to a child process.
 _ONE_IN_CODE = re.compile(r"\bprocess\.env(?:\??\.\s*[A-Za-z_]|\s*(?:\?\.)?\[)|\bos\.environ(?:\[|\.get\b)"
                           r"|\{[\w\s,:]+\}\s*=\s*process\.env\b|\benv\s*[:=]\s*(?:\{\s*(?:\.\.\.|\*\*))?(?:process\.env|os\.environ)\b")
-_FOR_A_CHILD = re.compile(r"\benv\s*[:=]\s*dict\(\s*os\.environ\b|\bos\.environ\.(?:setdefault|update|pop)\b")
 _WHOLE = r"(?:process\.env|os\.environb?)\b"
-_SHOWN_IN_CODE = re.compile(rf"(?:\bprint|\bconsole\.\w+|\bstdout\.write|\bJSON\.stringify|\bjson\.dumps?)\s*\([^\n]*{_WHOLE}"
-                            rf"|\bfor\b[^\n]*{_WHOLE}[^\n]*[:{{)]\s*[^\n]*\b(?:print|console\.\w+)\s*\(")
+_PRINTS = re.compile(r"\b(?:p?print|console\.\w+|stdout\.write)\s*\(")
+# The environment a child process gets: `env=dict(os.environ, A="1")`, `env: Object.assign({}, process.env)`.
+_CHILD_ENV = re.compile(r"\benv\s*[:=]\s*(?=\{|dict\(|Object\.assign\()")
+_LOOP = re.compile(rf"\bfor\b\s*\(?\s*(?:const|let|var)?\s*([\w\[\](), ]+?)\s+(?:in|of)\s+[^\n]*?{_WHOLE}")
+_ALIAS = re.compile(rf"(?<![\w.])(\w+)\s*=\s*(?:dict\(\s*)?{_WHOLE}(?:\.copy\(\))?\s*\)?\s*(?=[;\n]|$)")
 _BY_VARIABLE = re.compile(r"\bprocess\.env\s*(?:\?\.)?\[\s*[A-Za-z_]|\bos\.environ(?:\[|\.get\(\s*)\s*[A-Za-z_]")
 
 
@@ -71,22 +73,53 @@ def takes_whole(code: str) -> bool:
     return bool(_IN_CODE.search(rest) or names and _BY_VARIABLE.search(code))
 
 
+def _inside(code: str, at: int) -> str:
+    """What stands between the bracket at `at` and the one that closes it."""
+    depth = 0
+    for i in range(at, min(len(code), at + 5000)):
+        depth += (code[i] in "([{") - (code[i] in ")]}")
+        if not depth:
+            return code[at + 1:i]
+    return code[at + 1:at + 5000]
+
+
 def shows_whole(code: str) -> bool:
     """Whether a program on this machine prints the environment as a whole. Here a program often copies it for a
-    child, so only a print of it counts: in the same call, or in a loop over it."""
-    rest = _FOR_A_CHILD.sub("", _ONE_IN_CODE.sub("", _NAMES_IN_CODE.sub("", code)))
-    return bool(_IN_CODE.search(rest) and (_SHOWN_IN_CODE.search(rest) or re.fullmatch(
-        r"\s*(?:Object\.(?:entries|values)\()?process\.env\b\)?\s*;?\s*", rest)))
+    child, so only what stands inside a print counts, or a loop over it that prints what it loops over."""
+    code = re.sub(r"(?<![\w.])environ\b", "os.environ", code) if re.search(r"\bfrom os import\b[^\n;]*\benviron\b", code) else code
+    for name in {m[1] for m in _ALIAS.finditer(code)}:
+        code = re.sub(rf"(?<![\w.]){re.escape(name)}(?![\w]|\s*[=:](?!=))", "process.env", code)
+    while (child := _CHILD_ENV.search(code)):
+        at = re.compile(r"[({]").search(code, child.end()).start()
+        code = code[:child.start()] + "CHILD" + code[at + len(_inside(code, at)) + 2:]
+    prints = [_inside(code, m.end() - 1) for m in _PRINTS.finditer(code)]
+    if any(_IN_CODE.search(_ONE_IN_CODE.sub("", _NAMES_IN_CODE.sub("", p))) for p in prints):
+        return True
+    if re.search(r"Object\.(?:entries|values)\(\s*process\.env\s*\)[^;\n]*?\.(?:forEach|map)\(", code) and prints:
+        return any(re.search(r"Object\.(?:entries|values)\(\s*process\.env\s*\)[^;\n]*?\.(?:forEach|map)\([^;\n]*?" + _PRINTS.pattern, part)
+                   for part in code.split("\n"))
+    looped = [n for m in _LOOP.finditer(code) for n in re.findall(r"\w+", m[1])[-1:]]
+    values = re.search(r"\.(?:items|values)\(\)|Object\.(?:entries|values)\(", code)
+    return any(values and re.search(rf"\b{n}\b", p) or re.search(rf"{_WHOLE}\s*\[\s*{n}\b|{_WHOLE}\.get\(\s*{n}\b", p)
+               for n in looped for p in prints)
 
 
-def whole_print(words: list[str]) -> str | None:
+def whole_print(stages: list[list[str]]) -> str | None:
     """A system command that shows the environment of other processes or of a service."""
-    prog, args = os.path.basename(words[0]), words[1:]
-    if prog == "ps" and args and ("-E" in args or re.fullmatch(r"[A-Za-z]*e[A-Za-z]*", args[0])):
-        return "`ps` with `e` prints the environment of every process it lists; `ps -eo pid,etime,args` lists them without"
-    if prog == "systemctl" and ("show-environment" in args or "show" in args and re.search(
-            r"(?:^|[ ,=]|-p)Environment\b", " ".join(args))):
-        return "this prints a service's environment; name the properties you need: `systemctl show <unit> -p ActiveState,ExecMainStatus`"
+    prog, args = os.path.basename(stages[0][0]), stages[0][1:]
+    if prog == "ps":
+        value = False
+        for a in args:
+            # Without a dash `e` is the environment; with one, `-E` is, on macOS.
+            if not value and (re.fullmatch(r"-[A-Za-z]*E[A-Za-z]*", a) or re.fullmatch(r"[A-Za-z]*e[A-Za-z]*", a)):
+                return "`ps` with `e` prints the environment of every process it lists; `ps -eo pid,etime,args` lists them without"
+            # An option that takes the next word; `u` without a dash (`ps au`) is a format.
+            value = not value and re.fullmatch(r"-[A-Za-z]*[oOpuUtgGCs]|[A-Za-z]*[oOptU]|--[a-z]+", a) is not None
+    if prog == "systemctl":
+        named = re.findall(r"(?:^| )(?:-p ?|-P ?|--property[= ]|--value=)(\S+)", " ".join(args))
+        if "show-environment" in args or "show" in args and (any("Environment" in n.split(",") for n in named)
+                                                             or not named and len(stages) == 1):
+            return "this prints a service's environment; name the properties you need: `systemctl show <unit> -p ActiveState,ExecMainStatus`"
     return None
 
 
@@ -96,7 +129,8 @@ def program_text(words: list[str], stdin: list[str]) -> str:
         return ""
     for i, a in enumerate(words[1:], 1):
         if a in ("-e", "-c", "-p", "-pe", "--eval", "--print") or re.fullmatch(r"-[a-zA-Z]*[ce]", a):
-            return " ".join(words[i + 1:i + 2])
+            code = " ".join(words[i + 1:i + 2])
+            return f"console.log({code})" if a in ("-p", "-pe", "--print") else code
         if not a.startswith("-"):
             return ""
     return "\n".join(stdin)
@@ -369,7 +403,7 @@ def refusal(cmd, repository: Repository, typed: bool = True) -> str | None:
             return None
         kind, which = "container", cmd.container
     else:
-        whole = whole_print(cmd.words)
+        whole = whole_print(stages)
         if whole and not any(map(prints_no_value, stages)):
             return whole
         if cmd.script:
