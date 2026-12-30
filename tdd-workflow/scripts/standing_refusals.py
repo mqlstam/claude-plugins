@@ -198,7 +198,7 @@ class Cmd(NamedTuple):
     host: str = ""  # the ssh destination it runs on, with the options that reach it
     sudo: bool = False
     container: str = ""  # the container a `docker exec` runs it in; only the environment rule reads those
-    script: str = ""  # the code a `node -e` in a container runs
+    script: str = ""  # the code a `node -e` runs
     around: str = ""  # the whole text run in that container
     at: str = ""  # the directory a `cd` in the command moved it to, on the host it runs on
     argument: bool = False  # the words after a script (`bash x.sh <words>`): perhaps a command, perhaps its data
@@ -727,9 +727,10 @@ def commands(text: str, cwd: str | None, remote: bool = False, depth: int = 0,
         host = env_reads.docker_host(words, envs[k]) if prog in ("docker", "docker-compose") else ""
         this = Cmd(words, redirects, run_dir, remote, pipe_to, envs[k], parsed[j][1], line=line, sudo=sudos[k],
                    host=host, at=there, captured=any(a <= start < b for a, b in bodies))
+        stdin = [text[r.start:r.end] for r in heredocs if start <= r.anchor < end]
+        this = this._replace(script=env_reads.program_text(words, stdin))
         out.append(this)
         elevated = sudos[k]
-        stdin = [text[r.start:r.end] for r in heredocs if start <= r.anchor < end]
         ran: list[tuple[str, bool]] = []  # the script files it runs, and whether on another host
         # Texts this command hands to a shell.
         inner: list[tuple[str, bool]] = []
@@ -1733,7 +1734,7 @@ SESSION_RULES = (pkill_rule, secrets_prune_rule, docker_prune_rule, ssh_forward_
 # Words without which no rule can fire: a command naming none of them is not read.
 _TRIGGER = re.compile(r"git|\brm\b|pkill|killall|secrets|docker|ssh|corpus-cutover|release-approval|keys|"
                       r"/tmp\b|psql|\bscp\b|rsync|corpus:ask|get-secret-value|create-access-key|\.env|operator\.env|\b(?:print)?env\b|environ|"
-                      r"\b(?:export|declare|typeset) -[px]\b|\b(?:ba|z|da|k)?sh\b|"
+                      r"\b(?:export|declare|typeset) -[px]\b|\b(?:ba|z|da|k)?sh\b|\bps\s|\bsystemctl\b|"
                       r"\b(?:export|set|declare)\s*(?:$|[|;&)\n])")
 
 
@@ -1745,6 +1746,19 @@ def _print_refusal(cmd: Cmd, repository: env_reads.Repository, typed: bool = Tru
     return env or (None if cmd.container else docker_print_rule(cmd))
 
 
+def _with_arguments(cmd: Cmd, script: Script) -> Cmd:
+    """`docker compose "$@"` in a script with the words the script was given."""
+    given_here = ("$@", "$*", "${@}", "${*}")
+    if cmd.words[0] in given_here or not set(given_here) & set(cmd.words):
+        return cmd  # `exec "$@"`: the command it was given is read where it was typed
+    given = script.runs.words
+    at = next((i for i, w in enumerate(given) if os.path.basename(w) == os.path.basename(script.path)), None)
+    if at is None:
+        return cmd
+    words = [a for w in cmd.words for a in (given[at + 1:] if w in given_here else [w])]
+    return cmd._replace(words=words) if words else cmd
+
+
 def _script_refusal(script: Script, repository: env_reads.Repository, depth: int = 0) -> str | None:
     """What a script an agent wrote prints, named by its line and never by its text. The other rules
     stay with the command the agent types."""
@@ -1752,6 +1766,7 @@ def _script_refusal(script: Script, repository: env_reads.Repository, depth: int
     if not _SCRIPT_TRIGGER.search(script.text):
         return None
     for cmd in commands(script.text, None if script.remote else runs.cwd, script.remote, reading=reading):
+        cmd = _with_arguments(cmd, script)
         if not cmd.captured and not _stdout_moved(cmd.end):
             cmd = cmd._replace(pipe_to=cmd.pipe_to + runs.pipe_to, end=cmd.end + runs.end,
                                redirects=cmd.redirects + ([] if cmd.pipe_to or runs.pipe_to else runs.redirects))
@@ -1763,6 +1778,68 @@ def _script_refusal(script: Script, repository: env_reads.Repository, depth: int
             why = _script_refusal(nested, repository, depth + 1)
             if why:
                 return why
+    return None
+
+
+_TO_FILE = (">", ">>", ">|", "1>", "1>>", "&>", "&>>", ">&")
+_SHOWS_FILE = env_reads._READERS | {"jq", "yq", "gojq"}
+
+
+def _rendered_to(cmd: Cmd) -> tuple[Cmd, str] | None:
+    """A command that writes its output to a file, as it would run without that, and the file."""
+    for i, stage in enumerate(cmd.pipe_to):  # `… | tee f >/dev/null`
+        files = [w for w in stage[1:] if not w.startswith("-")]
+        if os.path.basename(stage[0]) == "tee" and files:
+            return cmd._replace(pipe_to=cmd.pipe_to[:i], redirects=[], end=[]), files[0]
+    target = next((t for op, t in reversed(cmd.end if cmd.pipe_to else cmd.redirects) if op in _TO_FILE and not t.isdigit()), None)
+    if target:
+        return cmd._replace(redirects=[], end=[]), target
+    if "compose" in cmd.words[0:4] or os.path.basename(cmd.words[0]) == "docker-compose":
+        named = _values(cmd.words, "-o", "--output")
+        if named and {"config", "convert"} & set(cmd.words):
+            drop = {i + d for i, w in enumerate(cmd.words) if w in ("-o", "--output") for d in (0, 1)}
+            return cmd._replace(words=[w for i, w in enumerate(cmd.words) if i not in drop
+                                       and not re.match(r"--output=|-o.", w)]), named[-1]
+    return None
+
+
+def _shown_after(cmds: list[Cmd], scripts: list[Script], repository: env_reads.Repository) -> str | None:
+    """A print that is refused, made in two steps: `docker compose config > f; cat f`. The
+    reader of the file is judged as if the first command were piped to it, so a reader that picks passes."""
+    by_command = [(s.runs, s) for s in scripts]
+    for k, cmd in enumerate(cmds):
+        written = _rendered_to(cmd)
+        if not written or written[1].startswith(("/dev/", "&")):
+            continue
+        plain, target = written
+        file = _resolve(cmd.cwd, target)
+
+        def same(w: str, cwd: str | None) -> bool:
+            return os.path.normpath(w) == os.path.normpath(target) or bool(file) and _resolve(cwd, w) == file
+
+        for reader in cmds[k + 1:]:
+            if reader.words in cmd.pipe_to and reader.line == cmd.line and reader.end == cmd.end:
+                continue  # its own pipeline
+            anew = any(op in _TO_FILE and ">>" not in op and same(t, reader.cwd) for op, t in reader.redirects)
+            # `{ env; date; } > f` is one redirection, the same object in each command of the group.
+            if anew and not any(r is own for r in reader.redirects + reader.end for own in cmd.redirects + cmd.end):
+                break  # written anew: what is shown after this is another output
+            shows = os.path.basename(reader.words[0]) in _SHOWS_FILE or reader.words[1:3] == ["-m", "json.tool"]
+            if not shows or reader.host != cmd.host or \
+                    reader.captured or _stdout_moved(reader.redirects) or _stdout_moved(reader.end):
+                continue
+            left = [w for w in reader.words[1:] if not same(w, reader.cwd)]
+            fed = any(op == "<" and same(t, reader.cwd) for op, t in reader.redirects)
+            if len(left) == len(reader.words) - 1 and not fed:
+                continue
+            piped = [*plain.pipe_to, [reader.words[0], *left], *reader.pipe_to]
+            why = _print_refusal(plain._replace(pipe_to=piped, end=[]), repository)
+            for runs, script in by_command if not why else ():
+                if runs.redirects == cmd.redirects and runs.line == cmd.line:
+                    why = why or _script_refusal(script._replace(runs=runs._replace(
+                        redirects=[], pipe_to=piped, end=[])), repository)
+            if why:
+                return f"this writes {target} and then shows it: {why}"
     return None
 
 
@@ -1822,6 +1899,9 @@ def refusal(command: str, cwd: str | None, resolver: Resolver | None = None) -> 
             why = _script_refusal(script, repository)
             if why:
                 return why
+        why = _shown_after(readings[0], first.scripts, repository)
+        if why:
+            return why
     except Exception:  # noqa: BLE001
         return None
     return None

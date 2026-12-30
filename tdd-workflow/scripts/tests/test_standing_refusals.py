@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -857,8 +858,19 @@ class SessionRulesTest(Checkouts):
                         "docker compose config | grep -v KEY", "docker compose config | yq .",
                         "docker compose config --format json | python3 -m json.tool",
                         "docker compose config --format json | jq '.services.web'", "docker compose config --environment", "docker compose config --format json | jq .",
-                        "ssh box 'cd /srv && docker compose config'"):
+                        "ssh box 'cd /srv && docker compose config'",
+                        "docker compose config > r.yml; cat r.yml", "docker compose config > r.yml && head -50 r.yml",
+                        "docker compose config -o r.yml; cat r.yml", "docker compose config > r.yml; cat < r.yml",
+                        "docker compose config | sort > r.yml; cat ./r.yml", "docker compose config --format json > r.json; jq . r.json"):
             self.refused(command, word="an env file" if "--environment" in command else "--no-interpolate")
+        for command, word in (("env > e.txt; cat e.txt", "then shows it"),
+                              ("docker inspect a > i.json; cat i.json", "then shows it"),
+                              ("{ docker inspect a; date; } > i.json; cat i.json", "then shows it"),
+                              ("(env; date) > e.txt; cat e.txt", "then shows it"),
+                              ("docker inspect a >& i.json; cat i.json", "then shows it"),
+                              ("docker inspect a | tee i.json >/dev/null; cat i.json", "then shows it"),
+                              ("docker inspect a > i.json; python3 -m json.tool i.json", "then shows it")):
+            self.refused(command, word=word)
 
     def test_docker_reads_of_named_fields_pass(self):
         for command in ("docker events --filter type=container --filter event=start --filter event=die --format "
@@ -884,6 +896,11 @@ class SessionRulesTest(Checkouts):
                         "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' \"$C\" | sed -n 's/^WORKERS=//p'",
                         "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' c | cut -d= -f1",
                         "ssh box \"docker inspect --format '{{.State.Status}} {{.RestartCount}}' c\"",
+                        "docker compose config --format json > r.json; jq '.services.web.image' r.json",
+                        "docker compose config > r.yml 2> r.err; cat r.err", "docker compose config > r.yml; wc -l r.yml",
+                        "docker compose config --no-interpolate > r.yml; cat r.yml",
+                        "docker inspect a > i.json; docker ps > i.json; cat i.json",
+                        "env | sort > e.txt; date > e.txt; cat e.txt", "env | cut -d= -f1 > n.txt; cat n.txt",
                         "docker compose config --no-interpolate", "docker compose -f a.yml config -q",
                         "docker compose config --services", "docker compose config | grep -A2 image", "docker compose config --format json | jq .services.a.image",
                         "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' c | sort | grep '^PORT='",
@@ -1019,6 +1036,68 @@ class SessionRulesTest(Checkouts):
         self.allowed("docker exec app-1 printenv SERVICE_SECRET")
         self.allowed("grep '^SERVICE_SECRET=' .env")
         self.refused("docker exec app-1 env | grep SERVICE", word="merging main")
+
+    def test_a_script_that_passes_its_words_on(self):
+        own = tempfile.mkdtemp()  # outside every checkout: a repository's own scripts are reviewed there
+        self.addCleanup(shutil.rmtree, own)
+        for name, body in (("dc.sh", 'docker compose "$@"\n'), ("dc2.sh", 'docker compose "${@}"\n'), ("run.sh", 'source .env\nexec "$@"\n')):
+            with open(os.path.join(own, name), "w") as f:
+                f.write(body)
+        self.refused(f"bash {own}/dc.sh config")
+        self.refused(f"bash {own}/dc2.sh config")
+        self.allowed(f"bash {own}/dc.sh ps")
+        self.allowed(f"bash {own}/run.sh env FOO=1 node a.js")
+        self.allowed(f"bash {own}/run.sh env A=1 pnpm test > out.log 2>&1; tail -5 out.log")
+
+    def test_a_whole_environment_is_not_printed_by_a_program_ps_or_systemd(self):
+        for command in ("node -e 'console.log(process.env)'", "node -p process.env", "node -p 'JSON.stringify(process.env)'",
+                        "node -e 'for (const [k,v] of Object.entries(process.env)) console.log(k,v)'",
+                        "python3 -c 'import os; print(os.environ)'",
+                        "python3 - <<'E'\nimport os\nfor k, v in os.environ.items():\n    print(k, v)\nE",
+                        "node -e 'const e=process.env; console.log(e)'", "python3 -c 'from os import environ; print(environ)'",
+                        "node -e 'Object.entries(process.env).forEach(([k,v])=>console.log(k,v))'",
+                        "python3 -c 'import os,pprint; pprint.pprint(dict(os.environ))'", "ps -p 12 e", "ps -wwE -p 12", "systemctl show app",
+                        "ps eww -p 12", "ps auxeww | grep node", "systemctl show app -p Environment",
+                        "systemctl --user show-environment", "systemctl show app | cat",
+                        "node -e 'console.log(`all ${JSON.stringify(process.env)}`)'", "node -p 'const e = process.env; e'",
+                        "node -e 'for (const k in process.env) console.log(k, process.env[k])'",
+                        "python3 -c 'import os; [print(k,v) for k,v in os.environ.items()]'",
+                        "python3 -c 'import os\nfor k in sorted(os.environ): print(k, os.environ[k])'",
+                        "node -e 'const e=process.env; console.log(Object.keys(e).map(k=>k+e[k]).join())'"):
+            self.refused(command)
+        for command in ("node -e 'console.log(process.env.PORT)'", "node -p 'Object.keys(process.env).join()'",
+                        "node -e 'require(\"child_process\").spawnSync(\"ls\", {env: {...process.env, A: 1}})'",
+                        "python3 -c 'import os, subprocess; print(subprocess.run([\"ls\"], env=dict(os.environ, A=\"1\")).returncode)'",
+                        "python3 - <<'E'\nimport os, subprocess\nenv = {k: v for k, v in os.environ.items() if k != 'A'}\n"
+                        "print(subprocess.run(['ls'], env=env))\nE",
+                        "python3 -c 'import os; os.environ.update(A=\"1\"); print(1)'",
+                        "python3 -c 'import os, subprocess; print(1); e=dict(os.environ); subprocess.run([\"ls\"], env=e)'",
+                        "node -e 'console.log(1); const c={...process.env,A:1}; run(c)'",
+                        "ps -u miquel -o pid,etime", "ps axo etime", "systemctl show app | grep ActiveState",
+                        "ps -eo pid,etime,args", "ps -ef", "ps aux", "ps axo pid,command", "systemctl show app -p ActiveState",
+                        # The environment copied, named in a text, or a name used again: none of these prints it.
+                        "node -e 'console.log(\"process.env is used here\")'",
+                        "node -e 'const env = process.env; console.log(`loaded env ${env.PORT}`)'",
+                        "node -e 'console.log(`see http://localhost:3000`); const e = {...process.env, A: 1}; run(e)'",
+                        "node -e 'console.log(s.replace(/\\(/g, 1)); const e = {...process.env, A: 1}; run(e)'",
+                        "node -e 'console.log(\"PORT\" in process.env)'", "node -p 'const e = process.env; e.PORT'",
+                        "node -e 'console.log(Object.entries(process.env).filter(([k]) => k).map(([k]) => k))'",
+                        "node -e 'console.log(execFileSync(\"ls\", {env: {...process.env, A: 1}}).toString())'",
+                        "node -e 'for (const [k,v] of Object.entries(process.env)) o[k]=v; for (const [k,v] of r) console.log(k,v)'",
+                        "python3 -c 'import os\nprint(\"start (\")\nenv = {**os.environ}\nprint(\"env ready\")'",
+                        "python3 -c 'import os\ne = os.environ\ntry: x()\nexcept Exception as e: print(e)'",
+                        "python3 -c 'import os; print([k for k, v in os.environ.items() if v])'"):
+            self.allowed(command)
+
+    def test_a_long_program_takes_no_longer_than_its_length(self):
+        start = time.monotonic()
+        for code, python in (("os.environ\n# wait for" + " " * 150_000 + "x", True), ("os.environ;" + "for x in y " * 15_000, True),
+                             ("process.env;" + "console.log(" * 16_000, False), ("const e=process.env\n" + "f(e," * 40_000, False),
+                             ("for(const [k,v] of Object.entries(process.env)) " * 3_500, False), ("process.env" + "'" * 180_000, False),
+                             ("process.env;'" + '\\"' * 90_000, False), ("process.env;" + "`${" * 60_000, False),
+                             ("process.env;" + "=/[" * 60_000, False)):
+            self.assertFalse(sr.env_reads.program_prints.shows_whole(code, python))
+        self.assertLess(time.monotonic() - start, 10)
 
     def test_a_crash_of_the_environment_rule_stops_no_command_and_no_other_rule(self):
         with mock.patch.object(sr.env_reads, "refusal", side_effect=RuntimeError):

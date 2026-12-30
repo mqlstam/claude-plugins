@@ -21,12 +21,15 @@ import os
 import re
 import shlex
 
+import program_prints
+
 ENV_FILE = re.compile(r"^(?:\.env(?:[.*?][\w.*?-]*)?|operator\.env)$")
 ENV_EXAMPLE = re.compile(r"\.(?:example|sample|template|dist|defaults)$")
 _PROCESS_ENV = re.compile(r"^/proc/([^/]+)/environ$")
 _READERS = {"cat", "bat", "less", "more", "head", "tail", "nl", "strings", "xxd", "od", "tac", "batcat", "grep",
             "egrep", "fgrep", "rg", "zgrep", "sed", "awk", "gawk", "mawk", "cut", "sort", "tr", "diff", "comm",
             "base64", "column", "paste", "uniq", "xargs"}
+_SHOWS_ALL = {"cat", "less", "more", "head", "tail", "sort", "tee", "nl", "column"}
 _GREPS = {"grep", "egrep", "fgrep", "rg", "zgrep"}
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 _HELPER = os.path.join("scripts", "settings-read.mjs")
@@ -67,13 +70,34 @@ def takes_whole(code: str) -> bool:
     return bool(_IN_CODE.search(rest) or names and _BY_VARIABLE.search(code))
 
 
+def whole_print(stages: list[list[str]]) -> str | None:
+    """A system command that shows the environment of other processes or of a service."""
+    prog, args = os.path.basename(stages[0][0]), stages[0][1:]
+    if prog == "ps":
+        value = False
+        for a in args:
+            # Without a dash `e` is the environment; with one, `-E` is, on macOS.
+            if not value and (re.fullmatch(r"-[A-Za-z]*E[A-Za-z]*", a) or re.fullmatch(r"[A-Za-z]*e[A-Za-z]*", a)):
+                return "`ps` with `e` prints the environment of every process it lists; `ps -eo pid,etime,args` lists them without"
+            # An option that takes the next word; `u` without a dash (`ps au`) is a format.
+            value = not value and re.fullmatch(r"-[A-Za-z]*[oOpuUtgGCs]|[A-Za-z]*[oOptU]|--[a-z]+", a) is not None
+    if prog == "systemctl":
+        named = re.findall(r"(?:^| )(?:-p ?|-P ?|--property[= ]|--value=)(\S+)", " ".join(args))
+        if "show-environment" in args or "show" in args and (any("Environment" in n.split(",") for n in named)
+                                                             or not named and (len(stages) == 1 or
+                                                                               os.path.basename(stages[1][0]) in _SHOWS_ALL)):
+            return "this prints a service's environment; name the properties you need: `systemctl show <unit> -p ActiveState,ExecMainStatus`"
+    return None
+
+
 def program_text(words: list[str], stdin: list[str]) -> str:
-    """The code a `node -e` / `python -c` runs, or what it reads from its standard input."""
+    """The code a `node -e` / `node -p` / `python -c` runs, or what it reads from its standard input."""
     if not _RUNTIMES.match(os.path.basename(words[0])):
         return ""
     for i, a in enumerate(words[1:], 1):
         if a in ("-e", "-c", "-p", "-pe", "--eval", "--print") or re.fullmatch(r"-[a-zA-Z]*[ce]", a):
-            return " ".join(words[i + 1:i + 2])
+            code = " ".join(words[i + 1:i + 2])
+            return program_prints.printed_value(code) if a in ("-p", "-pe", "--print") else code
         if not a.startswith("-"):
             return ""
     return "\n".join(stdin)
@@ -346,6 +370,14 @@ def refusal(cmd, repository: Repository, typed: bool = True) -> str | None:
             return None
         kind, which = "container", cmd.container
     else:
+        whole = whole_print(stages)
+        if whole and not any(map(prints_no_value, stages)):
+            return whole
+        if cmd.script:
+            if not program_prints.shows_whole(cmd.script, prog.startswith("python")) or any(map(prints_no_value, stages)):
+                return None
+            return (f"this `{prog}` program prints its whole environment, secrets included. Print names only "
+                    "(`Object.keys(process.env)`, `sorted(os.environ)`) or one variable by its name")
         source = _source(cmd)
         if not source or passes(stages, source[0], repository):
             return None

@@ -69,6 +69,11 @@ class InjectContextTest(unittest.TestCase):
                     out = subprocess.run(command, shell=True, input="{}", capture_output=True, text=True,
                                          env={**os.environ, "HOME": home})
                     self.assertEqual((out.returncode, out.stdout), (0, "{}" if text and "cat" in text else ""), text)
+            # An update removes the folder a running session's hooks stand in: python exits 2 for a file that is gone.
+            for command in (h["command"] for event in ("PostToolUse", "PostToolUseFailure") for g in hooks[event] for h in g["hooks"]):
+                out = subprocess.run(command, shell=True, input="{}", capture_output=True, text=True,
+                                     env={**os.environ, "HOME": home, "CLAUDE_PLUGIN_ROOT": os.path.join(home, "gone")})
+                self.assertIn(out.returncode, (0, 1), command)
 
 
 if __name__ == "__main__":
