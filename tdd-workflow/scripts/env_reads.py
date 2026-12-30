@@ -97,7 +97,7 @@ def program_text(words: list[str], stdin: list[str]) -> str:
     for i, a in enumerate(words[1:], 1):
         if a in ("-e", "-c", "-p", "-pe", "--eval", "--print") or re.fullmatch(r"-[a-zA-Z]*[ce]", a):
             code = " ".join(words[i + 1:i + 2])
-            return f"console.log({code})" if a in ("-p", "-pe", "--print") else code
+            return program_prints.printed_value(code) if a in ("-p", "-pe", "--print") else code
         if not a.startswith("-"):
             return ""
     return "\n".join(stdin)

@@ -1820,10 +1820,9 @@ def _shown_after(cmds: list[Cmd], scripts: list[Script], repository: env_reads.R
         for reader in cmds[k + 1:]:
             if reader.words in cmd.pipe_to and reader.line == cmd.line and reader.end == cmd.end:
                 continue  # its own pipeline
-            into = [r for r in reader.redirects if r[0] in _TO_FILE and ">>" not in r[0] and same(r[1], reader.cwd)]
+            anew = any(op in _TO_FILE and ">>" not in op and same(t, reader.cwd) for op, t in reader.redirects)
             # `{ env; date; } > f` is one redirection, the same object in each command of the group.
-            if any(r is not own for r in into for own in cmd.redirects if own[1] == target) and \
-                    not any(r is own for r in into for own in cmd.redirects):
+            if anew and not any(r is own for r in reader.redirects + reader.end for own in cmd.redirects + cmd.end):
                 break  # written anew: what is shown after this is another output
             shows = os.path.basename(reader.words[0]) in _SHOWS_FILE or reader.words[1:3] == ["-m", "json.tool"]
             if not shows or reader.host != cmd.host or \

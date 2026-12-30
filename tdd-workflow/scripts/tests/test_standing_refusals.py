@@ -899,7 +899,8 @@ class SessionRulesTest(Checkouts):
                         "docker compose config --format json > r.json; jq '.services.web.image' r.json",
                         "docker compose config > r.yml 2> r.err; cat r.err", "docker compose config > r.yml; wc -l r.yml",
                         "docker compose config --no-interpolate > r.yml; cat r.yml",
-                        "docker inspect a > i.json; docker ps > i.json; cat i.json", "env | cut -d= -f1 > n.txt; cat n.txt",
+                        "docker inspect a > i.json; docker ps > i.json; cat i.json",
+                        "env | sort > e.txt; date > e.txt; cat e.txt", "env | cut -d= -f1 > n.txt; cat n.txt",
                         "docker compose config --no-interpolate", "docker compose -f a.yml config -q",
                         "docker compose config --services", "docker compose config | grep -A2 image", "docker compose config --format json | jq .services.a.image",
                         "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' c | sort | grep '^PORT='",
@@ -1058,6 +1059,9 @@ class SessionRulesTest(Checkouts):
                         "python3 -c 'import os,pprint; pprint.pprint(dict(os.environ))'", "ps -p 12 e", "ps -wwE -p 12", "systemctl show app",
                         "ps eww -p 12", "ps auxeww | grep node", "systemctl show app -p Environment",
                         "systemctl --user show-environment", "systemctl show app | cat",
+                        "node -e 'console.log(`all ${JSON.stringify(process.env)}`)'", "node -p 'const e = process.env; e'",
+                        "node -e 'for (const k in process.env) console.log(k, process.env[k])'",
+                        "python3 -c 'import os; [print(k,v) for k,v in os.environ.items()]'",
                         "python3 -c 'import os\nfor k in sorted(os.environ): print(k, os.environ[k])'",
                         "node -e 'const e=process.env; console.log(Object.keys(e).map(k=>k+e[k]).join())'"):
             self.refused(command)
@@ -1073,6 +1077,11 @@ class SessionRulesTest(Checkouts):
                         "ps -eo pid,etime,args", "ps -ef", "ps aux", "ps axo pid,command", "systemctl show app -p ActiveState",
                         # The environment copied, named in a text, or a name used again: none of these prints it.
                         "node -e 'console.log(\"process.env is used here\")'",
+                        "node -e 'const env = process.env; console.log(`loaded env ${env.PORT}`)'",
+                        "node -e 'console.log(`see http://localhost:3000`); const e = {...process.env, A: 1}; run(e)'",
+                        "node -e 'console.log(s.replace(/\\(/g, 1)); const e = {...process.env, A: 1}; run(e)'",
+                        "node -e 'console.log(\"PORT\" in process.env)'", "node -p 'const e = process.env; e.PORT'",
+                        "node -e 'console.log(Object.entries(process.env).filter(([k]) => k).map(([k]) => k))'",
                         "node -e 'console.log(execFileSync(\"ls\", {env: {...process.env, A: 1}}).toString())'",
                         "node -e 'for (const [k,v] of Object.entries(process.env)) o[k]=v; for (const [k,v] of r) console.log(k,v)'",
                         "python3 -c 'import os\nprint(\"start (\")\nenv = {**os.environ}\nprint(\"env ready\")'",
@@ -1084,7 +1093,9 @@ class SessionRulesTest(Checkouts):
         start = time.monotonic()
         for code, python in (("os.environ\n# wait for" + " " * 150_000 + "x", True), ("os.environ;" + "for x in y " * 15_000, True),
                              ("process.env;" + "console.log(" * 16_000, False), ("const e=process.env\n" + "f(e," * 40_000, False),
-                             ("for(const [k,v] of Object.entries(process.env)) " * 3_500, False), ("process.env" + "'" * 180_000, False)):
+                             ("for(const [k,v] of Object.entries(process.env)) " * 3_500, False), ("process.env" + "'" * 180_000, False),
+                             ("process.env;'" + '\\"' * 90_000, False), ("process.env;" + "`${" * 60_000, False),
+                             ("process.env;" + "=/[" * 60_000, False)):
             self.assertFalse(sr.env_reads.program_prints.shows_whole(code, python))
         self.assertLess(time.monotonic() - start, 10)
 

@@ -59,7 +59,7 @@ USERINFO = re.compile(r"(://[^\s/:@\"']*:)([^\s/@\"']{12,})(@)")
 
 def random_looking(value: str) -> bool:
     """Whether a value is one a generator made: letters and digits mixed, no words, no placeholder."""
-    if re.search(r"[<>{}()*…|]|^\$|\.\.\.|^/[a-z][\w.-]+/|^~|://", value) or not re.search(r"\d", value) or not re.search(r"[A-Za-z]", value):
+    if re.search(r"[<>{}()*…|]|^\$|\.\.\.|^/(?:Users|[a-z][\w.-]+)/|^~|://", value) or not re.search(r"\d", value) or not re.search(r"[A-Za-z]", value):
         return False
     if re.fullmatch(r"[\w.-]+\.(?:ts|js|mjs|py|md|json|ya?ml|sh|sql|env)(?::\d+)*", value):
         return False

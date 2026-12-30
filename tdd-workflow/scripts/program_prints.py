@@ -137,6 +137,17 @@ class _Python(ast.NodeVisitor):
         for s in node.orelse:
             self.visit(s)
 
+    def visit_comprehension_of(self, node: ast.expr) -> None:
+        before = set(self.whole), set(self.value), set(self.keys)
+        for g in node.generators:
+            self.visit(g.iter)
+            self.loop(g.target, g.iter)
+        for made in (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,):
+            self.visit(made)
+        self.whole, self.value, self.keys = before
+
+    visit_ListComp = visit_SetComp = visit_GeneratorExp = visit_DictComp = visit_comprehension_of
+
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
         self.forget(node.name or "")
         self.generic_visit(node)
@@ -163,9 +174,14 @@ def _python(code: str) -> bool:
 # JavaScript
 # ---------------------------------------------------------------------------
 
-_TEXT = re.compile(r"//[^\n]*|/\*.*?(?:\*/|\Z)|'(?:[^'\\\n]|\\.)*'|\"(?:[^\"\\\n]|\\.)*\"", re.S)
+# A comment, a quoted text (an unclosed one ends with its line), or anything that may start or end one.
+_PIECE = re.compile(r"//[^\n]*|/\*.*?(?:\*/|\Z)|'(?:[^'\\\n]|\\.)*'?|\"(?:[^\"\\\n]|\\.)*\"?|[`{}/]|[^`{}/'\"]+", re.S)
+_TEMPLATE = re.compile(r"(?:[^`\\$]|\\(?:.|\Z)|\$(?!\{))*(`|\$\{|\Z)", re.S)  # to its end or its next `${`
+_REGEX = re.compile(r"/(?:[^/\\\[\n]|\\.|\[(?:[^\]\\\n]|\\.)*\])+/[a-z]*")
+_BEFORE_REGEX = re.compile(r"(?:^|[(,=:\[!&|?{};+\-*%~^<>\n]|\b(?:return|typeof|case|in|of))\s*\Z")
 _TOKEN = re.compile(r"[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*|[()\[\]{};]")
 _JS_ALIAS = re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*process\.env(?=[ \t]*(?:[;,\n]|\Z))")
+_NAMES_ONLY = re.compile(r"\s*\)[^;\n]{0,300}?\.map\(\s*\(\s*\[\s*(\w+)[^\]]{0,40}\]\s*\)\s*=>\s*\1\s*\)")
 _JS_PRINT = re.compile(r"console\.\w+|(?:process\.)?stdout\.write")
 _JS_PASS_ON = {"stringify", "entries", "values", "assign", "fromEntries", "inspect", "String", "map", "filter", "sort", "join", "concat",
                "slice", "flatMap", "flat"}
@@ -179,9 +195,52 @@ class _Bracket(NamedTuple):
     loop: int  # where the header of the `for` around it opened, or -1
 
 
+def _code_only(code: str) -> str:
+    """The program without its comments and texts; of a template only what stands in `${…}`, in braces."""
+    out: list[str] = []
+    open_: list[bool] = []  # for each open brace, whether it is a template's `${`
+    i, last = 0, ""  # `last`: the end of what was kept, to tell a regex from a division
+    while i < len(code):
+        m = _PIECE.match(code, i)
+        t, i = m[0], m.end()
+        if t[:2] in ("//", "/*"):
+            t = " "
+        elif t[0] in "'\"":
+            t = "''"
+        elif t == "/":
+            # 200: longer than a regex in a typed program, and an unclosed one is not read to the end each time.
+            regex = _REGEX.match(code, i - 1, i + 200) if _BEFORE_REGEX.search(last) else None
+            if regex:
+                t, i = "''", regex.end()
+        elif t == "{":
+            open_.append(False)
+        elif t == "`" or t == "}" and open_ and open_.pop():
+            m = _TEMPLATE.match(code, i)
+            i = m.end()
+            t = "}" if t == "}" else "''"
+            if m[1] == "${":
+                open_.append(True)
+                t += "{"
+        out.append(t)
+        last = (last + t[-20:])[-20:]
+    return "".join(out)
+
+
+def printed_value(code: str) -> str:
+    """A `node -p` program with its last statement, the one it shows, in a print."""
+    code = _code_only(code).rstrip("; \n\t")
+    depth, cut = 0, 0
+    for m in re.finditer(r"[()\[\]{};]", code):
+        if m[0] == ";":
+            cut = m.end() if depth == 0 else cut
+        else:
+            depth += 1 if m[0] in "([{" else -1
+    return f"{code[:cut]}console.log({code[cut:]})"
+
+
 def _javascript(code: str) -> bool:
     """A name of the environment counts when only calls that hand it on stand between it and a print."""
-    code = _TEXT.sub(lambda m: "''" if m[0][0] in "'\"" else " ", code)
+    code = _code_only(code)
     names = {"process.env", *_JS_ALIAS.findall(code)}
     top = _Bracket("", "", False, "", -1)
     stack: list[_Bracket] = []
@@ -218,6 +277,11 @@ def _javascript(code: str) -> bool:
             whole = root in names and not re.match(r":|=>|\?\.|=(?!=)", after)
             if whole and after.startswith("["):  # `process.env[k]` going through its names; `['PORT']` is one
                 whole = listed and re.match(r"\[\s*[A-Za-z_$]", after) is not None
+            if whole and re.search(r"\bin\s+\Z", code[max(0, m.start() - 8):m.start()]):
+                listed = listed or around.call == "for"  # `for (k in process.env)`; `'PORT' in process.env` is yes or no
+                whole = False
+            if whole and around.nearest == "Object.entries" and _NAMES_ONLY.match(code[m.end():m.end() + 400]):
+                whole = False
             if whole and around.nearest in ("Object.entries", "Object.values"):
                 if around.loop >= 0:
                     left = re.findall(r"[A-Za-z_$][\w$]*", code[around.loop:around.loop + 200].split(" of ")[0])
