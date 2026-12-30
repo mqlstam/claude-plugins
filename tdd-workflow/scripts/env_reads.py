@@ -45,6 +45,10 @@ _NAMES_IN_CODE = re.compile(r"(?:Object\.keys|sorted|list|len)\(\s*(?:process\.e
 # One variable of it, or the whole handed to a child process.
 _ONE_IN_CODE = re.compile(r"\bprocess\.env(?:\??\.\s*[A-Za-z_]|\s*(?:\?\.)?\[)|\bos\.environ(?:\[|\.get\b)"
                           r"|\{[\w\s,:]+\}\s*=\s*process\.env\b|\benv\s*[:=]\s*(?:\{\s*(?:\.\.\.|\*\*))?(?:process\.env|os\.environ)\b")
+_FOR_A_CHILD = re.compile(r"\benv\s*[:=]\s*dict\(\s*os\.environ\b|\bos\.environ\.(?:setdefault|update|pop)\b")
+_WHOLE = r"(?:process\.env|os\.environb?)\b"
+_SHOWN_IN_CODE = re.compile(rf"(?:\bprint|\bconsole\.\w+|\bstdout\.write|\bJSON\.stringify|\bjson\.dumps?)\s*\([^\n]*{_WHOLE}"
+                            rf"|\bfor\b[^\n]*{_WHOLE}[^\n]*[:{{)]\s*[^\n]*\b(?:print|console\.\w+)\s*\(")
 _BY_VARIABLE = re.compile(r"\bprocess\.env\s*(?:\?\.)?\[\s*[A-Za-z_]|\bos\.environ(?:\[|\.get\(\s*)\s*[A-Za-z_]")
 
 
@@ -67,8 +71,27 @@ def takes_whole(code: str) -> bool:
     return bool(_IN_CODE.search(rest) or names and _BY_VARIABLE.search(code))
 
 
+def shows_whole(code: str) -> bool:
+    """Whether a program on this machine prints the environment as a whole. Here a program often copies it for a
+    child, so only a print of it counts: in the same call, or in a loop over it."""
+    rest = _FOR_A_CHILD.sub("", _ONE_IN_CODE.sub("", _NAMES_IN_CODE.sub("", code)))
+    return bool(_IN_CODE.search(rest) and (_SHOWN_IN_CODE.search(rest) or re.fullmatch(
+        r"\s*(?:Object\.(?:entries|values)\()?process\.env\b\)?\s*;?\s*", rest)))
+
+
+def whole_print(words: list[str]) -> str | None:
+    """A system command that shows the environment of other processes or of a service."""
+    prog, args = os.path.basename(words[0]), words[1:]
+    if prog == "ps" and args and ("-E" in args or re.fullmatch(r"[A-Za-z]*e[A-Za-z]*", args[0])):
+        return "`ps` with `e` prints the environment of every process it lists; `ps -eo pid,etime,args` lists them without"
+    if prog == "systemctl" and ("show-environment" in args or "show" in args and re.search(
+            r"(?:^|[ ,=]|-p)Environment\b", " ".join(args))):
+        return "this prints a service's environment; name the properties you need: `systemctl show <unit> -p ActiveState,ExecMainStatus`"
+    return None
+
+
 def program_text(words: list[str], stdin: list[str]) -> str:
-    """The code a `node -e` / `python -c` runs, or what it reads from its standard input."""
+    """The code a `node -e` / `node -p` / `python -c` runs, or what it reads from its standard input."""
     if not _RUNTIMES.match(os.path.basename(words[0])):
         return ""
     for i, a in enumerate(words[1:], 1):
@@ -346,6 +369,14 @@ def refusal(cmd, repository: Repository, typed: bool = True) -> str | None:
             return None
         kind, which = "container", cmd.container
     else:
+        whole = whole_print(cmd.words)
+        if whole and not any(map(prints_no_value, stages)):
+            return whole
+        if cmd.script:
+            if not shows_whole(cmd.script) or any(map(prints_no_value, stages)):
+                return None
+            return (f"this `{prog}` program prints its whole environment, secrets included. Print names only "
+                    "(`Object.keys(process.env)`, `sorted(os.environ)`) or one variable by its name")
         source = _source(cmd)
         if not source or passes(stages, source[0], repository):
             return None

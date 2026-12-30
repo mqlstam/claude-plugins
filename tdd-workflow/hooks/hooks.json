@@ -76,6 +76,16 @@
     ],
     "PostToolUse": [
       {
+        "matcher": "Bash|Read|Grep|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/run-cached.py\" secret-output-mask.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
         "matcher": "Bash|Write",
         "hooks": [
           {

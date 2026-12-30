@@ -857,8 +857,13 @@ class SessionRulesTest(Checkouts):
                         "docker compose config | grep -v KEY", "docker compose config | yq .",
                         "docker compose config --format json | python3 -m json.tool",
                         "docker compose config --format json | jq '.services.web'", "docker compose config --environment", "docker compose config --format json | jq .",
-                        "ssh box 'cd /srv && docker compose config'"):
+                        "ssh box 'cd /srv && docker compose config'",
+                        "docker compose config > r.yml; cat r.yml", "docker compose config > r.yml && head -50 r.yml",
+                        "docker compose config -o r.yml; cat r.yml","docker compose config > r.yml; cat < r.yml"):
             self.refused(command, word="an env file" if "--environment" in command else "--no-interpolate")
+        for command, word in (("env > e.txt; cat e.txt", "then shows it"),
+                              ("docker inspect a > i.json; cat i.json", "then shows it")):
+            self.refused(command, word=word)
 
     def test_docker_reads_of_named_fields_pass(self):
         for command in ("docker events --filter type=container --filter event=start --filter event=die --format "
@@ -884,6 +889,9 @@ class SessionRulesTest(Checkouts):
                         "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' \"$C\" | sed -n 's/^WORKERS=//p'",
                         "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' c | cut -d= -f1",
                         "ssh box \"docker inspect --format '{{.State.Status}} {{.RestartCount}}' c\"",
+                        "docker compose config --format json > r.json; jq '.services.web.image' r.json",
+                        "docker compose config > r.yml 2> r.err; cat r.err", "docker compose config > r.yml; wc -l r.yml",
+                        "docker compose config --no-interpolate > r.yml; cat r.yml",
                         "docker compose config --no-interpolate", "docker compose -f a.yml config -q",
                         "docker compose config --services", "docker compose config | grep -A2 image", "docker compose config --format json | jq .services.a.image",
                         "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' c | sort | grep '^PORT='",
@@ -1019,6 +1027,23 @@ class SessionRulesTest(Checkouts):
         self.allowed("docker exec app-1 printenv SERVICE_SECRET")
         self.allowed("grep '^SERVICE_SECRET=' .env")
         self.refused("docker exec app-1 env | grep SERVICE", word="merging main")
+
+    def test_a_whole_environment_is_not_printed_by_a_program_ps_or_systemd(self):
+        for command in ("node -e 'console.log(process.env)'", "node -p process.env", "node -p 'JSON.stringify(process.env)'",
+                        "node -e 'for (const [k,v] of Object.entries(process.env)) console.log(k,v)'",
+                        "python3 -c 'import os; print(os.environ)'",
+                        "python3 - <<'E'\nimport os\nfor k, v in os.environ.items():\n    print(k, v)\nE",
+                        "ps eww -p 12", "ps auxeww | grep node", "systemctl show app -p Environment",
+                        "systemctl --user show-environment"):
+            self.refused(command)
+        for command in ("node -e 'console.log(process.env.PORT)'", "node -p 'Object.keys(process.env).join()'",
+                        "node -e 'require(\"child_process\").spawnSync(\"ls\", {env: {...process.env, A: 1}})'",
+                        "python3 -c 'import os, subprocess; print(subprocess.run([\"ls\"], env=dict(os.environ, A=\"1\")).returncode)'",
+                        "python3 - <<'E'\nimport os, subprocess\nenv = {k: v for k, v in os.environ.items() if k != 'A'}\n"
+                        "print(subprocess.run(['ls'], env=env))\nE",
+                        "python3 -c 'import os; os.environ.update(A=\"1\"); print(1)'",
+                        "ps -eo pid,etime,args", "ps -ef", "ps aux", "ps axo pid,command", "systemctl show app -p ActiveState"):
+            self.allowed(command)
 
     def test_a_crash_of_the_environment_rule_stops_no_command_and_no_other_rule(self):
         with mock.patch.object(sr.env_reads, "refusal", side_effect=RuntimeError):
