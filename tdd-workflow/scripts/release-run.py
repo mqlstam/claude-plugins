@@ -2,7 +2,9 @@
 """Find the Actions run a release started, wait for its verdict, and say why it failed.
 
     python3 release-run.py find <workflow-file> <sha> [--repo owner/name]
-        Prints `run_id=<id> url=<url>` once GitHub has registered the run for <sha>.
+        Prints `run_id=<id> url=<url>` once GitHub has registered the run for <sha>. A
+        deploy run on main titled `Deploy of <commit>` is a run for that commit, whatever
+        its head (`_named_commit`).
 
     python3 release-run.py await <run-id> --deadline-min <n> --slice-min <m> [--repo owner/name]
         Exits when the run is completed and prints `conclusion=<conclusion> run_id=<id>
@@ -181,14 +183,42 @@ def _epoch(stamp: object) -> float | None:
     return seconds if seconds > 0 else None
 
 
+# A deploy dispatched with `-f sha=<commit>` sits on main's tip and releases the commit its
+# title names (Endoxia #6707, scripts/ci/deploy-commit.mjs `deployedCommit`, the same rule).
+# Only a dispatch on main: a branch's own workflow file can write any title.
+NAMING_WORKFLOW = "deploy.yml"
+NAMED_TITLE = "Deploy of "
+FIND_FIELDS = "databaseId,url,createdAt,event,headBranch,displayTitle"
+
+
+def _named_commit(run: dict) -> str | None:
+    title = str(run.get("displayTitle") or "")
+    if run.get("event") == "workflow_dispatch" and run.get("headBranch") == "main" and title.startswith(NAMED_TITLE):
+        return title[len(NAMED_TITLE):]
+    return None
+
+
+def _runs_of(workflow: str, sha: str, repo: str | None, end: float, clock) -> list[dict] | None:
+    """The runs that release `sha`, or None when GitHub did not answer. GitHub filters runs by
+    head and not by title, so those that name it come from main's newest 100 dispatches."""
+    def listed(*by: str) -> object | None:
+        return gh_json(["run", "list", "--workflow", workflow, *by, "--json", FIND_FIELDS, *_repo(repo)],
+                       timeout=_call_timeout(end, clock()))
+    of_head = listed("--commit", sha, "--limit", "20")
+    if not isinstance(of_head, list) or workflow != NAMING_WORKFLOW:
+        return of_head if isinstance(of_head, list) else None
+    dispatches = listed("--branch", "main", "--event", "workflow_dispatch", "--limit", "100")
+    if not isinstance(dispatches, list):
+        return None
+    return [r for r in of_head if _named_commit(r) in (None, sha)] + [r for r in dispatches if _named_commit(r) == sha]
+
+
 def find(workflow: str, sha: str, repo: str | None, deadline_s: float, poll_s: float,
          clock=time.monotonic, sleep=time.sleep) -> tuple[int, str]:
     end = clock() + deadline_s
     while True:
-        runs = gh_json(["run", "list", "--workflow", workflow, "--commit", sha, "--limit", "20",
-                        "--json", "databaseId,url,createdAt,event", *_repo(repo)],
-                       timeout=_call_timeout(end, clock()))
-        if isinstance(runs, list) and runs:
+        runs = _runs_of(workflow, sha, repo, end, clock)
+        if runs:
             newest = max(runs, key=lambda r: str(r.get("createdAt") or ""))
             return 0, f"run_id={newest.get('databaseId')} url={newest.get('url')}"
         now = clock()

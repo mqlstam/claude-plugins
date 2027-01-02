@@ -40,6 +40,11 @@ its way. It starts no production release: `/promote` keeps its own approval and 
 checks. Use it only when the commit is meant for production; an ordinary /deploy leaves
 it off, because the probe runs a real chat turn on staging.
 
+**The commit of a run is not always its head.** A dispatch on `main` can name an older
+commit of main, `-f sha=<commit>` (Endoxia #6707). That run sits on main's tip, and its
+title, `Deploy of <commit>`, says what it releases. So for a `workflow_dispatch` on `main`
+with such a title the commit is the one in the title; for every other run it is `headSha`.
+
 **A deploy joins the train.** One run rolls staging at a time and the others wait their
 turn, each with the commit it was dispatched on; a newer run does not replace a waiting
 one (Endoxia #5130: `queue: max` on the `deploy-staging` group). So `/deploy` first asks
@@ -60,7 +65,7 @@ one Bash call; it reads the API's `conclusion`, never a watch's exit code.
 
 - main @ origin: !`git ls-remote origin refs/heads/main`
 - Deploy workflow state: !`gh api repos/:owner/:repo/actions/workflows/deploy.yml --jq .state`
-- Last deploy: !`gh run list --workflow=deploy.yml --limit 1 --json headSha,conclusion,createdAt`
+- Last deploy: !`gh run list --workflow=deploy.yml --limit 1 --json displayTitle,headSha,conclusion,createdAt`
 
 ## Steps
 
@@ -73,7 +78,8 @@ read as success and used up the approval on 2026-10-07).
 1. **The workflow must be enabled.** If the state above is not `active`:
    `gh workflow enable deploy.yml`.
 
-2. **The commit.** `<SHA>` is the full 40-character SHA from "main @ origin".
+2. **The commit.** `<SHA>` is the full 40-character SHA from "main @ origin", or the
+   commit picked for production when main has passed it.
    Make it local for step 3, by its id: `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/origin-commit.py --commit <SHA>`
    (a plain git fetch origin main would move the `origin/main` every worktree of the clone shares).
 
@@ -85,7 +91,7 @@ Before joining or dispatching, read the newest health status for this exact SHA:
    An API error is not a green status: report health as unknown and warn.
 
 3. **A run that already builds it.**
-   `gh run list --workflow deploy.yml --limit 20 --json databaseId,status,headSha,headBranch,createdAt,event --jq '.[] | select(.status != "completed")'`
+   `gh run list --workflow deploy.yml --limit 20 --json databaseId,status,headSha,headBranch,displayTitle,createdAt,event --jq '.[] | select(.status != "completed") | {databaseId, status, event, headBranch, createdAt, commit: (if .event == "workflow_dispatch" and .headBranch == "main" and (.displayTitle | startswith("Deploy of ")) then .displayTitle[10:] else .headSha end)}'`
    gh reports a finished run as `completed`; every other status (`queued`,
    `requested`, `waiting`, `pending`, `in_progress`) is in flight. One run
    rolls and any number can wait; 20 covers the runs of a busy day.
@@ -94,7 +100,8 @@ Before joining or dispatching, read the newest health status for this exact SHA:
    to staging (alone, or first and then on to production), while a run on another
    branch is a hotfix that leaves staging untouched. The list does not carry a
    dispatch's `target`, so step 8 checks that a joined run released staging. For
-   each candidate, oldest first, with `<RUN_SHA>` its `headSha`:
+   each candidate, oldest first, with `<RUN_SHA>` its `commit` (one that is no full SHA is a
+   run its first job refuses: next candidate):
    `git merge-base --is-ancestor <SHA> <RUN_SHA>`
    - exit `0` → that run contains `<SHA>`: `<id>` is its `databaseId`. Dispatch
      nothing; go to step 6.
@@ -113,8 +120,8 @@ Before joining or dispatching, read the newest health status for this exact SHA:
    `--ref main` builds main's tip as GitHub resolves it then; when main moved
    since step 2 the run carries the newer head, which contains `<SHA>`.
 
-   **Beside the target there are two inputs:** `accept_off`, and `for_production` for a
-   commit picked for production. `accept_off`: where the repository's
+   **Beside the target there are three inputs:** `accept_off`, and for a commit picked for
+   production `for_production` and, when main has passed it, `sha`. `accept_off`: where the repository's
    staging release refuses a capability its manifest declares off unless the
    dispatch names it (Endoxia: `docker/environments/staging.capabilities.json`,
    `.claude/rules/ships-turned-on.md`), a dispatch that names nothing is refused
@@ -136,8 +143,12 @@ Before joining or dispatching, read the newest health status for this exact SHA:
    target:
    `gh workflow run deploy.yml --ref main -f target=staging -f for_production=true -f accept_off=<OFFS>`
    (without the last field when `<OFFS>` is empty). The run takes main's head at that
-   moment and no other commit: read it back with `gh run view <id> --json headSha`. From
-   another ref than `main` it ends red after staging rolled, without a record.
+   moment: read it back with `gh run view <id> --json headSha`. When main has passed the
+   pick, name it, all 40 characters, directly after the target:
+   `gh workflow run deploy.yml --ref main -f target=staging -f sha=<SHA> -f for_production=true -f accept_off=<OFFS>`
+   The run's first job refuses, with the reason, a commit main never stood on, one that
+   lacks what staging or production serves, and one whose workflow files main has changed
+   since. Report that reason and stop: it takes another pick. From another ref than `main` it ends red after staging rolled, without a record.
 
    Write the command exactly in that shape: `deploy.yml` by its bare name,
    `--ref main`, `-f` for each field, no `--repo`. The approval of this skill
@@ -176,27 +187,27 @@ Before joining or dispatching, read the newest health status for this exact SHA:
 
 7. **The verdict, in this turn.** Run in the foreground, with the Bash tool's
    `timeout` at 600000 (its maximum):
-   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release-run.py await <id> --deadline-min 723 --slice-min 9`
+   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release-run.py await <id> --deadline-min 746 --slice-min 9`
    Exit 6 (`release_run_still_running`) means the slice ended and the run goes
    on: say in one line "run `<id>` is `<status>`, still watching" and run the
    same command again. No `sleep`, no run watch, and no end of the turn between
    slices. When another deploy run is `in_progress` ahead of `<id>`
    (step 3 listed one, or `<id>` is not `in_progress` itself), `<id>` starts
    only when that run ends, and the run ahead is a dispatch whose target may be
-   `both`: use `--deadline-min 2598`. So may the target of a run you joined: the same.
+   `both`: use `--deadline-min 2644`. So may the target of a run you joined: the same.
 
    The deadline counts from the run's own start (GitHub's `run_started_at`), so
-   every slice measures against the same bound. The 723 minutes: the longest
-   chain of job `timeout-minutes` from the dispatch to the run's end is 708
-   (deploy.yml: `cve-baseline` 21, the largest image build 51, `release-manifest` 11,
+   every slice measures against the same bound. The 746 minutes: the longest
+   chain of job `timeout-minutes` from the dispatch to the run's end is 731
+   (deploy.yml: `changes` 23, `cve-baseline` 21, the largest image build 51, `release-manifest` 11,
    `cve-waivers` 11; then release.yml for staging, 601: `verify-images` 16, `deploy`
    523, `verify` 16, `owed-restarts` 46; then `mark-staging` 13), plus 15 minutes for
    runners to pick the jobs up (a placeholder: GitHub does not bound queueing). A
    green deploy takes about an hour; the bound is what every job may use before
-   GitHub stops it. A run ahead holds this one for its whole chain, at most 1,875
-   with `target=both` and a standby box: 1,875 + 723 = 2,598. With more than one run
+   GitHub stops it. A run ahead holds this one for its whole chain, at most 1,898
+   with `target=both` and a standby box: 1,898 + 746 = 2,644. With more than one run
    ahead even that can pass; the NOT CONCLUDED line below covers it. Derived from
-   Endoxia #5130, #5503, #5773, #5616, #5833 and #5940. With `for_production` use 776, and 2651 behind
+   Endoxia #5130, #5503, #5773, #5616, #5833, #5940 and #6707. With `for_production` use 799, and 2697 behind
    another run: after staging the probe (58) and the record (8) take the place of
    `mark-staging` as the longest path;
    re-derive when a timeout or concurrency group in either workflow changes. A
@@ -212,7 +223,8 @@ Before joining or dispatching, read the newest health status for this exact SHA:
    ends without a verdict.
 
 8. **The verdict.** Confirm with a second read,
-   `gh run view <id> --json status,conclusion,headSha`, and report:
+   `gh run view <id> --json status,conclusion,headSha,displayTitle`, and report, with
+   `<sha8>` the commit of the run (the title's when it names one):
    - `conclusion` `success` → "STAGING: https://staging.endoxia.ai serves `<sha8>`
      (run `<id>`); production unchanged, promote with /promote." For a JOINED run,
      first make sure it released staging:
