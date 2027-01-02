@@ -13,6 +13,7 @@ from test_release_approval_gate import FakeWorld, Transcript, bash_decision, gat
 STAGING = "gh workflow run deploy.yml --ref main -f target=staging"
 WITH_OFFS = STAGING + " -f accept_off=chat_shadow_runs,corpus_wal_archive"
 FOR_PRODUCTION = STAGING + " -f for_production=true"
+NAMED = STAGING + " -f sha=" + "0a1b2c3d" * 5
 NOT_STAGING_ONLY = (
     "gh workflow run promote.yml -f sha=abc",
     "gh workflow run deploy.yml --ref main",
@@ -73,6 +74,19 @@ NOT_STAGING_ONLY = (
     "gh workflow run deploy.yml --ref main -f target=both -f for_production=true",
     "gh workflow run deploy.yml --ref some-branch -f target=staging -f for_production=true",
     STAGING + " -f accept_off='a b'",
+    # One full commit, on a staging dispatch from main (Endoxia #6707).
+    STAGING + " -f sha=0a1b2c3d",
+    STAGING + " -f sha=",
+    STAGING + " -f sha=main",
+    STAGING + " -f sha=" + "0A1B2C3D" * 5,
+    STAGING + " -f sha=" + "0a1b2c3d" * 5 + "0",
+    NAMED + " -f sha=" + "0a1b2c3d" * 5,
+    NAMED + " -f target=both",
+    NAMED + " -f waive_cve=CVE-2026-1",
+    STAGING + " -F sha=" + "0a1b2c3d" * 5,
+    "gh workflow run deploy.yml --ref main -f sha=" + "0a1b2c3d" * 5,
+    "gh workflow run deploy.yml --ref hotfix/x -f target=staging -f sha=" + "0a1b2c3d" * 5,
+    "gh workflow run deploy.yml --ref main -f target=production -f sha=" + "0a1b2c3d" * 5,
     # A prepare writes to production's boxes (Endoxia #5706): the approval of a release there.
     "gh workflow run deploy.yml --ref main -f target=production -f mode=prepare",
     "gh workflow run deploy.yml --ref hotfix/x -f target=production -f mode=prepare",
@@ -107,6 +121,7 @@ class StagingDispatchClassTest(unittest.TestCase):
         for cmd in (STAGING, WITH_OFFS, STAGING + " -f accept_off=a,b", STAGING + " -f accept_off=a1_b",
                     "gh workflow run deploy.yml -f accept_off=a,b -f target=staging --ref main",
                     "gh workflow run --ref main -f target=staging deploy.yml",
+                    NAMED, NAMED + " -f for_production=true -f accept_off=a,b",
                     FOR_PRODUCTION, FOR_PRODUCTION + " -f accept_off=a,b", WITH_OFFS + " -f for_production=true",
                     "gh workflow run deploy.yml -f for_production=true --ref main -f target=staging"):
             self.assertEqual(self.c(cmd), {"dispatch-staging"}, cmd)

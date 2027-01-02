@@ -42,7 +42,8 @@ Two layers, one script:
                dispatch-staging
                            exactly `gh workflow run deploy.yml --ref main -f
                            target=staging [-f accept_off=<names>]
-                           [-f for_production=true]` (below, A STAGING DISPATCH)
+                           [-f for_production=true] [-f sha=<full commit>]`
+                           (below, A STAGING DISPATCH)
                rerun      gh run rerun <id> --failed; gh api write to
                            actions/runs/N/rerun-failed-jobs
 
@@ -257,6 +258,10 @@ bare `target=staging` test also covered any workflow, any ref and any other inpu
   * at most one `-f for_production=true`, that word only: the run releases to staging
     alone, then probes it and records the commit as proven there (Endoxia #5130). A
     promote may start from that record and keeps its own approval and checks;
+  * at most one `-f sha=<commit>`, all 40 characters in lower case: the run releases that
+    commit of main instead of its tip. The gate does not look the commit up. The workflow
+    refuses in its first job one main never stood on, and one that lacks what staging or
+    production serves (Endoxia #6707), and GitHub refuses the field where it has no such input;
   * nothing else: no other field, no repeated field, no -F / --field /
     --raw-field / --json (a typed field can read a file or standard input), no
     -R / --repo on gh or the subcommand, and no GH_REPO reaching gh.
@@ -1163,13 +1168,16 @@ def _workflow_target(args: list[str]) -> tuple[str | None, str | None]:
 STAGING_WORKFLOW = "deploy.yml"
 STAGING_REF = "main"
 CAPABILITY_LIST = re.compile(r"[a-z][a-z0-9_]*(?:,[a-z][a-z0-9_]*)*")
+# Each field a staging dispatch may carry, at most once, and the values it may have.
+STAGING_FIELDS = {"target": re.compile("staging"), "accept_off": CAPABILITY_LIST,
+                  "for_production": re.compile("true"), "sha": re.compile(r"[0-9a-f]{40}")}
 
 
 def _staging_only_dispatch(args: list[str]) -> bool:
     """True when `gh workflow run <args>` is exactly the staging deploy of main:
-    `deploy.yml`, `--ref main` once, `-f target=staging` once, at most one
-    `-f accept_off=<capability names>` and at most one `-f for_production=true`, in any
-    order, and no other word. An
+    `deploy.yml`, `--ref main` once, `-f target=staging` once, and at most one each of
+    `-f accept_off=<capability names>`, `-f for_production=true` and `-f sha=<full commit>`,
+    in any order, and no other word. An
     allowlist: any other workflow, ref, flag, field or spelling is a plain dispatch."""
     workflow: list[str] = []
     refs: list[str] = []
@@ -1189,11 +1197,10 @@ def _staging_only_dispatch(args: list[str]) -> bool:
             i += 1
     if workflow != [STAGING_WORKFLOW] or refs != [STAGING_REF]:
         return False
-    offs = [f for f in fields if f not in ("target=staging", "for_production=true")]
-    if fields.count("target=staging") != 1 or fields.count("for_production=true") > 1 or len(offs) > 1:
-        return False
-    return not offs or (offs[0].startswith("accept_off=")
-                        and CAPABILITY_LIST.fullmatch(offs[0][len("accept_off="):]) is not None)
+    pairs = [f.partition("=") for f in fields]
+    names = [name for name, _, _ in pairs]
+    return "target" in names and len(set(names)) == len(names) and all(
+        name in STAGING_FIELDS and STAGING_FIELDS[name].fullmatch(value) for name, _, value in pairs)
 
 
 # --------------------------------------------------------------------------

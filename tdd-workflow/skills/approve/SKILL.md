@@ -32,9 +32,10 @@ What it allows:
   Skill tool, and its declared release action (merge, push to main or workflow
   dispatch) is allowed once. No skill pushes a tag: `deploy` is a dispatch to
   staging, and its approval covers exactly `gh workflow run deploy.yml --ref
-  main -f target=staging`, with at most `-f accept_off=<capability names>` and `-f
-  for_production=true`. The second also probes staging and records the commit as
-  proven there; it never starts production.
+  main -f target=staging`, with at most `-f accept_off=<capability names>`, `-f
+  for_production=true` and `-f sha=<full commit of main>`. The second also probes staging
+  and records the commit as proven there; the third releases that commit instead of main's
+  tip. None starts production.
 - **The approval is spent only by its effect:** the PR is MERGED, the push
   landed on main, the workflow run was created. Invoking
   the skill spends nothing, and neither does a command that was refused, or that

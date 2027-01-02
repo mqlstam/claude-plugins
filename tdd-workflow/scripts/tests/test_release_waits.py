@@ -112,8 +112,24 @@ class ReleaseRunTest(unittest.TestCase):
     def test_find_waits_for_registration_and_takes_the_newest(self):
         runs = [{"databaseId": 1, "url": "u1", "createdAt": "2026-10-12T10:00:00Z"},
                 {"databaseId": 2, "url": "u2", "createdAt": "2026-10-12T10:05:00Z"}]
-        (code, line), waited = self.with_gh([[], [], runs], rr.find, "deploy.yml", "a" * 40, None, 60, 3)
+        (code, line), waited = self.with_gh([[], [], [], [], runs, []], rr.find, "deploy.yml", "a" * 40, None, 60, 3)
         self.assertEqual((code, line, waited), (0, "run_id=2 url=u2", 6))
+
+    def test_find_goes_by_the_commit_a_deploy_names_in_its_title(self):
+        # Endoxia #6707: a run that names an older commit sits on main's tip.
+        tip, old = "a" * 40, "b" * 40
+        on_main = {"event": "workflow_dispatch", "headBranch": "main"}
+        rows = [{"databaseId": 1, "url": "u1", "createdAt": "2027-01-02T10:00:00Z", "displayTitle": "Deploy", **on_main},
+                {"databaseId": 2, "url": "u2", "createdAt": "2027-01-02T10:05:00Z",
+                 "displayTitle": "Deploy of " + old, **on_main}]
+        hotfix = {**rows[1], "databaseId": 3, "headBranch": "hotfix/x"}
+        # Each poll asks by head, then for main's dispatches.
+        self.assertEqual(self.with_gh([rows, rows], rr.find, "deploy.yml", tip, None, 60, 3)[0], (0, "run_id=1 url=u1"))
+        self.assertEqual(self.with_gh([[], rows], rr.find, "deploy.yml", old, None, 60, 3)[0], (0, "run_id=2 url=u2"))
+        self.assertEqual(self.with_gh([[], [hotfix], []], rr.find, "deploy.yml", old, None, 9, 3)[0][0], 5)
+        # Dispatches that were not read are no answer: the run named there may be the newest.
+        (code, line), waited = self.with_gh([rows[:1], None, rows[:1], []], rr.find, "deploy.yml", tip, None, 60, 3)
+        self.assertEqual((code, line, waited), (0, "run_id=1 url=u1", 3))
 
     def test_find_names_its_bound(self):
         (code, line), waited = self.with_gh([[]], rr.find, "deploy.yml", "a" * 40, None, 9, 3)
@@ -632,7 +648,8 @@ class FakeGhEndToEndTest(unittest.TestCase):
         self.assertEqual((out.returncode, out.stdout.strip()), (0, "conclusion=success run_id=7 url=u"))
         calls = self.argv()
         self.assertEqual(calls[0][:6], ["run", "list", "--workflow", "deploy.yml", "--commit", "f" * 40])
-        self.assertEqual(calls[1][:3], ["run", "view", "7"])
+        self.assertEqual(calls[1][:6], ["run", "list", "--workflow", "deploy.yml", "--branch", "main"])
+        self.assertEqual(calls[2][:3], ["run", "view", "7"])
 
 
 if __name__ == "__main__":
